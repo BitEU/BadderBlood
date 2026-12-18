@@ -1062,13 +1062,15 @@ EMPLOYEE SIGNATURE: [Signed Electronically]
 }
 
 function New-MeetingMinutesContent {
-    param($DeptFullName, $DeptAcronym)
+    param($DeptFullName, $DeptAcronym, $Owner = $null)
     
     $deptData = $global:DepartmentContexts[$DeptAcronym]
     $jargonList = if ($deptData) { $deptData.Jargon } else { @("Corporate Synergies") }
     $topic = if ($deptData) { $deptData.Themes | Get-Random } else { $global:MeetingTopics | Get-Random }
 
     $attendees = @()
+    # If these minutes live in somebody's folder, they were in the meeting.
+    if ($Owner) { $attendees += $Owner.Name }
     for($i=0; $i -lt (Get-Random -Min 3 -Max 8); $i++) {
         if ($global:AllADUsers.Count -gt 0) {
             $attendees += ($global:AllADUsers | Get-Random).Name
@@ -1184,6 +1186,7 @@ function New-EmployeeRosterCSV {
 }
 
 function New-LegalDocumentContent {
+    param($Owner = $null)
     # Added variety to agreement types
     $DocTypes = @("MASTER SERVICES AND NON-DISCLOSURE AGREEMENT", "STATEMENT OF WORK (SOW)", "VENDOR INDEMNIFICATION AGREEMENT", "SOFTWARE LICENSING AGREEMENT")
     $DocType = $DocTypes | Get-Random
@@ -1203,8 +1206,9 @@ function New-LegalDocumentContent {
     
     $clauses = ($LegalPool | Get-Random -Count (Get-Random -Min 3 -Max 6)) -join "`n`n"
 
-    # Signed on our side by someone who actually works here.
-    $signer = Get-DocPerson
+    # Signed on our side by someone who actually works here - and if this
+    # copy is sitting in their folder, by them.
+    $signer = Get-OwnerOrAny -Owner $Owner
     $company = $global:Companies | Get-Random
     
     $content = @"
@@ -1846,7 +1850,10 @@ Lessons Learned: __________
 }
 
 function New-IncidentReportContent {
-    param($ProjectName, $DeptAcronym)
+    param($ProjectName, $DeptAcronym, $Owner = $null)
+
+    # Whoever's folder this sits in is the one who raised it.
+    $reporter = Get-OwnerOrAny -Owner $Owner
     
     $deptData = $global:DepartmentContexts[$DeptAcronym]
     $jargonList = if ($deptData) { $deptData.Jargon } else { @("infrastructure") }
@@ -1873,6 +1880,8 @@ Incident ID: INC-$(Get-Random -Min 10000 -Max 99999)
 Project: $ProjectName
 Severity: $($Severities | Get-Random)
 Type: $($IncidentTypes | Get-Random)
+Reported By: $($reporter.Name)
+Title: $($reporter.Title)
 
 ==============================================================================
 TIMELINE (All times in EST)
@@ -2348,6 +2357,18 @@ function Get-DocPerson {
     return (Get-FakeUser)
 }
 
+function Get-OwnerOrAny {
+    <#
+      A document sitting in someone's home folder should be about them. An
+      overtime form in Alice's folder naming Bob is the kind of detail that
+      gives a generated share away. When there is no owner (a department or
+      project folder) any employee will do.
+    #>
+    param($Owner)
+    if ($Owner) { return $Owner }
+    return (Get-DocPerson)
+}
+
 function Format-DocDate {
     param([datetime]$D)
     return $D.ToString('yyyy-MM-dd')
@@ -2377,8 +2398,9 @@ function New-ProductionScheduleContent {
 }
 
 function New-ShiftHandoverContent {
-    param([datetime]$DocDate = (Get-Date))
-    $out = Get-DocPerson; $inc = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), $Owner = $null)
+    $out = Get-OwnerOrAny -Owner $Owner
+    $inc = Get-DocPerson
     $c = @()
     $c += "SHIFT HANDOVER LOG"
     $c += "=" * 60
@@ -2405,9 +2427,9 @@ function New-ShiftHandoverContent {
 }
 
 function New-BillOfLadingContent {
-    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "", $Owner = $null)
     $cust = $global:Customers | Get-Random
-    $clerk = Get-DocPerson
+    $clerk = Get-OwnerOrAny -Owner $Owner
     $c = @()
     $c += "STRAIGHT BILL OF LADING - ORIGINAL - NOT NEGOTIABLE"
     $c += "=" * 68
@@ -2442,9 +2464,9 @@ function New-BillOfLadingContent {
 }
 
 function New-CycleCountContent {
-    param([datetime]$DocDate = (Get-Date))
+    param([datetime]$DocDate = (Get-Date), $Owner = $null)
     $rows = @("CountDate,Location,SKU,Description,SystemQty,CountedQty,Variance,CountedBy")
-    $who = Get-DocPerson
+    $who = Get-OwnerOrAny -Owner $Owner
     for ($i = 0; $i -lt (Get-Random -Minimum 15 -Maximum 45); $i++) {
         $sys = Get-Random -Minimum 0 -Maximum 900
         $var = if ((Get-Random -Minimum 1 -Maximum 100) -le 22) { Get-Random -Minimum -30 -Maximum 30 } else { 0 }
@@ -2459,8 +2481,8 @@ function New-CycleCountContent {
 }
 
 function New-ISOProcedureContent {
-    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
-    $owner = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "", $Owner = $null)
+    $owner = Get-OwnerOrAny -Owner $Owner
     $num = if ($DocId) { $DocId } else { "QP-{0:D3}" -f (Get-Random -Minimum 1 -Maximum 60) }
     $topic = @("Control of Nonconforming Product","Incoming Material Inspection","Internal Audit",
                "Corrective and Preventive Action","Control of Documented Information",
@@ -2501,8 +2523,9 @@ function New-ISOProcedureContent {
 }
 
 function New-NonconformanceContent {
-    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
-    $insp = Get-DocPerson; $disp = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "", $Owner = $null)
+    $insp = Get-OwnerOrAny -Owner $Owner
+    $disp = Get-DocPerson
     $c = @()
     $c += "NONCONFORMANCE REPORT (NCR)"
     $c += "=" * 64
@@ -2578,8 +2601,8 @@ function New-SafetyDataSheetContent {
 }
 
 function New-DieLineSpecContent {
-    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
-    $eng = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "", $Owner = $null)
+    $eng = Get-OwnerOrAny -Owner $Owner
     $cust = $global:Customers | Get-Random
     $style = @("RSC - Regular Slotted Container","HSC - Half Slotted Container","FOL - Full Overlap",
                "Die Cut Mailer","Five Panel Folder","Tray and Lid","Bliss Box") | Get-Random
@@ -2618,10 +2641,11 @@ function New-DieLineSpecContent {
 }
 
 function New-MaintenanceLogContent {
-    param([datetime]$DocDate = (Get-Date))
+    param([datetime]$DocDate = (Get-Date), $Owner = $null)
     $rows = @("Date,Equipment,WorkOrder,Type,Technician,DowntimeMin,PartsUsed,Notes")
     for ($i = 0; $i -lt (Get-Random -Minimum 14 -Maximum 40); $i++) {
-        $tech = Get-DocPerson
+        # The log in a technician's own folder is mostly their own work.
+        $tech = if ($Owner -and (Get-Random -Minimum 1 -Maximum 100) -le 60) { $Owner } else { Get-DocPerson }
         $d = $DocDate.AddDays(-(Get-Random -Minimum 0 -Maximum 30))
         $rows += "{0},{1},WO-{2},{3},{4},{5},{6},{7}" -f `
             (Format-DocDate $d),
@@ -2637,8 +2661,8 @@ function New-MaintenanceLogContent {
 }
 
 function New-OrderAcknowledgementContent {
-    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
-    $rep = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "", $Owner = $null)
+    $rep = Get-OwnerOrAny -Owner $Owner
     $cust = $global:Customers | Get-Random
     $c = @()
     $c += "ORDER ACKNOWLEDGEMENT"
@@ -2679,7 +2703,8 @@ function New-CompanyMemoContent {
     param(
         [datetime]$DocDate = (Get-Date),
         [string]$Subject = "",
-        [string]$Audience = "All Employees"
+        [string]$Audience = "All Employees",
+        $Owner = $null
     )
     $from = Get-DocPerson
     if (-not $Subject) { $Subject = "Plant Notice" }
@@ -2698,6 +2723,10 @@ function New-CompanyMemoContent {
     $c += (Get-CorporateIpsum -Sentences 2)
     $c += ""
     $c += "Questions should go to your supervisor or to $($from.Name)."
+    if ($Owner) {
+        $c += ""
+        $c += "Acknowledged by: $($Owner.Name) ($($Owner.Title))"
+    }
     $c += ""
     $c += "Please post a copy on the board in your area."
     return ($c -join "`n")
@@ -2734,8 +2763,10 @@ function Get-MemoSubject {
 }
 
 function New-OvertimeAuthContent {
-    param([datetime]$DocDate = (Get-Date))
-    $emp = Get-DocPerson; $sup = Get-DocPerson
+    param([datetime]$DocDate = (Get-Date), $Owner = $null)
+    # This form is ABOUT one employee. In their own folder it must be them.
+    $emp = Get-OwnerOrAny -Owner $Owner
+    $sup = Get-DocPerson
     $c = @()
     $c += "OVERTIME AUTHORIZATION"
     $c += "=" * 60
@@ -2952,23 +2983,23 @@ function New-TypedDocument {
 
     switch ($Type) {
         'ProductionSchedule' { return @{ Name = "Production_Schedule_$stampName"; Ext = ".csv"; Content = (New-ProductionScheduleContent -DocDate $DocDate) } }
-        'ShiftHandover'      { return @{ Name = "Shift_Handover_$stampName";      Ext = ".txt"; Content = (New-ShiftHandoverContent      -DocDate $DocDate) } }
-        'BillOfLading'       { $id = "BOL-$(Get-Random -Minimum 400000 -Maximum 999999)"; return @{ Name = "${id}_$stampName"; Ext = ".txt"; Content = (New-BillOfLadingContent -DocDate $DocDate -DocId $id) } }
-        'CycleCount'         { return @{ Name = "Cycle_Count_$stampName";         Ext = ".csv"; Content = (New-CycleCountContent         -DocDate $DocDate) } }
-        'ISOProcedure'       { $id = "QP-$('{0:D3}' -f (Get-Random -Minimum 1 -Maximum 60))"; return @{ Name = "${id}_Procedure"; Ext = ".md"; Content = (New-ISOProcedureContent -DocDate $DocDate -DocId $id) } }
-        'Nonconformance'     { $id = "NCR-$($DocDate.Year)-$(Get-Random -Minimum 100 -Maximum 999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-NonconformanceContent -DocDate $DocDate -DocId $id) } }
+        'ShiftHandover'      { return @{ Name = "Shift_Handover_$stampName";      Ext = ".txt"; Content = (New-ShiftHandoverContent      -DocDate $DocDate -Owner $UserObj) } }
+        'BillOfLading'       { $id = "BOL-$(Get-Random -Minimum 400000 -Maximum 999999)"; return @{ Name = "${id}_$stampName"; Ext = ".txt"; Content = (New-BillOfLadingContent -DocDate $DocDate -DocId $id -Owner $UserObj) } }
+        'CycleCount'         { return @{ Name = "Cycle_Count_$stampName";         Ext = ".csv"; Content = (New-CycleCountContent         -DocDate $DocDate -Owner $UserObj) } }
+        'ISOProcedure'       { $id = "QP-$('{0:D3}' -f (Get-Random -Minimum 1 -Maximum 60))"; return @{ Name = "${id}_Procedure"; Ext = ".md"; Content = (New-ISOProcedureContent -DocDate $DocDate -DocId $id -Owner $UserObj) } }
+        'Nonconformance'     { $id = "NCR-$($DocDate.Year)-$(Get-Random -Minimum 100 -Maximum 999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-NonconformanceContent -DocDate $DocDate -DocId $id -Owner $UserObj) } }
         'SafetyDataSheet'    { $id = "SDS-$(Get-Random -Minimum 1000 -Maximum 9999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-SafetyDataSheetContent -DocDate $DocDate -DocId $id) } }
-        'DieLineSpec'        { $id = "DIE-$(Get-Random -Minimum 10000 -Maximum 99999)"; return @{ Name = "${id}_Spec"; Ext = ".txt"; Content = (New-DieLineSpecContent -DocDate $DocDate -DocId $id) } }
-        'MaintenanceLog'     { return @{ Name = "Maintenance_Log_$stampName";     Ext = ".csv"; Content = (New-MaintenanceLogContent     -DocDate $DocDate) } }
-        'OrderAck'           { $id = "ACK-$(Get-Random -Minimum 100000 -Maximum 999999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-OrderAcknowledgementContent -DocDate $DocDate -DocId $id) } }
-        'OvertimeAuth'       { return @{ Name = "OT_Authorization_$stampName";    Ext = ".txt"; Content = (New-OvertimeAuthContent       -DocDate $DocDate) } }
-        'Memo'               { return @{ Name = "Memo_$stampName";                Ext = ".txt"; Content = (New-CompanyMemoContent -DocDate $DocDate -Subject (Get-MemoSubject -DeptAcronym $DeptAcronym) -Audience "$DeptFull Team") } }
+        'DieLineSpec'        { $id = "DIE-$(Get-Random -Minimum 10000 -Maximum 99999)"; return @{ Name = "${id}_Spec"; Ext = ".txt"; Content = (New-DieLineSpecContent -DocDate $DocDate -DocId $id -Owner $UserObj) } }
+        'MaintenanceLog'     { return @{ Name = "Maintenance_Log_$stampName";     Ext = ".csv"; Content = (New-MaintenanceLogContent     -DocDate $DocDate -Owner $UserObj) } }
+        'OrderAck'           { $id = "ACK-$(Get-Random -Minimum 100000 -Maximum 999999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-OrderAcknowledgementContent -DocDate $DocDate -DocId $id -Owner $UserObj) } }
+        'OvertimeAuth'       { return @{ Name = "OT_Authorization_$stampName";    Ext = ".txt"; Content = (New-OvertimeAuthContent       -DocDate $DocDate -Owner $UserObj) } }
+        'Memo'               { return @{ Name = "Memo_$stampName";                Ext = ".txt"; Content = (New-CompanyMemoContent -DocDate $DocDate -Subject (Get-MemoSubject -DeptAcronym $DeptAcronym) -Audience "$DeptFull Team" -Owner $UserObj) } }
 
-        'MeetingMinutes'     { return @{ Name = "Minutes_${stampName}_$DeptAcronym"; Ext = ".txt"; Content = (New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym) } }
+        'MeetingMinutes'     { return @{ Name = "Minutes_${stampName}_$DeptAcronym"; Ext = ".txt"; Content = (New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym -Owner $UserObj) } }
         'ProjectSpec'        { return @{ Name = "Project_Charter_$safeProj";      Ext = ".docx.md"; Content = (New-ProjectSpecContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym -ProjectName $ProjectName) } }
         'Financial'          { return @{ Name = "Q$(Get-Random -Minimum 1 -Maximum 5)_Ledger_Extract_$(Get-Random -Minimum 1000 -Maximum 9999)"; Ext = ".csv"; Content = (New-FinancialReportCSV) } }
         'EmployeeRoster'     { return @{ Name = "CONFIDENTIAL_Employee_Roster_Salaries"; Ext = ".csv"; Content = (New-EmployeeRosterCSV) } }
-        'Legal'              { return @{ Name = "Signed_NDA_$(($global:Companies | Get-Random) -replace '\s','_')"; Ext = ".pdf.txt"; Content = (New-LegalDocumentContent) } }
+        'Legal'              { return @{ Name = "Signed_NDA_$(($global:Companies | Get-Random) -replace '\s','_')"; Ext = ".pdf.txt"; Content = (New-LegalDocumentContent -Owner $UserObj) } }
 
         'Resume' {
             $t = if ($UserObj) { $UserObj } else { Get-DocPerson }
@@ -2990,7 +3021,7 @@ function New-TypedDocument {
         'BugReport'       { return @{ Name = "BUG-$(Get-Random -Minimum 1000 -Maximum 9999)_$stampName"; Ext = ".md"; Content = (New-BugReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
         'TechnicalDesign' { return @{ Name = "Technical_Design_${safeProj}_v$(Get-Random -Minimum 1 -Maximum 5)"; Ext = ".md"; Content = (New-TechnicalDesignDocContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
         'DeploymentPlan'  { return @{ Name = "Deployment_Runbook_v$(Get-Random -Minimum 1 -Maximum 20)"; Ext = ".txt"; Content = (New-DeploymentPlanContent -ProjectName $ProjectName) } }
-        'IncidentReport'  { return @{ Name = "INCIDENT_INC-$(Get-Random -Minimum 10000 -Maximum 99999)_PostMortem"; Ext = ".md"; Content = (New-IncidentReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+        'IncidentReport'  { return @{ Name = "INCIDENT_INC-$(Get-Random -Minimum 10000 -Maximum 99999)_PostMortem"; Ext = ".md"; Content = (New-IncidentReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym -Owner $UserObj) } }
         'APIDoc'          { return @{ Name = "API_Documentation_$safeProj"; Ext = ".md"; Content = (New-APIDocumentationContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
     }
 
@@ -3043,8 +3074,11 @@ function New-DynamicFile {
     }
 
     # A home folder holds personal paperwork plus whatever that person's
-    # department actually produces.
+    # department actually produces. Resumes are excluded here: every user is
+    # already given exactly one guaranteed My_Resume_Updated.md, and a second
+    # copy in the same folder is the sort of thing nobody's filesystem has.
     $pool = @($global:PersonalDocPool) + @(Get-DeptDocPool -DeptAcronym $DepartmentAcronym)
+    if ($UserObj) { $pool = @($pool | Where-Object { $_ -ne 'Resume' }) }
     $type = $pool | Get-Random
     $doc  = New-TypedDocument -Type $type -DeptAcronym $DepartmentAcronym -UserObj $UserObj -DocDate $stamp.Created
 
