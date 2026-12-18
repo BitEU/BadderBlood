@@ -31,7 +31,7 @@ function Invoke-AKOUDriftAudit {
             Test-IsBadderBloodObject -Description $_.Description
         }
 
-    $DepartmentCodes = @('BDE','HRE','FIN','OGC','FSR','AWS','ESM','SEC','ITS','GOO','AZR','TST')
+    $DepartmentCodes = @('BDE','HRE','FIN','OGC','PRD','WHS','QUA','SAF','ENG','CSV','ESM','SEC','ITS','TST')
 
     foreach ($user in $DriftCheckUsers) {
         $userDept = $user.departmentNumber

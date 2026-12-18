@@ -211,6 +211,9 @@ if ($badderblood -eq 'badderblood') {
         Write-Host "  [$phase/$totalPhases] Creating $UserCount users..." -ForegroundColor Green
     . ($basescriptPath + '\AD_Users_Create\CreateUsers.ps1')
     $createuserscriptpath = $basescriptPath + '\AD_Users_Create\'
+    $ContentPath = Join-Path (Split-Path $basescriptPath -Parent) 'content'
+    if (-not (Test-Path $ContentPath)) { $ContentPath = 'C:\content' }
+    if (-not (Test-Path $ContentPath)) { New-Item -Path $ContentPath -ItemType Directory -Force | Out-Null }
 
     function Format-BBProgressDuration {
         param([TimeSpan]$Duration)
@@ -220,24 +223,28 @@ if ($badderblood -eq 'badderblood') {
         return ('{0:00}:{1:00}' -f [int]$Duration.TotalMinutes, $Duration.Seconds)
     }
 
-    # Determine adaptive refresh interval based on user count
-    # Larger batches = fewer AD round-trips, but staler manager pool
-    $refreshInterval = if ($UserCount -le 500) { 100 } elseif ($UserCount -le 2000) { 250 } else { 500 }
-    $ExistingUsersPool = $null
+    # -----------------------------------------------------------------
+    # The employee master record is built FIRST, for the whole company,
+    # and Active Directory is then populated from it. Nothing downstream
+    # invents a salary or a hire date of its own any more: BadFS, BadSQL
+    # and BadIIS all read this same file.
+    # -----------------------------------------------------------------
     $userStartTime = Get-Date
+    $masterPath = Join-Path $ContentPath 'employee_master.csv'
 
-    $x = 1
-    do {
-        # Refresh ExistingUsers at adaptive intervals so manager pool stays current
-        if ($x % $refreshInterval -eq 0 -or $x -eq 1) {
-            $ExistingUsersPool = Get-ADUser -Filter { Enabled -eq $true } -Properties Title,DistinguishedName,departmentNumber -Server $setDC -ResultSetSize $null
-        }
-        CreateUser -Domain $Domain -OUList $OUsAll -ScriptDir $createuserscriptpath `
-            -DepartmentList $DepartmentList -JobTitleList $JobTitleList -OfficeList $OfficeList `
-            -ExistingUsers $ExistingUsersPool `
-            -DriftPercent $DriftPercent
+    Write-Host "    Building employee master record ($UserCount people)..." -ForegroundColor Gray
+    $EmployeeMaster = New-EmployeeMasterSet -Count $UserCount `
+        -DepartmentList $DepartmentList -JobTitleList $JobTitleList -OfficeList $OfficeList `
+        -ScriptPath $createuserscriptpath `
+        -DomainDN $Domain.distinguishedname -DomainDnsRoot $Domain.dnsroot `
+        -DriftPercent $DriftPercent -OutputPath $masterPath
 
-        $completedUsers = $x
+    $completedUsers = 0
+    foreach ($rec in $EmployeeMaster) {
+        New-ADUserFromRecord -Record $rec -SetDC $setDC `
+            -DomainDN $Domain.distinguishedname -DnsRoot $Domain.dnsroot -OfficeList $OfficeList
+
+        $completedUsers++
         if ($completedUsers % 25 -eq 0 -or $completedUsers -eq 1 -or $completedUsers -eq $UserCount) {
             $elapsed = (Get-Date) - $userStartTime
             $avgSecondsPerUser = $elapsed.TotalSeconds / [Math]::Max(1, $completedUsers)
@@ -246,11 +253,24 @@ if ($badderblood -eq 'badderblood') {
             $status = "Phase ${phase}: Creating users ($completedUsers/$UserCount) | Elapsed $(Format-BBProgressDuration $elapsed) | ETA $(Format-BBProgressDuration $eta)"
             Write-Progress -Activity "BadderBlood Deployment" -Status $status -PercentComplete (($completedUsers / $UserCount) * 100)
         }
-        $x++
-    } while ($x -le $UserCount)
+    }
+
+    # Service accounts are not people, so they have no master record.
+    $serviceCount = [int]([math]::Round($UserCount * 0.03))
+    for ($s = 0; $s -lt $serviceCount; $s++) {
+        New-BBServiceAccount -SetDC $setDC -DomainDN $Domain.distinguishedname `
+            -DnsRoot $Domain.dnsroot -DepartmentList $DepartmentList
+    }
+
     Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: Creating users complete" -Completed
     Flush-BBPasswordExport
-    Write-Host "    Created $UserCount users (drift: $DriftPercent%)" -ForegroundColor Gray
+
+    # Manager DNs can only be linked once every account exists.
+    $linked = Set-ADManagersFromRecords -Records $EmployeeMaster -SetDC $setDC
+
+    Write-Host "    Created $UserCount users + $serviceCount service accounts (drift: $DriftPercent%)" -ForegroundColor Gray
+    Write-Host "    Linked $linked manager relationships from the master record" -ForegroundColor Gray
+    Write-Host "    Master record: $masterPath" -ForegroundColor Gray
 
     # =====================================================================
     # PHASE 4.5: Fix Manager Relationships

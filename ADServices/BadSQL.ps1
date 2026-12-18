@@ -163,7 +163,7 @@ $WeakPasswords = @(
 # 3A2. LEVEL-BASED SALARY RANGES (from jobtitles.csv)
 # ==============================================================================
 # Load jobtitles.csv so we can derive compensation from corporate level (1-8)
-$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\AD_Data\jobtitles.csv"
+$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
 $TitleLevelMap = @{}
 if (Test-Path $JobTitlesCSVPath) {
     $csvJobs = Import-Csv $JobTitlesCSVPath
@@ -171,15 +171,32 @@ if (Test-Path $JobTitlesCSVPath) {
     Write-Log "Loaded $($TitleLevelMap.Count) title-to-level mappings from jobtitles.csv" "INFO"
 }
 
+# ---- EMPLOYEE MASTER RECORD -------------------------------------------------
+# One salary per person. Written by CreateUsers.ps1 before AD was populated,
+# and read here so the SQL tables agree with the file share rather than being
+# reverse engineered out of performance review prose.
+$EmployeeMaster = @()
+$EmployeeBySam  = @{}
+$MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
+if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
+if (Test-Path $MasterCsvPath) {
+    $EmployeeMaster = @(Import-Csv $MasterCsvPath)
+    foreach ($emp in $EmployeeMaster) { $EmployeeBySam[$emp.SamAccountName] = $emp }
+    Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people from $MasterCsvPath" "SUCCESS"
+} else {
+    Write-Log "employee_master.csv not found - falling back to level-based salary estimates" "WARNING"
+}
+
 function Get-TitleLevel {
     param([string]$Title)
     if ($TitleLevelMap.ContainsKey($Title)) { return $TitleLevelMap[$Title] }
-    if ($Title -match '^Chief ')       { return 2 }
-    if ($Title -match '^VP ')          { return 3 }
-    if ($Title -match '^Director ')    { return 4 }
-    if ($Title -match '^Manager |Manager$') { return 5 }
-    if ($Title -match '^Senior ')      { return 6 }
-    if ($Title -match 'Lead')          { return 7 }
+    # Levels are 1=CEO .. 8=individual contributor. There is no level 6:
+    # "Senior" is a title, not a layer, so Senior ICs are level 8.
+    if ($Title -match '^Chief |^General Counsel$') { return 2 }
+    if ($Title -match '^VP |^Vice President')      { return 3 }
+    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
+    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
+    if ($Title -match 'Supervisor')                { return 7 }
     return 8
 }
 
@@ -451,6 +468,54 @@ function Invoke-Sql {
     } catch {
         Write-Log "SQL Error on [$Database]: $_" "WARNING"
     }
+}
+
+function Invoke-SqlMany {
+    <#
+      .SYNOPSIS
+        Runs many statements over ONE connection, in batches.
+      .DESCRIPTION
+        Invoke-Sql opens a fresh connection per call, which is fine for a
+        handful of DDL statements and hopeless for twelve hundred inserts.
+        That single fact is why the employee tables used to stop at the first
+        150 people. This keeps one connection open and sends the statements in
+        chunks, so the whole company fits comfortably.
+    #>
+    param(
+        [System.Collections.Generic.List[string]]$Statements,
+        [string]$Database  = "master",
+        [int]$BatchSize    = 100,
+        [string]$Label     = "rows",
+        [string]$Instance  = $SqlInstance,
+        [string]$User      = $SqlAdminUser,
+        [string]$Pass      = $SqlAdminPassword
+    )
+    if ($null -eq $Statements -or $Statements.Count -eq 0) { return 0 }
+
+    $written = 0
+    try {
+        $conn = New-Object System.Data.SqlClient.SqlConnection
+        $conn.ConnectionString = "Server=$Instance;Database=$Database;User Id=$User;Password=$Pass;Connection Timeout=15;"
+        $conn.Open()
+        $cmd = $conn.CreateCommand()
+        $cmd.CommandTimeout = 300
+
+        for ($i = 0; $i -lt $Statements.Count; $i += $BatchSize) {
+            $take  = [Math]::Min($BatchSize, $Statements.Count - $i)
+            $cmd.CommandText = ($Statements.GetRange($i, $take) -join ";`n")
+            try {
+                $cmd.ExecuteNonQuery() | Out-Null
+                $written += $take
+            } catch {
+                Write-Log "SQL batch failed on [$Database] ($Label rows $i-$($i + $take)): $_" "WARNING"
+            }
+        }
+        $conn.Close()
+    } catch {
+        Write-Log "SQL Error on [$Database] ($Label): $_" "WARNING"
+    }
+    Write-Log "Wrote $written $Label to [$Database]" "SUCCESS"
+    return $written
 }
 
 function Invoke-SqlQuery {
@@ -853,6 +918,7 @@ CREATE TABLE Employees (
     Department   NVARCHAR(50),
     Title        NVARCHAR(100),
     Email        NVARCHAR(100),
+    HireDate     DATE,
     HourlyRate   DECIMAL(8,2),
     IsActive     BIT DEFAULT 1,
     CreatedDate  DATETIME DEFAULT GETDATE()
@@ -896,18 +962,23 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Employees'
     ALTER TABLE Employees ADD ManagerAccount NVARCHAR(50)
 "@
 
-    # If BadFS compensation data exists, build a lookup so hourly rates match the file share
-    $compLookup = @{}
-    if ($BadFSCompensationData.Count -gt 0) {
-        foreach ($row in $BadFSCompensationData) {
-            $key = "$($row.FirstName)_$($row.LastName)".ToLower()
-            if ($row.BaseSalary) { $compLookup[$key] = [int]$row.BaseSalary }
-        }
-        Write-Log "Built salary lookup from BadFS compensation CSV ($($compLookup.Count) entries)" "INFO"
+    Invoke-Sql -Database "TimesheetLegacy" @"
+IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Employees') AND name = 'HireDate')
+    ALTER TABLE Employees ADD HireDate DATE
+"@
+
+    if ($EmployeeBySam.Count -gt 0) {
+        Write-Log "Hourly rates will come from the employee master record" "INFO"
     }
 
+    # A company has a record for everybody, not for the first 150 people the
+    # directory happened to return.
+    $dnToSam = @{}
+    foreach ($au in $ADUsers) { if ($au.DistinguishedName) { $dnToSam[$au.DistinguishedName] = $au.SamAccountName } }
+
+    $empStatements = [System.Collections.Generic.List[string]]::new()
     $empCount = 0
-    foreach ($u in ($ADUsers | Select-Object -First 150)) {
+    foreach ($u in $ADUsers) {
         if (-not $u.SamAccountName) { continue }
         $displayName = if ($u.DisplayName) { $u.DisplayName -replace "'","''" } else { $u.SamAccountName }
         $dept        = if ($u.Department) { $u.Department -replace "'","''" } else { 'General' }
@@ -915,35 +986,33 @@ IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Employees'
         $email       = if ($u.EmailAddress) { $u.EmailAddress } else { "$($u.SamAccountName)@$DomainDNS" }
         $sam         = $u.SamAccountName -replace "'","''"
 
-        # Resolve manager from AD DN (same pattern as BadFS Section 5)
+        # Hashtable lookup, not a scan of every user for every user.
         $managerSam = 'NULL'
-        if ($u.Manager) {
-            $mgr = $ADUsers | Where-Object { $_.DistinguishedName -eq $u.Manager } | Select-Object -First 1
-            if ($mgr) { $managerSam = "'$($mgr.SamAccountName -replace "'","''")'" }
+        if ($u.Manager -and $dnToSam.ContainsKey($u.Manager)) {
+            $managerSam = "'$($dnToSam[$u.Manager] -replace "'","''")'"
         }
 
-        # Derive hourly rate: prefer BadFS compensation CSV, then BadFS perf review, then estimate
-        $lookupKey = "$($u.GivenName)_$($u.Surname)".ToLower()
-        if ($compLookup.ContainsKey($lookupKey) -and $compLookup[$lookupKey] -gt 0) {
-            # Convert annual salary from BadFS CSV to hourly (annual / 2080 hours)
-            $rate = [math]::Round($compLookup[$lookupKey] / 2080, 2)
+        # One salary per person: straight from the master record. Only a
+        # person missing from it falls back to a level-based estimate.
+        $empRec   = $EmployeeBySam[$u.SamAccountName]
+        $hireVal  = 'NULL'
+        if ($empRec) {
+            $rate = if ($empRec.HourlyRate) { [decimal]$empRec.HourlyRate } else { [math]::Round([int]$empRec.BaseSalary / 2080, 2) }
+            if ($empRec.HireDate) { $hireVal = "'$($empRec.HireDate)'" }
         } else {
-            $perfMatch = $BadFSPerfReviews | Where-Object { $_.Name -eq $u.DisplayName } | Select-Object -First 1
-            if ($perfMatch -and $perfMatch.Salary -and $perfMatch.Salary -gt 0) {
-                $rate = [math]::Round($perfMatch.Salary / 2080, 2)
-            } else {
-                $lvl = Get-TitleLevel -Title $title
-                $rate = [math]::Round((Get-LevelSalary -Level $lvl).Salary / 2080, 2)
-            }
+            $lvl  = Get-TitleLevel -Title $title
+            $rate = [math]::Round((Get-LevelSalary -Level $lvl).Salary / 2080, 2)
         }
 
-        Invoke-Sql -Database "TimesheetLegacy" @"
+        $empStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM Employees WHERE ADSamAccount = '$sam')
-INSERT INTO Employees (ADSamAccount, DisplayName, Department, Title, Email, HourlyRate, ManagerAccount)
-VALUES ('$sam', '$displayName', '$dept', '$title', '$email', $rate, $managerSam)
-"@
+INSERT INTO Employees (ADSamAccount, DisplayName, Department, Title, Email, HireDate, HourlyRate, ManagerAccount)
+VALUES ('$sam', '$displayName', '$dept', '$title', '$email', $hireVal, $rate, $managerSam)
+"@)
         $empCount++
     }
+
+    [void](Invoke-SqlMany -Statements $empStatements -Database "TimesheetLegacy" -Label "employee records")
     Write-Log "Inserted $empCount employees into TimesheetLegacy (with AD manager chain)." "SUCCESS"
 }
 
@@ -965,20 +1034,23 @@ VALUES ('$($pair.Sam)', '$($pair.Hash)', '2018-11-01')
 
 # Timesheet entries - ApprovedBy uses real AD manager chain instead of 'manager_auto'
 Invoke-Sql -Database "TimesheetLegacy" @"
+-- Eight weeks of timesheets for EVERY employee. The old TOP 500 threw away
+-- most of the rows the cross join was producing, so a 1200 person company
+-- ended up with timesheets for about a third of the first 150 people.
 IF NOT EXISTS (SELECT 1 FROM TimesheetEntries)
 INSERT INTO TimesheetEntries (EmployeeID, WeekEnding, HoursRegular, HoursOT, ProjectCode, SubmittedBy, ApprovedBy, ApprovalDate)
-SELECT TOP 500
+SELECT
     e.EmployeeID,
-    DATEADD(day, -(ABS(CHECKSUM(NEWID())) % 180), GETDATE()),
-    40.0,
-    ABS(CHECKSUM(NEWID())) % 10,
+    DATEADD(week, -r.wk, GETDATE()),
+    36.0 + (ABS(CHECKSUM(NEWID())) % 9),
+    CASE WHEN ABS(CHECKSUM(NEWID())) % 100 < 35 THEN ABS(CHECKSUM(NEWID())) % 12 ELSE 0 END,
     'PRJ-' + RIGHT('000' + CAST(ABS(CHECKSUM(NEWID())) % 50 AS NVARCHAR), 3),
     e.ADSamAccount,
     ISNULL(e.ManagerAccount, e.ADSamAccount),
-    DATEADD(day, 2, DATEADD(day, -(ABS(CHECKSUM(NEWID())) % 180), GETDATE()))
+    DATEADD(day, 2, DATEADD(week, -r.wk, GETDATE()))
 FROM Employees e
-CROSS JOIN (SELECT TOP 5 1 AS x FROM sys.objects) r
-ORDER BY NEWID()
+CROSS JOIN (SELECT 1 AS wk UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+            UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8) r
 "@
 
 # Grant PUBLIC access to LegacyPasswords (intentional!)
@@ -1037,19 +1109,12 @@ CREATE TABLE BackgroundChecks (
 if ($ADMode -and $ADUsers.Count -gt 0) {
     Write-Log "Populating HRConfidential salary data from AD + BadFS cross-reference..." "INFO"
 
-    # Build lookup from BadFS compensation CSV (same data in \\server\CorpData\Public_Company_Data\)
-    $fsCompLookup = @{}
-    foreach ($row in $BadFSCompensationData) {
-        $key = "$($row.FirstName)_$($row.LastName)".ToLower()
-        if ($row.BaseSalary -and $row.BonusTarget) {
-            $fsCompLookup[$key] = @{ Salary = [int]$row.BaseSalary; Bonus = [int]($row.BonusTarget -replace '%','') }
-        }
-    }
-
-    # Build lookup from BadFS performance reviews (files in CorpShares\Users\{sam}\)
+    # Performance reviews are still indexed, but only so a salary row can cite
+    # where the matching document lives on the file share. The numbers come
+    # from the master record, not from parsing prose.
     $fsPerfLookup = @{}
     foreach ($pr in $BadFSPerfReviews) {
-        if ($pr.Name -and $pr.Salary) { $fsPerfLookup[$pr.Name] = $pr }
+        if ($pr.Name) { $fsPerfLookup[$pr.Name] = $pr }
     }
 
     $discCategories = @('Written Warning','Verbal Warning','PIP','Final Warning')
@@ -1062,82 +1127,108 @@ if ($ADMode -and $ADUsers.Count -gt 0) {
         @("hr_admin@$DomainDNS", "helpdesk@$DomainDNS")
     }
 
-    foreach ($u in ($ADUsers | Select-Object -First 100)) {
+    $salStatements  = [System.Collections.Generic.List[string]]::new()
+    $discStatements = [System.Collections.Generic.List[string]]::new()
+    $bgStatements   = [System.Collections.Generic.List[string]]::new()
+
+    $dnToSam2 = @{}
+    foreach ($au in $ADUsers) { if ($au.DistinguishedName) { $dnToSam2[$au.DistinguishedName] = $au.SamAccountName } }
+
+    foreach ($u in $ADUsers) {
         if (-not $u.SamAccountName) { continue }
         $displayName = if ($u.DisplayName) { $u.DisplayName -replace "'","''" } else { $u.SamAccountName }
         $dept  = if ($u.Department) { $u.Department -replace "'","''" } else { 'General' }
         $title = if ($u.Title) { $u.Title -replace "'","''" } else { 'Staff' }
         $sam   = $u.SamAccountName -replace "'","''"
 
-        # Resolve manager from AD for the ManagerAccount column
         $managerSam = $null
-        if ($u.Manager) {
-            $mgr = $ADUsers | Where-Object { $_.DistinguishedName -eq $u.Manager } | Select-Object -First 1
-            if ($mgr) { $managerSam = $mgr.SamAccountName -replace "'","''" }
+        if ($u.Manager -and $dnToSam2.ContainsKey($u.Manager)) {
+            $managerSam = $dnToSam2[$u.Manager] -replace "'","''"
         }
         $mgrValue = if ($managerSam) { "'$managerSam'" } else { "NULL" }
 
-        # Priority chain for salary: BadFS comp CSV > BadFS perf review > random range
-        $lookupKey = "$($u.GivenName)_$($u.Surname)".ToLower()
         $perfMatch = $fsPerfLookup[$u.DisplayName]
 
-        if ($fsCompLookup.ContainsKey($lookupKey)) {
-            $salary = $fsCompLookup[$lookupKey].Salary
-            $bonus  = $fsCompLookup[$lookupKey].Bonus
-        } elseif ($perfMatch -and $perfMatch.Salary) {
-            $salary = $perfMatch.Salary
-            $lvlComp = Get-LevelSalary -Level (Get-TitleLevel -Title $title)
-            $bonus  = $lvlComp.BonusPct
+        # One salary per person, from the master record.
+        $empRec = $EmployeeBySam[$u.SamAccountName]
+        if ($empRec) {
+            $salary     = [int]$empRec.BaseSalary
+            $bonus      = [int][double]$empRec.BonusPct
+            $reviewDate = if ($empRec.LastReviewDate) { $empRec.LastReviewDate } else { $null }
         } else {
-            $lvlComp = Get-LevelSalary -Level (Get-TitleLevel -Title $title)
-            $salary = $lvlComp.Salary
-            $bonus  = $lvlComp.BonusPct
+            $lvlComp    = Get-LevelSalary -Level (Get-TitleLevel -Title $title)
+            $salary     = $lvlComp.Salary
+            $bonus      = $lvlComp.BonusPct
+            $reviewDate = $null
         }
 
         # Add note cross-referencing the BadFS file share and perf review if they exist
+        $reviewVal = if ($reviewDate) { "'$reviewDate'" } else { "'$(Get-Date -Format 'yyyy')-04-01'" }
+
         $noteVal = ''
         if ($perfMatch) {
             $noteVal = "Perf review on file share: $($perfMatch.FilePath -replace "'","''" -replace '\\','/') | Rating: $($perfMatch.Rating)/5"
         }
 
-        Invoke-Sql -Database "HRConfidential" @"
+        $salStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM EmployeeSalaries WHERE ADSamAccount = '$sam')
 INSERT INTO EmployeeSalaries (ADSamAccount, DisplayName, Department, Title, AnnualSalary, BonusPct, ReviewDate, ManagerAccount, Notes)
-VALUES ('$sam', '$displayName', '$dept', '$title', $salary, $bonus, '$(Get-Date -Format 'yyyy')-04-01', $mgrValue, '$noteVal')
-"@
-        # 8% chance of a disciplinary record
-        if ((Get-Random -Min 1 -Max 13) -eq 1) {
-            $cat = $discCategories | Get-Random
+VALUES ('$sam', '$displayName', '$dept', '$title', $salary, $bonus, $reviewVal, $mgrValue, '$noteVal')
+"@)
+
+        # Who has a disciplinary record is not a dice roll here either: the
+        # master record already says how many warnings each person has.
+        $warnCount = 0
+        if ($empRec) {
+            $warnCount = [int]$empRec.WrittenWarnings
+            if ($empRec.OnPIP -eq 'Yes') { $warnCount++ }
+        } elseif ((Get-Random -Min 1 -Max 13) -eq 1) {
+            $warnCount = 1
+        }
+
+        for ($w = 0; $w -lt [Math]::Min($warnCount, 3); $w++) {
+            $cat = if ($empRec -and $empRec.OnPIP -eq 'Yes' -and $w -eq 0) { 'PIP' } else { $discCategories | Get-Random }
             $hro = ($hrOfficers | Get-Random) -replace "'","''"
-            Invoke-Sql -Database "HRConfidential" @"
+            $discStatements.Add(@"
 INSERT INTO Disciplinary (ADSamAccount, IncidentDate, Category, Description, HROfficer)
 VALUES ('$sam', DATEADD(day, -$(Get-Random -Min 30 -Max 730), GETDATE()),
         '$cat', 'Performance / conduct issue per manager escalation. See personnel file on \\$env:COMPUTERNAME\CorpData\Users\$sam\',
         '$hro')
-"@
+"@)
         }
     }
 
-    # Background checks - cross-reference SSN from BadFS comp CSV when available
-    foreach ($u in ($ADUsers | Select-Object -First 80)) {
+    # Background checks for everybody. SSN, date of birth, the check date and
+    # its result all come from the master record, so HR's copy agrees with the
+    # roster sitting on the file share.
+    foreach ($u in $ADUsers) {
         if (-not $u.SamAccountName) { continue }
         $sam = $u.SamAccountName -replace "'","''"
-        # If BadFS comp CSV has an SSN for this user, use the same last 4 digits
-        $lookupKey = "$($u.GivenName)_$($u.Surname)".ToLower()
-        $fsRow = $BadFSCompensationData | Where-Object { "$($_.FirstName)_$($_.LastName)".ToLower() -eq $lookupKey } | Select-Object -First 1
-        if ($fsRow -and $fsRow.SSN -and $fsRow.SSN -match '(\d{4})$') {
-            $ssn4 = $Matches[1]
-        } else {
-            $ssn4 = Get-Random -Minimum 1000 -Maximum 9999
-        }
-        $dob = Get-Date (Get-Date).AddYears(-(Get-Random -Min 25 -Max 55)).AddDays(-(Get-Random -Min 0 -Max 365)) -Format 'yyyy-MM-dd'
-        Invoke-Sql -Database "HRConfidential" @"
+        $rec = $EmployeeBySam[$u.SamAccountName]
+
+        if ($rec -and $rec.SSN -and $rec.SSN -match '(\d{4})$') { $ssn4 = $Matches[1] }
+        else { $ssn4 = Get-Random -Minimum 1000 -Maximum 9999 }
+
+        if ($rec -and $rec.DateOfBirth) { $dob = $rec.DateOfBirth }
+        else { $dob = Get-Date (Get-Date).AddYears(-(Get-Random -Min 25 -Max 55)) -Format 'yyyy-MM-dd' }
+
+        $checkVal = if ($rec -and $rec.BackgroundCheckDate) { "'$($rec.BackgroundCheckDate)'" }
+                    else { "DATEADD(day, -$(Get-Random -Min 180 -Max 1800), GETDATE())" }
+
+        $result = if ($rec -and $rec.BackgroundCheckResult -and $rec.BackgroundCheckResult -ne 'Clear') {
+                      ($rec.BackgroundCheckResult -replace "'","''")
+                  } else { 'PASS' }
+
+        $bgStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM BackgroundChecks WHERE ADSamAccount = '$sam')
 INSERT INTO BackgroundChecks (ADSamAccount, CheckDate, Vendor, SSN_Last4, DOB, Result)
-VALUES ('$sam', DATEADD(day, -$(Get-Random -Min 180 -Max 1800), GETDATE()),
-        'Sterling Background Corp', '$ssn4', '$dob', 'PASS')
-"@
+VALUES ('$sam', $checkVal, 'Sterling Background Corp', '$ssn4', '$dob', '$result')
+"@)
     }
+
+    [void](Invoke-SqlMany -Statements $salStatements  -Database "HRConfidential" -Label "salary records")
+    [void](Invoke-SqlMany -Statements $discStatements -Database "HRConfidential" -Label "disciplinary records")
+    [void](Invoke-SqlMany -Statements $bgStatements   -Database "HRConfidential" -Label "background checks")
 }
 
 # --- MISCONFIG 10: PUBLIC can SELECT salary data ---

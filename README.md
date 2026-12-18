@@ -15,6 +15,11 @@ BadderBlood distinguishes itself in another key area: it adds heavily misconfigu
 
 See [info_on_structure.md](info_on_structure.md) for statistical misconfiguration numbers and `Invoke-BadderBlood.ps1` for syntax (changing user/group/computer counts, drift %, etc.).
 
+## Why every account shares a creation date
+
+Springfield Box Factory has been making corrugated since **1994-02-03**. The old domain was built
+on the graveyard of a Novell NetWare estate and had been running for three decades until the
+instability required the whole forest to be rebuilt.
 
 ## Acknowledgments
 
@@ -47,12 +52,16 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 1. Download virtio-win.iso from https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/
 2. Download and install QEMU from https://qemu.weilnetz.de/w64/
 3. Download the win server eval ISO you want
-4. You can now cd to the QEMU dir and run this, changing the paths to reflect your install: 
+4. Create the virtual disk the install goes onto (qcow2 is sparse, so a 120G disk costs ~200 KiB until written):
+```qemu-img.exe create -f qcow2 "C:\Users\<you>\Downloads\ws2022.qcow2" 120G```
+5. You can now cd to the QEMU dir and run this, changing the paths to reflect your install: 
 ```.\qemu-system-x86_64.exe -m 16G -smp 8,sockets=1,cores=8,threads=1 -cpu Haswell-v4,vendor=GenuineIntel,+hypervisor,+kvm_pv_unhalt -machine q35 -accel whpx -drive file="C:\Users\wcdaht-srs\Downloads\ws2022.qcow2",format=qcow2,if=virtio -cdrom "C:\Users\wcdaht-srs\Downloads\SERVER_EVAL_x64FRE_en-us.iso" -drive file="C:\Users\wcdaht-srs\Downloads\virtio-win.iso",media=cdrom -boot d -vga std -net nic,model=e1000 -net user```
-5. Go through all the install steps, load storage drivers with virtio, etc
-6. Once the machine restarts, you can now use this cmd:
+6. Go through all the install steps, load storage drivers with virtio, etc
+7. Once the machine restarts, you can now use this cmd:
 ```.\qemu-system-x86_64.exe -m 16G -smp 8,sockets=1,cores=8,threads=1 -cpu Haswell-v4,vendor=GenuineIntel,+hypervisor,+kvm_pv_unhalt -machine q35 -accel whpx -drive file="C:\Users\wcdaht-srs\Downloads\ws2022.qcow2",format=qcow2,if=virtio -vga std -net nic,model=e1000 -net user,hostfwd=tcp::3390-:3389```
-7. Now you can rdp into it via localhost:3390
+8. Now you can rdp into it via localhost:3390
+
+Note: QEMU prints ```whpx: injection failed, MSI (0, 0) ... lost (c0350005)``` once at startup. It is cosmetic - the guest still boots and takes keyboard input normally. Do not "fix" it with ```kernel-irqchip=off```; that flag silences the message but wedges the guest at the Windows logo with no error.
 
 
 ## Nuking your AD (Just use snapshots instead, really dont do this)

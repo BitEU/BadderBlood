@@ -67,7 +67,7 @@ Function AddRandomToGroups {
 
     # Pre-index groups by department code in a SINGLE PASS over all groups
     # instead of O(groups * deptCodes) nested Where-Object scans
-    $deptCodes = @('BDE','HRE','FIN','OGC','FSR','AWS','ESM','SEC','ITS','GOO','AZR','TST')
+    $deptCodes = @('BDE','HRE','FIN','OGC','PRD','WHS','QUA','SAF','ENG','CSV','ESM','SEC','ITS','TST')
     $deptCodesSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($dc in $deptCodes) { [void]$deptCodesSet.Add($dc) }
 
@@ -97,7 +97,7 @@ Function AddRandomToGroups {
             $dnParts = $user.DistinguishedName -split ','
             foreach ($part in $dnParts) {
                 $ouName = ($part -replace 'OU=','').Trim()
-                if ($ouName -match '^(BDE|HRE|FIN|OGC|FSR|AWS|ESM|SEC|ITS|GOO|AZR|TST)$') {
+                if ($ouName -match '^(BDE|HRE|FIN|OGC|PRD|WHS|QUA|SAF|ENG|CSV|ESM|SEC|ITS|TST)$') {
                     $userDept = $ouName
                     break
                 }

@@ -54,29 +54,75 @@ OGC,Compliance Supervisor,7,0,Compliance Officer
 OGC,Contract Administrator,8,0,Legal Supervisor
 OGC,Legal Aide,8,0,Legal Supervisor
 OGC,Paralegal,8,0,Legal Supervisor
-FSR,VP of Field Operations,3,1,Chief Operating Officer
-FSR,Director of Field Services,4,2,VP of Field Operations
-FSR,Field Operations Supervisor,5,6,Director of Field Services
-FSR,Service Delivery Manager,5,6,Director of Field Services
-FSR,Senior Service Delivery Coordinator,8,0,Service Delivery Supervisor
-FSR,Field Supervisor,7,0,Field Operations Supervisor
-FSR,Service Delivery Supervisor,7,0,Service Delivery Manager
-FSR,Senior Field Engineer,8,0,Field Supervisor
-FSR,Field Service Technician,8,0,Field Supervisor
-FSR,Remote Support Specialist,8,0,Service Delivery Supervisor
-FSR,Installation Technician,8,0,Field Supervisor
-FSR,Dispatch Coordinator,8,0,Service Delivery Supervisor
-AWS,VP of Cloud Engineering,3,1,Chief Information Officer
-AWS,Director of Cloud Infrastructure,4,2,VP of Cloud Engineering
-AWS,AWS Engineering Manager,5,5,Director of Cloud Infrastructure
-AWS,Senior AWS Engineer,8,0,AWS Supervisor
-AWS,AWS Supervisor,7,0,AWS Engineering Manager
-AWS,AWS Cloud Engineer,8,0,AWS Supervisor
-AWS,AWS Solutions Architect,8,0,AWS Supervisor
-AWS,AWS DevOps Engineer,8,0,AWS Supervisor
-AWS,AWS Cloud Security Engineer,8,0,AWS Supervisor
-AWS,AWS Site Reliability Engineer,8,0,AWS Supervisor
-AWS,AWS Platform Engineer,8,0,AWS Supervisor
+PRD,VP of Manufacturing,3,1,Chief Operating Officer
+PRD,Plant Manager,4,2,VP of Manufacturing
+PRD,Production Manager,5,6,Plant Manager
+PRD,Converting Manager,5,4,Plant Manager
+PRD,Shift Supervisor,7,0,Production Manager
+PRD,Converting Supervisor,7,0,Converting Manager
+PRD,Printing Supervisor,7,0,Converting Manager
+PRD,Senior Machine Operator,8,0,Shift Supervisor
+PRD,Corrugator Operator,8,0,Shift Supervisor
+PRD,Die Cutter Operator,8,0,Converting Supervisor
+PRD,Flexo Press Operator,8,0,Printing Supervisor
+PRD,Folder Gluer Operator,8,0,Converting Supervisor
+PRD,Machine Operator,8,0,Shift Supervisor
+PRD,Production Associate,8,0,Shift Supervisor
+PRD,Materials Handler,8,0,Shift Supervisor
+WHS,Director of Logistics,4,1,VP of Manufacturing
+WHS,Warehouse Manager,5,4,Director of Logistics
+WHS,Shipping Manager,5,3,Director of Logistics
+WHS,Warehouse Supervisor,7,0,Warehouse Manager
+WHS,Shipping Supervisor,7,0,Shipping Manager
+WHS,Senior Logistics Coordinator,8,0,Shipping Supervisor
+WHS,Forklift Operator,8,0,Warehouse Supervisor
+WHS,Shipping Clerk,8,0,Shipping Supervisor
+WHS,Receiving Clerk,8,0,Warehouse Supervisor
+WHS,Inventory Control Specialist,8,0,Warehouse Supervisor
+WHS,Logistics Coordinator,8,0,Shipping Supervisor
+QUA,Director of Quality,4,1,VP of Manufacturing
+QUA,Quality Manager,5,3,Director of Quality
+QUA,Quality Supervisor,7,0,Quality Manager
+QUA,Senior Quality Engineer,8,0,Quality Supervisor
+QUA,Quality Engineer,8,0,Quality Supervisor
+QUA,Quality Inspector,8,0,Quality Supervisor
+QUA,Lab Technician,8,0,Quality Supervisor
+QUA,ISO Coordinator,8,0,Quality Supervisor
+QUA,Document Control Specialist,8,0,Quality Supervisor
+SAF,Director of EHS,4,1,VP of Manufacturing
+SAF,Safety Manager,5,2,Director of EHS
+SAF,Safety Supervisor,7,0,Safety Manager
+SAF,Senior Safety Specialist,8,0,Safety Supervisor
+SAF,Safety Coordinator,8,0,Safety Supervisor
+SAF,Environmental Compliance Specialist,8,0,Safety Supervisor
+SAF,Occupational Health Nurse,8,0,Safety Supervisor
+SAF,Safety Trainer,8,0,Safety Supervisor
+ENG,VP of Engineering,3,1,Chief Operating Officer
+ENG,Director of Engineering,4,2,VP of Engineering
+ENG,Maintenance Manager,5,4,Director of Engineering
+ENG,Process Engineering Manager,5,3,Director of Engineering
+ENG,Maintenance Supervisor,7,0,Maintenance Manager
+ENG,Engineering Supervisor,7,0,Process Engineering Manager
+ENG,Senior Process Engineer,8,0,Engineering Supervisor
+ENG,Process Engineer,8,0,Engineering Supervisor
+ENG,Packaging Design Engineer,8,0,Engineering Supervisor
+ENG,Structural Designer,8,0,Engineering Supervisor
+ENG,Industrial Engineer,8,0,Engineering Supervisor
+ENG,Millwright,8,0,Maintenance Supervisor
+ENG,Industrial Electrician,8,0,Maintenance Supervisor
+ENG,Maintenance Technician,8,0,Maintenance Supervisor
+ENG,Controls Technician,8,0,Maintenance Supervisor
+CSV,Director of Customer Service,4,1,Chief Revenue Officer
+CSV,Customer Service Manager,5,4,Director of Customer Service
+CSV,Order Management Manager,5,3,Director of Customer Service
+CSV,Customer Service Supervisor,7,0,Customer Service Manager
+CSV,Order Management Supervisor,7,0,Order Management Manager
+CSV,Senior Customer Service Representative,8,0,Customer Service Supervisor
+CSV,Customer Service Representative,8,0,Customer Service Supervisor
+CSV,Customer Support Specialist,8,0,Customer Service Supervisor
+CSV,Order Entry Clerk,8,0,Order Management Supervisor
+CSV,Account Coordinator,8,0,Order Management Supervisor
+CSV,Estimator,8,0,Order Management Supervisor
 ESM,Director of Endpoint Management,4,1,VP of Information Technology
 ESM,Endpoint Management Manager,5,4,Director of Endpoint Management
 ESM,Endpoint Supervisor,7,0,Endpoint Management Manager
@@ -111,26 +157,6 @@ ITS,Network Engineer,8,0,IT Supervisor
 ITS,Helpdesk Analyst,8,0,Service Desk Supervisor
 ITS,Database Administrator,8,0,IT Supervisor
 ITS,Infrastructure Engineer,8,0,IT Supervisor
-GOO,Director of Google Cloud,4,1,VP of Cloud Engineering
-GOO,GCP Engineering Manager,5,4,Director of Google Cloud
-GOO,Senior GCP Engineer,8,0,GCP Supervisor
-GOO,GCP Supervisor,7,0,GCP Engineering Manager
-GOO,GCP Cloud Engineer,8,0,GCP Supervisor
-GOO,GCP Solutions Architect,8,0,GCP Supervisor
-GOO,GCP DevOps Engineer,8,0,GCP Supervisor
-GOO,GCP Cloud Security Engineer,8,0,GCP Supervisor
-GOO,GCP Site Reliability Engineer,8,0,GCP Supervisor
-GOO,GCP Platform Engineer,8,0,GCP Supervisor
-AZR,Director of Azure Operations,4,1,VP of Cloud Engineering
-AZR,Azure Engineering Manager,5,4,Director of Azure Operations
-AZR,Senior Azure Engineer,8,0,Azure Supervisor
-AZR,Azure Supervisor,7,0,Azure Engineering Manager
-AZR,Azure Cloud Engineer,8,0,Azure Supervisor
-AZR,Azure Solutions Architect,8,0,Azure Supervisor
-AZR,Azure DevOps Engineer,8,0,Azure Supervisor
-AZR,Azure Cloud Security Engineer,8,0,Azure Supervisor
-AZR,Azure Site Reliability Engineer,8,0,Azure Supervisor
-AZR,Azure Platform Engineer,8,0,Azure Supervisor
 TST,QA Lead,5,4,IT Director
 TST,QA Supervisor,7,0,QA Lead
 TST,Automation Engineer,8,0,QA Supervisor

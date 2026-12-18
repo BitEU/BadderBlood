@@ -98,66 +98,29 @@ Write-Log "=================================================================" "I
 # TITLE LEVEL MAP  (keyword -> integer seniority 1-8)
 # ==============================================================================
 
-$TitleLevelMap = [ordered]@{
-    # Level 8 - C-suite
-    "ceo"                 = 8
-    "cfo"                 = 8
-    "coo"                 = 8
-    "cio"                 = 8
-    "ciso"                = 8
-    "president"           = 8
-    "chief"               = 8
-
-    # Level 7
-    "vice president"      = 7
-    "vp"                  = 7
-    "executive director"  = 7
-
-    # Level 6
-    "senior director"     = 6
-    "director"            = 6
-    "senior manager"      = 6
-
-    # Level 5
-    "department manager"  = 5
-    "manager"             = 5
-
-    # Level 4
-    "team lead"           = 4
-    "lead"                = 4
-    "supervisor"          = 4
-
-    # Level 3
-    "senior analyst"      = 3
-    "senior specialist"   = 3
-    "senior technician"   = 3
-    "senior"              = 3
-
-    # Level 2
-    "coordinator"         = 2
-    "analyst"             = 2
-    "specialist"          = 2
-    "technician"          = 2
-    "representative"      = 2
-    "associate"           = 2
-
-    # Level 1
-    "intern"              = 1
-    "junior"              = 1
-    "assistant"           = 1
-    "trainee"             = 1
+# Levels come from jobtitles.csv so this can never drift from the org chart.
+# Scale is 1 = CEO .. 8 = individual contributor (NOT inverted).
+$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
+$TitleLevelMap = @{}
+if (Test-Path $JobTitlesCSVPath) {
+    foreach ($j in (Import-Csv $JobTitlesCSVPath)) { $TitleLevelMap[$j.Title] = [int]$j.Level }
+    Write-Log "Loaded $($TitleLevelMap.Count) title-to-level mappings from jobtitles.csv" "INFO"
+} else {
+    Write-Log "jobtitles.csv not found at $JobTitlesCSVPath - falling back to title heuristics" "WARN"
 }
 
 function Get-TitleLevel {
     param([string]$Title)
-    if (-not $Title) { return 3 }
-    $t = $Title.ToLower()
-    foreach ($kv in $TitleLevelMap.GetEnumerator()) {
-        if ($t -contains $kv.Key -or $t -like "*$($kv.Key)*") {
-            return $kv.Value
-        }
-    }
-    return 3   # Default: mid-level
+    if (-not $Title) { return 8 }
+    if ($TitleLevelMap.ContainsKey($Title)) { return $TitleLevelMap[$Title] }
+    # Heuristic fallback, same shape as BadFS/BadSQL. There is no level 6:
+    # "Senior" is a title, not a layer, so Senior ICs are level 8.
+    if ($Title -match '^Chief |^General Counsel$') { return 2 }
+    if ($Title -match '^VP |^Vice President')      { return 3 }
+    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
+    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
+    if ($Title -match 'Supervisor')                { return 7 }
+    return 8
 }
 
 # ==============================================================================
@@ -207,11 +170,6 @@ $ApprovalItems = @(
     'new hire requisition - Inventory Coordinator',
     'software licence renewal - MRP system',
     'emergency repair quote for Baler Unit B'
-)
-
-$Departments  = @(
-    'Manufacturing', 'Sales', 'HR', 'Finance', 'IT',
-    'Legal', 'Operations', 'Quality Assurance', 'Logistics', 'Procurement'
 )
 
 $MgmtJargon   = @(

@@ -1,2 +1,6 @@
 /.claude
 /answer
+
+# Generated employee master record (synthetic PII)
+/content/employee_master.csv
+/content/all_user_passwords.csv

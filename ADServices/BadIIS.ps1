@@ -109,6 +109,19 @@ $PrimarySubnet = if ($DCIPs) {
 } else { "10.10.0.0/24" }
 
 # --- Leadership: Pull C-suite and VP-level users from AD ---
+# ---- EMPLOYEE MASTER RECORD -------------------------------------------------
+# Same file BadFS and BadSQL read, so the public directory agrees with the
+# file share and the HR database about who has worked here since when.
+$EmployeeMaster = @()
+$EmployeeBySam  = @{}
+$MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
+if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
+if (Test-Path $MasterCsvPath) {
+    $EmployeeMaster = @(Import-Csv $MasterCsvPath)
+    foreach ($emp in $EmployeeMaster) { $EmployeeBySam[$emp.SamAccountName] = $emp }
+    Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people" "SUCCESS"
+}
+
 $LeadershipTitles = @('Chief Executive Officer','Chief Operating Officer','Chief Financial Officer',
     'Chief Information Security Officer','Chief Information Officer','General Counsel',
     'Chief People Officer','Chief Revenue Officer','VP of Information Technology',
@@ -116,7 +129,7 @@ $LeadershipTitles = @('Chief Executive Officer','Chief Operating Officer','Chief
 
 $LeadershipUsers = @()
 foreach ($ltitle in $LeadershipTitles) {
-    $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department,Office -ErrorAction SilentlyContinue |
+    $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department,Office,SamAccountName -ErrorAction SilentlyContinue |
              Select-Object -First 1
     if ($found) { $LeadershipUsers += $found }
 }
@@ -532,10 +545,17 @@ if ($LeadershipUsers.Count -gt 0) {
         $title       = if ($leader.Title) { $leader.Title } else { "Executive" }
         $dept        = if ($leader.Department) { $leader.Department } else { "Corporate" }
         $office      = if ($leader.Office) { $leader.Office } else { "HQ" }
-        $leadershipRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td></tr>' -f $displayName,$title,$dept,$office) + "`n"
+
+        # Years of service from the master record, not invented here.
+        $since = "&mdash;"
+        $rec = $EmployeeBySam[$leader.SamAccountName]
+        if ($rec -and $rec.HireDate) {
+            $since = "{0} ({1} yrs)" -f ([datetime]$rec.HireDate).Year, [int][double]$rec.ServiceYears
+        }
+        $leadershipRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f $displayName,$title,$dept,$office,$since) + "`n"
     }
 } else {
-    $leadershipRows = ('            <tr><td colspan="4"><em>Directory data not available. Contact helpdesk@{0}</em></td></tr>' -f $DomainDNS) + "`n"
+    $leadershipRows = ('            <tr><td colspan="5"><em>Directory data not available. Contact helpdesk@{0}</em></td></tr>' -f $DomainDNS) + "`n"
 }
 
 # Department headcount summary
@@ -547,10 +567,12 @@ $deptCodes = @{
     'ITS' = 'Information Technology Services'
     'SEC' = 'Information Security'
     'OGC' = 'Office of the General Counsel'
-    'FSR' = 'Field Services'
-    'AWS' = 'AWS Cloud Engineering'
-    'AZR' = 'Azure Operations'
-    'GOO' = 'Google Cloud'
+    'PRD' = 'Production'
+    'WHS' = 'Warehouse'
+    'QUA' = 'Quality Assurance'
+    'SAF' = 'Safety'
+    'ENG' = 'Engineering'
+    'CSV' = 'Customer Service'
     'ESM' = 'Endpoint System Management'
     'TST' = 'QA / Testing'
 }
@@ -607,7 +629,7 @@ $aboutHtml = @'
         <h2>Leadership Team</h2>
         <p>The following personnel are listed in the company directory as of the last AD sync. For org chart access, log into the Employee Portal.</p>
         <table>
-            <tr><th>Name</th><th>Title</th><th>Department</th><th>Office</th></tr>
+            <tr><th>Name</th><th>Title</th><th>Department</th><th>Office</th><th>With company since</th></tr>
 ##LEADERSHIPROWS##
         </table>
 

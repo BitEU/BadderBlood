@@ -73,9 +73,9 @@ if (Test-Path (Join-Path $NamesDir "familynames-usa-top1000.txt")) {
 }
 
 # 1B. Load BadderBlood Organizational Data CSVs
-$DeptsCSVPath = Join-Path $PSScriptRoot "..\AD_Data\AD_Departments.csv"
-$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\AD_Data\jobtitles.csv"
-$OfficesCSVPath = Join-Path $PSScriptRoot "..\AD_Data\offices.csv"
+$DeptsCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\AD_Departments.csv"
+$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
+$OfficesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\offices.csv"
 
 # Try to load CSVs if available (fallback method)
 $csvDepts = @()
@@ -102,6 +102,45 @@ if (Test-Path $OfficesCSVPath) {
 # Levels 1-8 map to realistic corporate compensation bands
 $global:TitleLevelMap = @{}
 foreach ($j in $csvJobs) { $global:TitleLevelMap[$j.Title] = [int]$j.Level }
+
+# ---- EMPLOYEE MASTER RECORD -------------------------------------------------
+# One row per person, written by CreateUsers.ps1 BEFORE Active Directory was
+# populated. It is the source of truth for salary, hire date and everything a
+# resume claims, so nothing here has to invent a number of its own.
+$global:EmployeeMaster   = @()
+$global:EmployeeBySam    = @{}
+$MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
+if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
+if (Test-Path $MasterCsvPath) {
+    $global:EmployeeMaster = @(Import-Csv $MasterCsvPath)
+    foreach ($emp in $global:EmployeeMaster) { $global:EmployeeBySam[$emp.SamAccountName] = $emp }
+    Write-Host "[+] Loaded employee master record: $($global:EmployeeMaster.Count) people" -ForegroundColor Green
+} else {
+    Write-Warning "employee_master.csv not found - salaries and hire dates will not be consistent with AD."
+}
+
+# Real titles per department, so nothing ever has to invent one. Weighted to
+# the working levels (7 supervisor / 8 staff) because that is most of a plant.
+$global:TitlesByDept = @{}
+foreach ($j in $csvJobs) {
+    if (-not $global:TitlesByDept.ContainsKey($j.Acronym)) {
+        $global:TitlesByDept[$j.Acronym] = [System.Collections.Generic.List[string]]::new()
+    }
+    $global:TitlesByDept[$j.Acronym].Add($j.Title)
+    if ([int]$j.Level -ge 7) { $global:TitlesByDept[$j.Acronym].Add($j.Title) }
+}
+
+function Get-TitleForDept {
+    param([string]$DeptAcronym)
+    if ($global:TitlesByDept.ContainsKey($DeptAcronym)) {
+        return ($global:TitlesByDept[$DeptAcronym] | Get-Random)
+    }
+    if ($global:TitlesByDept.Count -gt 0) {
+        $anyDept = $global:TitlesByDept.Keys | Get-Random
+        return ($global:TitlesByDept[$anyDept] | Get-Random)
+    }
+    return "Production Associate"
+}
 
 function Get-LevelCompensation {
     param([int]$Level)
@@ -135,12 +174,13 @@ function Get-TitleLevel {
     param([string]$Title)
     if ($global:TitleLevelMap.ContainsKey($Title)) { return $global:TitleLevelMap[$Title] }
     # Heuristic fallback for titles not in CSV
-    if ($Title -match '^Chief ')       { return 2 }
-    if ($Title -match '^VP ')          { return 3 }
-    if ($Title -match '^Director ')    { return 4 }
-    if ($Title -match '^Manager |Manager$') { return 5 }
-    if ($Title -match '^Senior ')      { return 6 }
-    if ($Title -match 'Lead')          { return 7 }
+    # Levels are 1=CEO .. 8=individual contributor. There is no level 6:
+    # "Senior" is a title, not a layer, so Senior ICs are level 8.
+    if ($Title -match '^Chief |^General Counsel$') { return 2 }
+    if ($Title -match '^VP |^Vice President')      { return 3 }
+    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
+    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
+    if ($Title -match 'Supervisor')                { return 7 }
     return 8
 }
 
@@ -155,11 +195,13 @@ $AcronymJargonMap = @{
     "BDE" = @("Conversion Rate", "Funnel", "Upsell", "Churn", "Quota", "B2B")
     "SEC" = @("SOC", "Incident Response", "Threat Hunting", "Penetration Testing", "Vulnerability Scan", "GRC")
     "OGC" = @("Liability", "Indemnification", "Jurisdiction", "Litigation", "Due Diligence")
-    "AWS" = @("EC2", "S3 Bucket", "IAM Policy", "VPC Peering", "Lambda", "CloudFormation")
-    "GOO" = @("GKE", "BigQuery", "Cloud Run", "IAM Roles", "Anthos", "Compute Engine")
-    "AZR" = @("Entra ID", "ARM Templates", "Blob Storage", "ExpressRoute", "AKS")
+    "PRD" = @("Corrugator", "Flute Profile", "Run Rate", "Changeover", "Board Combination", "Scrap Rate")
+    "WHS" = @("Pallet Count", "Cycle Count", "Bill of Lading", "Dock Door", "Load Plan", "FIFO")
+    "QUA" = @("ECT", "Burst Test", "ISO 9001", "Nonconformance", "CAPA", "Incoming Inspection")
+    "SAF" = @("Lockout/Tagout", "Near Miss", "OSHA Recordable", "JSA", "PPE", "Hazard Assessment")
+    "ENG" = @("Die-Line", "Preventive Maintenance", "Downtime", "Tooling", "Throughput", "Root Cause")
+    "CSV" = @("Order Entry", "Lead Time", "Quote", "Backorder", "Ship Date", "Customer Spec")
     "ESM" = @("Intune", "SCCM", "Patch Management", "Endpoint Protection", "MDM")
-    "FSR" = @("Dispatch", "On-site", "Truck Roll", "Hardware Swap", "Client Site")
     "CORP" = @("Synergy", "Market Share", "Shareholder Value", "C-Suite", "Board of Directors")
 }
 
@@ -320,30 +362,122 @@ $global:SoftSkills = @(
 )
 
 $global:TechSkills = @(
-    "Python", "Java", "C++", "C#", "JavaScript", "HTML/CSS", "React", "Angular", 
-    "Vue.js", "Node.js", "SQL", "AWS", "Azure", "GCP", "Kubernetes", "Git",
-    "Ruby", "PHP", "Swift", "Kotlin", "Go", "Rust", "TypeScript", "R", "Perl", 
-    "Scala", "Docker", "Terraform", "Jenkins", "Ansible", "Linux", "Bash", 
-    "PowerShell", "MongoDB", "PostgreSQL", "Redis", "Elasticsearch", "Kafka", 
-    "GraphQL", "Spring Boot", "Django", "Flask", "Express.js", "Tailwind CSS", 
-    "Sass", "Figma", "Jira", "Datadog"
+    "SAP ERP", "Kiwiplan", "AutoCAD", "ArtiosCAD", "Six Sigma Green Belt", "Lean Manufacturing",
+    "5S", "Kaizen", "Root Cause Analysis", "SPC", "OSHA 30", "Lockout/Tagout",
+    "Forklift Certification", "Flexo Press Operation", "Corrugator Setup", "Die Cutting",
+    "Folder-Gluer Setup", "Rotary Die Setup", "Preventive Maintenance", "PLC Troubleshooting",
+    "Allen-Bradley PLC", "Hydraulics", "Pneumatics", "Welding", "Millwright",
+    "ISO 9001", "FSC Chain of Custody", "ECT/Burst Testing", "Incoming Inspection",
+    "Inventory Control", "Cycle Counting", "Shipping and Receiving", "Freight Brokerage",
+    "Bill of Lading", "Customer Service", "Order Entry", "Estimating", "CRM",
+    "Excel", "SQL", "PowerShell", "Active Directory", "Microsoft 365", "Windows Server"
 )
 
+# Customers the plant sells boxes to. Used for accounts, audits and orders.
+$global:Customers = @(
+    "Kwik-E-Mart", "Krusty Burger", "Lard Lad Donuts", "Duff Brewery", "Try-N-Save",
+    "Springfield Nuclear Power Plant", "Moes Tavern", "Luigis Pizza", "Buzz Cola",
+    "Costingtons", "Sprawl-Mart", "Monstromart", "Ogdenville Dairy", "Shelbyville Foods",
+    "Capital City Goofball Supply", "Bort License Plates", "Southern Cracker"
+)
+
+# Freight carriers. Switching between these is a recurring plant-wide memo.
+$global:Carriers = @(
+    "Boxed N Kisses Freight", "American Shipping Services", "USPS Ground Advantage",
+    "Shelbyville Trucking", "Ogdenville Logistics", "Capital City Carriers",
+    "Gorgeous Grampa Transport"
+)
+
+# Plant equipment, referenced by maintenance logs, schedules and handovers.
+$global:PlantEquipment = @(
+    "Corrugator #1", "Corrugator #2", "Flexo Folder Gluer A", "Flexo Folder Gluer B",
+    "Rotary Die Cutter 3", "Flatbed Die Cutter 1", "Baler Unit B", "Strapper #4",
+    "Palletizer 2", "Stitcher 7", "Ink Mixer 1", "Forklift #7", "Reach Truck #3",
+    "Stacker 5", "Bundle Breaker 2"
+)
+
+$global:BoardGrades = @(
+    "32 ECT C-Flute", "44 ECT B-Flute", "200# Test C-Flute", "275# Test BC-Flute",
+    "40 ECT E-Flute", "51 ECT BC-Flute", "23 ECT Single Face", "48 ECT B-Flute"
+)
+
+$global:ShiftNames = @("1st Shift", "2nd Shift", "3rd Shift")
+
+# Project / team folder naming. Projects are NOT an IT-only idea: legal runs
+# matters, sales runs accounts, quality runs customer audits, the plant runs
+# capital projects. Keyed by department acronym.
+$global:DeptProjectPools = @{
+    'PRD' = @("Line 3 Upgrade", "Corrugator Rebuild", "Plant 2 Expansion", "Scrap Reduction Initiative",
+              "Changeover Time Reduction", "Night Shift Staffing Plan", "Waste Stream Review")
+    'WHS' = @("Dock Door Expansion", "Carrier Transition", "Racking Replacement", "Cycle Count Overhaul",
+              "Load Plan Optimization", "Trailer Pool Review")
+    'QUA' = @("ISO 9001 Recertification", "Customer Audit - {CUST}", "NCR Reduction Program",
+              "Lab Equipment Calibration", "FSC Chain of Custody", "Supplier Qualification - {CUST}")
+    'SAF' = @("OSHA Recordable Reduction", "Lockout-Tagout Rollout", "Forklift Safety Program",
+              "Emergency Evacuation Plan", "Hearing Conservation Program")
+    'ENG' = @("Die-Line Library Cleanup", "Preventive Maintenance Rollout", "Line 3 Controls Retrofit",
+              "Compressed Air Survey", "Tooling Standardization")
+    'CSV' = @("Account - {CUST}", "Order Portal Rollout", "Lead Time Reduction",
+              "Quote Turnaround Project", "Customer Spec Library")
+    'BDE' = @("Account - {CUST}", "RFP - {CUST}", "Regional Expansion", "Pricing Review",
+              "Trade Show - Capital City Packaging Expo")
+    'FIN' = @("Year End Close", "Capital Budget - Line 3", "Freight Cost Audit",
+              "ERP Cost Module", "Insurance Renewal")
+    'HRE' = @("Union Contract Negotiation", "Open Enrollment", "Plant 2 Hiring Ramp",
+              "Attendance Policy Review", "Apprenticeship Program")
+    'OGC' = @("Matter {YEAR}-{NUM} - Vendor Dispute", "Matter {YEAR}-{NUM} - Workers Comp Claim",
+              "Matter {YEAR}-{NUM} - {CUST} Contract", "Trademark Renewal",
+              "Matter {YEAR}-{NUM} - Environmental Notice")
+    'ITS' = @("ERP Upgrade", "Network Refresh", "Helpdesk Portal", "Server Consolidation",
+              "Plant Wi-Fi Rollout")
+    'SEC' = @("Security Awareness Program", "Incident Response Plan", "Access Review",
+              "Vulnerability Remediation", "Phishing Simulation")
+    'ESM' = @("Windows 11 Rollout", "Patch Compliance", "Imaging Refresh", "MDM Enrollment",
+              "Kiosk Build - Plant Floor")
+    'TST' = @("UAT Environment", "Regression Suite", "Test Data Refresh", "Pilot Group")
+}
+
+# Projects that genuinely span departments. Each becomes a single folder that
+# more than one department's people work in, which is both realistic and a
+# ready-made cross-department access problem.
+$global:CrossDeptProjects = @(
+    @{ Name = "Matter {YEAR}-{NUM} - Workers Comp Claim"; Depts = @('OGC','HRE','SAF') }
+    @{ Name = "Matter {YEAR}-{NUM} - {CUST} Contract";    Depts = @('OGC','BDE','CSV') }
+    @{ Name = "Account - {CUST} National Rollout";        Depts = @('BDE','CSV','QUA') }
+    @{ Name = "Customer Audit - {CUST}";                  Depts = @('QUA','PRD','CSV') }
+    @{ Name = "Union Contract Negotiation";               Depts = @('HRE','OGC','PRD') }
+    @{ Name = "Line 3 Capital Project";                   Depts = @('ENG','PRD','FIN') }
+    @{ Name = "Carrier Transition - {CARRIER}";           Depts = @('WHS','CSV','FIN') }
+    @{ Name = "OSHA Recordable Investigation";            Depts = @('SAF','HRE','OGC') }
+)
+
+function Resolve-ProjectName {
+    param([string]$Template)
+    $n = $Template
+    if ($n -match '\{CUST\}')    { $n = $n -replace '\{CUST\}',    ($global:Customers | Get-Random) }
+    if ($n -match '\{CARRIER\}') { $n = $n -replace '\{CARRIER\}', ($global:Carriers  | Get-Random) }
+    if ($n -match '\{YEAR\}')    { $n = $n -replace '\{YEAR\}',    (Get-Random -Minimum 2022 -Maximum 2027) }
+    if ($n -match '\{NUM\}')     { $n = $n -replace '\{NUM\}',     ("{0:D3}" -f (Get-Random -Minimum 1 -Maximum 400)) }
+    return $n
+}
+
+function Get-DeptProjectNames {
+    param([string]$DeptAcronym, [int]$Count = 3)
+    $pool = if ($global:DeptProjectPools.ContainsKey($DeptAcronym)) { $global:DeptProjectPools[$DeptAcronym] } else { @("General Project") }
+    $picked = @($pool | Get-Random -Count ([Math]::Min($Count, $pool.Count)))
+    return @($picked | ForEach-Object { Resolve-ProjectName $_ })
+}
+
+# Kept for the few places that still want a generic two-word project label.
+# Plant vocabulary, not SaaS vocabulary.
 $global:ProjectPrefixes = @(
-    "Project", "Initiative", "Operation", "Code Name:", "Phase 1:", 
-    "Global", "Enterprise", "NextGen", "Quantum", "Nexus",
-    "Strategic", "Alpha", "Beta", "Delta", "Apex", "Pinnacle", "Vision", "Core", 
-    "Frontier", "Catalyst", "Vanguard", "Titan", "Phoenix", "Cyber", "Omni", 
-    "Synergy", "Dynamic", "Agile", "Stealth", "Prime"
+    "Line 1", "Line 2", "Line 3", "Plant 1", "Plant 2", "Corrugator", "Converting",
+    "Shipping", "Receiving", "Quality", "Safety", "Maintenance", "Tooling", "Press"
 )
 
 $global:ProjectSuffixes = @(
-    "Migration", "Overhaul", "Transformation", "Integration", "Deployment", 
-    "Optimization", "Expansion", "Consolidation", "Modernization",
-    "Implementation", "Redesign", "Enhancement", "Upgrade", "Refactoring", 
-    "Automation", "Restructuring", "Launch", "Rollout", "Assessment", "Audit", 
-    "Synchronization", "Pipeline", "Framework", "Matrix", "Interface", 
-    "Gateway", "Engine"
+    "Upgrade", "Rebuild", "Review", "Audit", "Expansion", "Changeover", "Retrofit",
+    "Program", "Rollout", "Assessment", "Standardization", "Cleanup", "Trial"
 )
 
 $global:MeetingTopics = @(
@@ -588,9 +722,24 @@ function Get-FakeUser {
             Name = $RealUser.Name
             SamAccountName = $RealUser.SamAccountName
             Department = if ($RealUser.Department) { $RealUser.Department } else { $global:DepartmentContexts.Keys | Get-Random }
-            Title = if ($RealUser.Title) { $RealUser.Title } else { "Staff" }
+            Title = if ($RealUser.Title) { $RealUser.Title } else { Get-TitleForDept -DeptAcronym $RealUser.Department }
             EmailAddress = if ($RealUser.EmailAddress) { $RealUser.EmailAddress } else { "$($RealUser.SamAccountName)@corp.local" }
             Manager = $RealUser.Manager
+        }
+    }
+
+    # No AD, but the master record still knows who works here.
+    if ($global:EmployeeMaster.Count -gt 0) {
+        $emp = $global:EmployeeMaster | Get-Random
+        return @{
+            GivenName      = $emp.FirstName
+            Surname        = $emp.LastName
+            Name           = $emp.DisplayName
+            SamAccountName = $emp.SamAccountName
+            Department     = $emp.DeptCode
+            Title          = $emp.Title
+            EmailAddress   = $emp.WorkEmail
+            Manager        = $null
         }
     }
 
@@ -604,7 +753,7 @@ function Get-FakeUser {
         Name = "$first $last"
         SamAccountName = ($first.Substring(0,1) + $last).ToLower()
         Department = $dept
-        Title = "$dept Specialist"
+        Title = (Get-TitleForDept -DeptAcronym $dept)
         EmailAddress = "$first.$last@corp.local".ToLower()
         Manager = $null
     }
@@ -615,51 +764,145 @@ function Get-FakeUser {
 # ==============================================================================
 
 function New-ResumeContent {
+    <#
+      Built from the person's own master record, so the resume cannot claim a
+      decade here when they were hired last year, and the schools and prior
+      employers match what every other document says about them.
+    #>
     param($User, $DeptFullName)
-    
-    $uni = $global:Universities | Get-Random
-    $deg = $global:Degrees | Get-Random
-    $comp1 = $global:Companies | Get-Random
-    $comp2 = $global:Companies | Get-Random
-    $skills = ($global:TechSkills | Get-Random -Count (Get-Random -Min 4 -Max 8)) -join ", "
+
+    $emp  = Resolve-EmployeeRecord -User $User
     $soft = ($global:SoftSkills | Get-Random -Count (Get-Random -Min 3 -Max 5)) -join ", "
 
-    # Dynamic Experience Bullets
-    $ActionVerbs = @("Spearheaded", "Architected", "Championed", "Overhauled", "Engineered", "Streamlined", "Pioneered", "Executed")
-    $Impacts = @("resulting in a 20% cost reduction.", "driving $1.2M in new ARR.", "reducing system latency by 40%.", "affecting 5,000+ global users.", "completing the initiative 2 months ahead of schedule.", "improving employee retention by 15%.")
-    $Tasks = @("cross-functional team alignment", "cloud infrastructure migration", "vendor contract negotiation", "agile workflow implementation", "legacy system deprecation")
+    if ($emp) {
+        $uni        = $emp.University
+        $deg        = $emp.Degree
+        $major      = $emp.Major
+        $gradYear   = $emp.GradYear
+        $gpa        = $emp.GPA
+        $objective  = $emp.CareerObjective
+        $certs      = $emp.Certifications
+        $email      = $emp.WorkEmail
+        $cell       = $emp.PersonalCell
+        $hireYear   = ([datetime]$emp.HireDate).Year
+        $priors     = @($emp.PriorEmployers -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+        $refName    = $emp.ReferenceName
+        $vet        = ($emp.MilitaryVeteran -eq 'Yes')
+        $branch     = $emp.MilitaryBranch
+        $milYears   = $emp.MilitaryYears
+    } else {
+        $uni        = $global:Universities | Get-Random
+        $deg        = $global:Degrees | Get-Random
+        $major      = "General Studies"
+        $gradYear   = Get-Random -Minimum 1985 -Maximum 2020
+        $gpa        = "3.$(Get-Random -Min 0 -Max 9)"
+        $objective  = "Seeking a steady role close to home."
+        $certs      = ($global:TechSkills | Get-Random -Count 3) -join "; "
+        $email      = $User.EmailAddress
+        $cell       = "555-$(Get-Random -Min 1000 -Max 9999)"
+        $hireYear   = Get-Random -Minimum 2005 -Maximum 2025
+        $priors     = @($global:Companies | Get-Random -Count 2)
+        $refName    = ""
+        $vet        = $false
+        $branch     = ""
+        $milYears   = 0
+    }
 
-    $content = @"
-# RESUME: $($User.Name)
-Email: $($User.EmailAddress) | Phone: (555) $(Get-Random -Min 100 -Max 999)-$(Get-Random -Min 1000 -Max 9999)
-Department: $DeptFullName | Title: $($User.Title)
+    # An HR coordinator did not run the corrugator. Bullets have to match the
+    # work the person actually does.
+    $deptCode = if ($emp) { $emp.DeptCode } else { "" }
+    $Verbs = @("Ran", "Set up", "Rebuilt", "Took over", "Streamlined", "Led")
 
-## SUMMARY
-Dedicated professional with extensive experience in $DeptFullName aiming to $(Get-CorporateIpsum -Sentences 1) Known for expertise in $soft.
+    $WorkByDept = @{
+        'PRD' = @{ Tasks = @("the corrugator on second shift","die changes across three presses","the folder gluer crew","changeover on Line 3","the scrap reduction push")
+                   Impacts = @("cutting changeover time by 18%.","holding scrap under 4% for six straight quarters.","bringing the line back up two shifts ahead of schedule.") }
+        'WHS' = @{ Tasks = @("the cycle count programme","the dock and trailer pool","inbound receiving","the load planning desk","inventory accuracy")
+                   Impacts = @("reducing shipping errors to under one per thousand loads.","clearing a three week backlog.","taking inventory accuracy past 99%.") }
+        'QUA' = @{ Tasks = @("incoming board inspection","the ISO 9001 audit prep","the nonconformance process","lab testing and ECT checks","supplier qualification")
+                   Impacts = @("closing out 40 open corrective actions before the ISO audit.","cutting customer complaints by a third.","passing recertification with zero majors.") }
+        'SAF' = @{ Tasks = @("the lockout-tagout rollout","monthly safety walks","new hire safety orientation","the near miss reporting programme","forklift certification")
+                   Impacts = @("going 400 days without a recordable.","lifting near miss reporting fourfold.","closing every open OSHA item before the audit.") }
+        'ENG' = @{ Tasks = @("preventive maintenance scheduling","the die-line library","the Line 3 controls retrofit","tooling standardisation","the compressed air survey")
+                   Impacts = @("cutting unplanned downtime by a quarter.","bringing PM compliance above 90%.","taking six figures out of the energy bill.") }
+        'CSV' = @{ Tasks = @("customer spec reviews","the order entry desk","quote turnaround","the top twenty accounts","the customer portal rollout")
+                   Impacts = @("pulling quote turnaround under 24 hours.","lifting on-time delivery to 97%.","keeping the account through a competitive bid.") }
+        'BDE' = @{ Tasks = @("the regional account list","new business development","the pricing review","trade show presence","the RFP response process")
+                   Impacts = @("bringing in four new accounts in a year.","growing territory revenue by 22%.","winning back a lapsed account.") }
+        'FIN' = @{ Tasks = @("month end close","the freight cost audit","the capital budget","standard costing","accounts payable")
+                   Impacts = @("pulling close from nine days to four.","recovering six figures in freight overbilling.","clearing the audit with no adjustments.") }
+        'HRE' = @{ Tasks = @("open enrollment","the hiring ramp for Plant 2","the attendance policy rewrite","new hire orientation","the apprenticeship programme")
+                   Impacts = @("cutting time to fill by three weeks.","lifting retention on second shift.","getting enrollment completed with no escalations.") }
+        'OGC' = @{ Tasks = @("contract review","the vendor dispute","trademark renewals","the compliance training rollout","records retention")
+                   Impacts = @("settling before it reached filing.","clearing a backlog of 60 contracts.","closing the matter under budget.") }
+        'ITS' = @{ Tasks = @("the ERP upgrade","the network refresh","the service desk queue","server consolidation","the plant Wi-Fi rollout")
+                   Impacts = @("cutting ticket backlog in half.","finishing the cutover over one weekend.","taking uptime past 99.9%.") }
+        'SEC' = @{ Tasks = @("the access review","incident response","the phishing simulation programme","vulnerability remediation","security awareness training")
+                   Impacts = @("closing every critical finding inside 30 days.","cutting click rate from 18% to 4%.","containing the incident within the hour.") }
+        'ESM' = @{ Tasks = @("the Windows rollout","patch compliance","the imaging process","MDM enrollment","the plant floor kiosks")
+                   Impacts = @("taking patch compliance past 95%.","cutting build time from four hours to forty minutes.","completing the rollout with no user downtime.") }
+        'TST' = @{ Tasks = @("the regression suite","UAT coordination","test data refresh","the pilot group","defect triage")
+                   Impacts = @("catching three release blockers before go live.","halving the regression run.","clearing the defect backlog.") }
+    }
 
-## EXPERIENCE
+    if ($WorkByDept.ContainsKey($deptCode)) {
+        $Tasks   = $WorkByDept[$deptCode].Tasks
+        $Impacts = $WorkByDept[$deptCode].Impacts
+    } else {
+        $Tasks   = @("day to day operations","the weekly reporting pack","process documentation","team scheduling")
+        $Impacts = @("completing it ahead of schedule.","with no escalations.","under budget.")
+    }
 
-**$comp1** - Senior $($User.Title) (2018 - Present)
-- $($ActionVerbs | Get-Random) $($Tasks | Get-Random) $(Get-CorporateIpsum -Sentences 1)
-- Managed cross-functional teams to deliver projects 15% under budget.
-- Developed workflows utilizing $skills, $($Impacts | Get-Random)
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add("# $($User.Name)")
+    $lines.Add("$($User.Title) | Springfield Box Factory")
+    $lines.Add("$email | $cell")
+    $lines.Add("")
+    $lines.Add("## OBJECTIVE")
+    $lines.Add($objective)
+    $lines.Add("")
+    $lines.Add("## EXPERIENCE")
+    $lines.Add("")
+    $lines.Add("**Springfield Box Factory** - $($User.Title) ($hireYear - Present)")
+    $lines.Add("- $($Verbs | Get-Random) $($Tasks | Get-Random), $($Impacts | Get-Random)")
+    $lines.Add("- $($Verbs | Get-Random) $($Tasks | Get-Random)")
+    $lines.Add("- Department: $DeptFullName")
+    $lines.Add("")
 
-**$comp2** - Associate (2014 - 2018)
-- Assisted in the rollout of enterprise initiatives $(Get-CorporateIpsum -Sentences 1)
-- $($ActionVerbs | Get-Random) processes, $($Impacts | Get-Random)
-- Awarded 'Employee of the Month' in Q$(Get-Random -Min 1 -Max 4) 2017.
+    # Prior jobs stack backwards from the year they started here.
+    $endYear = $hireYear
+    foreach ($prior in $priors) {
+        $span = Get-Random -Minimum 2 -Maximum 7
+        $startYear = $endYear - $span
+        if ($startYear -lt ([int]$gradYear)) { $startYear = [int]$gradYear }
+        if ($startYear -ge $endYear) { break }
+        $lines.Add("**$prior** ($startYear - $endYear)")
+        $lines.Add("- $($Verbs | Get-Random) $($Tasks | Get-Random), $($Impacts | Get-Random)")
+        $lines.Add("")
+        $endYear = $startYear
+    }
 
-## EDUCATION
-**$uni**
-$deg - Graduated 2014
-GPA: 3.$(Get-Random -Min 4 -Max 9)
+    if ($vet) {
+        $lines.Add("**United States $branch** ($([int]$gradYear) - $([int]$gradYear + [int]$milYears))")
+        $lines.Add("- Honorable discharge after $milYears years of service.")
+        $lines.Add("")
+    }
 
-## SKILLS
-- **Technical:** $skills
-- **Professional:** $soft
+    $lines.Add("## EDUCATION")
+    $lines.Add("**$uni** - $deg, $major ($gradYear)")
+    $lines.Add("GPA: $gpa")
+    $lines.Add("")
+    $lines.Add("## CERTIFICATIONS")
+    $lines.Add($certs)
+    $lines.Add("")
+    $lines.Add("## STRENGTHS")
+    $lines.Add($soft)
+    if ($refName) {
+        $lines.Add("")
+        $lines.Add("## REFERENCES")
+        $lines.Add("$refName - available on request")
+    }
 
-"@
-    return $content
+    return ($lines -join "`n")
 }
 
 function New-PerformanceReviewContent {
@@ -750,23 +993,46 @@ function New-PerformanceReviewContent {
         "Publish an internal whitepaper on best practices derived from recent project retrospectives."
     )
 
-    $score = Get-Random -Minimum 3 -Maximum 6 # 3 to 5 out of 5
-    $lvl = Get-TitleLevel -Title $User.Title
-    $comp = Get-LevelCompensation -Level $lvl
-    $salary = $comp.Salary
+    # Compensation comes from the master record so this review agrees with
+    # the roster, the resume and the SQL salary table.
+    $emp = Resolve-EmployeeRecord -User $User
+    if ($emp) {
+        $salary     = [int]$emp.BaseSalary
+        $bonusPct   = [double]$emp.BonusPct
+        $empIdStr   = $emp.EmployeeID
+        $reviewDate = $emp.LastReviewDate
+        $ratingText = $emp.LastReviewRating
+        $score = switch ($ratingText) {
+            'Outstanding'       { 5 }
+            'Exceeds'           { 4 }
+            'Meets'             { 3 }
+            'Needs Improvement' { 2 }
+            default             { 3 }
+        }
+    } else {
+        $lvl        = Get-TitleLevel -Title $User.Title
+        $comp       = Get-LevelCompensation -Level $lvl
+        $salary     = $comp.Salary
+        $bonusPct   = $comp.BonusPct
+        $empIdStr   = "EMP-$(Get-Random -Min 10000 -Max 99999)"
+        $reviewDate = Get-RandomDate -DaysBack 60
+        $score      = Get-Random -Minimum 3 -Maximum 6
+        $ratingText = @('Meets','Exceeds','Outstanding') | Get-Random
+    }
 
     $content = @"
 ======================================================================
 EMPLOYEE PERFORMANCE REVIEW - CONFIDENTIAL HR DATA
 ======================================================================
 Employee Name: $($User.Name)
-Employee ID: EMP-$(Get-Random -Min 10000 -Max 99999)
+Employee ID: $empIdStr
 Department: $DeptFullName
 Job Title: $($User.Title)
-Review Date: $(Get-RandomDate -DaysBack 60)
+Review Date: $reviewDate
 Reviewing Manager: $ManagerName
 Current Base Salary: $("{0:C0}" -f $salary)
-Recommended Bonus: $("{0:C0}" -f ($salary * $comp.BonusPct / 100))
+Recommended Bonus: $("{0:C0}" -f ($salary * $bonusPct / 100))
+Overall Rating: $ratingText
 
 ----------------------------------------------------------------------
 PERFORMANCE RATING: $score / 5
@@ -854,7 +1120,7 @@ function New-FinancialReportCSV {
     $rows = [System.Collections.Generic.List[string]]::new()
     $rows.Add("TransactionID,Date,Department,CostCenter,Category,Amount,Status,ApprovedBy")
     # Massively expanded categories
-    $categories = @("Software License", "Hardware Allocation", "Consulting", "Travel", "Marketing Ad Spend", "Legal Retainer", "Office Supplies", "Cloud Compute (AWS/Azure)", "SaaS Subscription", "Catered Lunches", "Corporate Retreat", "Compliance Audit Fee")
+    $categories = @("Corrugated Roll Stock", "Flexo Ink", "Corrugating Starch", "Die and Tooling", "Freight - Outbound", "Freight - Inbound", "Pallets", "Equipment Parts", "Contract Maintenance", "Utilities - Plant", "Safety Supplies and PPE", "Legal Retainer", "Office Supplies", "Compliance Audit Fee")
     $statuses = @("Cleared", "Pending", "In Dispute", "Reconciled", "Flagged for Review", "Rejected")
 
     $numRows = Get-Random -Minimum 50 -Maximum 200
@@ -878,43 +1144,39 @@ function New-FinancialReportCSV {
 }
 
 function New-EmployeeRosterCSV {
+    <#
+      Straight out of the master record. The global copy in the public share
+      lists EVERY employee, which is the whole point of it being a jackpot
+      file; incidental copies elsewhere are smaller extracts.
+    #>
+    param(
+        [switch]$All,
+        [string]$DeptCode = ""
+    )
+
     $rows = [System.Collections.Generic.List[string]]::new()
     $rows.Add("EmpID,LastName,FirstName,Department,Title,OfficeLocation,HireDate,BaseSalary,BonusTarget,StockOptions,SSN,HomePhone")
-    
-    $numRows = Get-Random -Minimum 100 -Maximum 300
-    for ($i = 0; $i -lt $numRows; $i++) {
-        $eid = "E$(Get-Random -Min 10000 -Max 99999)"
-        
-        if ($global:AllADUsers.Count -gt 0) {
-            $realU = $global:AllADUsers | Get-Random
-            $last = if ($realU.Surname) { $realU.Surname } else { $global:LastNames | Get-Random }
-            $first = if ($realU.GivenName) { $realU.GivenName } else { $global:FirstNames | Get-Random }
-            $deptAcronym = if ($realU.Department) { $realU.Department } else { $global:DepartmentContexts.Keys | Get-Random }
-            $deptFull = if ($global:DepartmentContexts[$deptAcronym]) { $global:DepartmentContexts[$deptAcronym].FullName } else { $deptAcronym }
-            $title = if ($realU.Title) { $realU.Title } else { "$deptAcronym Analyst" }
-        } else {
-            $last = $global:LastNames | Get-Random
-            $first = $global:FirstNames | Get-Random
-            $deptAcronym = $global:DepartmentContexts.Keys | Get-Random
-            $deptFull = if ($global:DepartmentContexts[$deptAcronym]) { $global:DepartmentContexts[$deptAcronym].FullName } else { $deptAcronym }
-            $title = "$deptFull Analyst"
-        }
 
-        $officeStr = "HQ-Floor$(Get-Random -Min 1 -Max 12)"
-        if ($global:Offices.Count -gt 0) {
-            $officeStr = ($global:Offices | Get-Random).Office
+    if ($global:EmployeeMaster.Count -gt 0) {
+        $pool = @($global:EmployeeMaster)
+        if ($DeptCode) { $pool = @($pool | Where-Object { $_.DeptCode -eq $DeptCode }) }
+        if (-not $All -and $pool.Count -gt 0) {
+            $take = [Math]::Min($pool.Count, (Get-Random -Minimum 100 -Maximum 300))
+            $pool = @($pool | Get-Random -Count $take)
         }
-        
-        $hire = Get-RandomDate -DaysBack 3000
-        $lvl = Get-TitleLevel -Title $title
-        $comp = Get-LevelCompensation -Level $lvl
-        $sal = $comp.Salary
-        $bonus = $comp.BonusPct
-        $stock = $comp.Stock
-        $ssn = Get-RandomSSN
-        $phone = "(555) $(Get-Random -Min 100 -Max 999)-$(Get-Random -Min 1000 -Max 9999)"
-        
-        $rows.Add("$eid,$last,$first,$deptFull,$title,$officeStr,$hire,$sal,$bonus%,$stock,$ssn,$phone")
+        foreach ($e in $pool) {
+            $rows.Add("$($e.EmployeeID),$($e.LastName),$($e.FirstName),$($e.Department),$($e.Title),$($e.Office),$($e.HireDate),$($e.BaseSalary),$($e.BonusPct)%,$($e.StockOptions),$($e.SSN),$($e.HomePhone)")
+        }
+        return $rows -join "`n"
+    }
+
+    # No master record (standalone run): fall back to invented rows.
+    for ($i = 0; $i -lt (Get-Random -Minimum 100 -Maximum 300); $i++) {
+        $u = Get-FakeUser
+        $deptFull = if ($global:DepartmentContexts[$u.Department]) { $global:DepartmentContexts[$u.Department].FullName } else { $u.Department }
+        $officeStr = if ($global:Offices.Count -gt 0) { ($global:Offices | Get-Random).Office } else { "Plant 1 - Springfield" }
+        $comp = Get-LevelCompensation -Level (Get-TitleLevel -Title $u.Title)
+        $rows.Add("E$(Get-Random -Min 10000 -Max 99999),$($u.Surname),$($u.GivenName),$deptFull,$($u.Title),$officeStr,$(Get-RandomDate -DaysBack 3000),$($comp.Salary),$($comp.BonusPct)%,$($comp.Stock),$(Get-RandomSSN),(555) $(Get-Random -Min 100 -Max 999)-$(Get-Random -Min 1000 -Max 9999)")
     }
     return $rows -join "`n"
 }
@@ -938,6 +1200,9 @@ function New-LegalDocumentContent {
     )
     
     $clauses = ($LegalPool | Get-Random -Count (Get-Random -Min 3 -Max 6)) -join "`n`n"
+
+    # Signed on our side by someone who actually works here.
+    $signer = Get-DocPerson
     $company = $global:Companies | Get-Random
     
     $content = @"
@@ -953,11 +1218,12 @@ $clauses
 
 IN WITNESS WHEREOF, the parties hereto have executed this Agreement as of the date first above written.
 
-COMPANY: ____________________
-Title: Authorized Signatory
+COMPANY (Springfield Box Factory): ____________________
+Name: $($signer.Name)
+Title: $($signer.Title)
 
 CLIENT ($company): ____________________
-Title: Chief Executive Officer
+Counterparty Signatory: Authorized Signatory
 "@
     return $content
 }
@@ -1315,7 +1581,7 @@ We will adopt a $($Patterns | Get-Random) approach to ensure $(($jargonList | Ge
 
 High-Level Components:
 ┌─────────────────────────────────────────────────────────────────┐
-│ Load Balancer (AWS ALB / NGINX)                                 │
+│ Load Balancer (NGINX / Windows NLB)                             │
 └──────────────────┬──────────────────────────────────────────────┘
                    │
         ┌──────────┴──────────┐
@@ -1360,7 +1626,7 @@ Authorization: Role-Based Access Control (RBAC) with fine-grained permissions
 Data Protection:
 - Encryption at rest: AES-256
 - Encryption in transit: TLS 1.3
-- Secrets management: HashiCorp Vault / AWS Secrets Manager
+- Secrets management: Windows Credential Manager / gMSA
 - PII fields encrypted with application-level encryption (field-level)
 
 Compliance: SOC 2 Type II, ISO 27001, HIPAA-ready architecture
@@ -1961,13 +2227,552 @@ Status page: https://status.corp.local
 $script:_bbParallelFileWrites = $EnableParallelFileWrites.IsPresent
 $script:_bbFileWritePool = $null
 $script:_bbFileWriteJobs = [System.Collections.Generic.List[object]]::new()
+# ==============================================================================
+# DOCUMENT TIMELINE
+# ==============================================================================
+# Nothing in a real share was created at the same instant. Each folder gets an
+# epoch; its documents cluster inside roughly a week of it, on weekday business
+# hours, and a document distributed to many folders keeps ONE identity.
+
+$global:DocNow = Get-Date
+$script:_bbFolderEpoch = @{}
+$script:_bbFolderSpan  = @{}
+
+function Register-FolderTimeline {
+    <#
+      Give a folder an explicit life: when work on it started, and how long it
+      ran. A project folder spans months, because a real Line 3 Upgrade is not
+      ten documents written in one afternoon. A home folder cannot start before
+      its owner was hired.
+    #>
+    param(
+        [string]$FolderPath,
+        [int]$SpanDays = 7,
+        [int]$MaxAgeDays = 1100,
+        [datetime]$NotBefore = [datetime]::MinValue
+    )
+
+    $floor = $global:DocNow.AddDays(-$MaxAgeDays)
+    if ($NotBefore -ne [datetime]::MinValue -and $NotBefore -gt $floor) { $floor = $NotBefore }
+
+    # Leave room for the folder's own span so it cannot run into the future.
+    $latestStart = $global:DocNow.AddDays(-$SpanDays)
+    if ($latestStart -lt $floor) { $latestStart = $floor }
+
+    $window = [int]([math]::Max(1, ($latestStart - $floor).TotalDays))
+    $script:_bbFolderEpoch[$FolderPath] = $floor.AddDays((Get-Random -Minimum 0 -Maximum $window))
+    $script:_bbFolderSpan[$FolderPath]  = [math]::Max(1, $SpanDays)
+}
+
+function Get-FolderEpoch {
+    param([string]$FolderPath)
+    if (-not $script:_bbFolderEpoch.ContainsKey($FolderPath)) {
+        Register-FolderTimeline -FolderPath $FolderPath -SpanDays 14
+    }
+    return $script:_bbFolderEpoch[$FolderPath]
+}
+
+function Get-FolderSpan {
+    param([string]$FolderPath)
+    if ($script:_bbFolderSpan.ContainsKey($FolderPath)) { return $script:_bbFolderSpan[$FolderPath] }
+    return 14
+}
+
+function New-DocTimestamp {
+    param(
+        [string]$FolderPath,
+        [int]$ClusterDays = 7,
+        [datetime]$Around = [datetime]::MinValue
+    )
+    $epoch = if ($Around -ne [datetime]::MinValue) { $Around } else { Get-FolderEpoch -FolderPath $FolderPath }
+
+    # A folder registered with its own span uses it; callers can still force a
+    # tight cluster (a memo blast) by passing ClusterDays explicitly.
+    $span = if ($PSBoundParameters.ContainsKey('ClusterDays')) { $ClusterDays } else { Get-FolderSpan -FolderPath $FolderPath }
+    if ($span -lt 1) { $span = 1 }
+
+    $created = $epoch.AddDays((Get-Random -Minimum 0 -Maximum $span))
+    $created = $created.Date.AddHours((Get-Random -Minimum 7 -Maximum 18)).AddMinutes((Get-Random -Minimum 0 -Maximum 60))
+    while ($created.DayOfWeek -eq [DayOfWeek]::Saturday -or $created.DayOfWeek -eq [DayOfWeek]::Sunday) {
+        $created = $created.AddDays(1)
+    }
+
+    # Most documents are written once; a third get revised within a few days.
+    $modified = if ((Get-Random -Minimum 1 -Maximum 100) -le 35) {
+        $created.AddHours((Get-Random -Minimum 1 -Maximum 200))
+    } else {
+        $created
+    }
+
+    if ($created  -gt $global:DocNow) { $created  = $global:DocNow.AddDays(-1) }
+    if ($modified -gt $global:DocNow) { $modified = $global:DocNow }
+    if ($modified -lt $created)       { $modified = $created }
+
+    return @{ Created = $created; Modified = $modified }
+}
+
+function Publish-SharedDocument {
+    param(
+        [string[]]$FolderPaths,
+        [string]$FileName,
+        [string]$Content,
+        [hashtable]$Stamp
+    )
+    # One document, many places: identical bytes AND identical timestamps.
+    foreach ($fp in $FolderPaths) {
+        if (-not $fp -or -not (Test-Path $fp)) { continue }
+        Write-GeneratedFile -FilePath (Join-Path $fp $FileName) -Content $Content `
+            -Created $Stamp.Created -Modified $Stamp.Modified
+    }
+}
+
+function Resolve-EmployeeRecord {
+    <#
+      Find a person's master record. Everything about them - salary, hire
+      date, schooling, prior jobs - comes from this one row, so two documents
+      about the same person can never disagree.
+    #>
+    param($User)
+    if (-not $User) { return $null }
+    if ($global:EmployeeBySam.Count -eq 0) { return $null }
+    $sam = $null
+    if ($User -is [hashtable]) { $sam = $User['SamAccountName'] } else { $sam = $User.SamAccountName }
+    if ($sam -and $global:EmployeeBySam.ContainsKey($sam)) { return $global:EmployeeBySam[$sam] }
+    return $null
+}
+
+function Get-DocPerson {
+    # Prefers a real AD user so documents never name someone who does not exist.
+    return (Get-FakeUser)
+}
+
+function Format-DocDate {
+    param([datetime]$D)
+    return $D.ToString('yyyy-MM-dd')
+}
+
+# ==============================================================================
+# PLANT DOCUMENT GENERATORS
+# ==============================================================================
+
+function New-ProductionScheduleContent {
+    param([datetime]$DocDate = (Get-Date))
+    $rows = @("Date,Shift,Line,Customer,Order,BoardGrade,QtyMSF,RunRateSqFtHr,Status")
+    for ($i = 0; $i -lt (Get-Random -Minimum 18 -Maximum 40); $i++) {
+        $d = $DocDate.AddDays((Get-Random -Minimum 0 -Maximum 7))
+        $rows += "{0},{1},Line {2},{3},SO-{4},{5},{6},{7},{8}" -f `
+            (Format-DocDate $d),
+            ($global:ShiftNames | Get-Random),
+            (Get-Random -Minimum 1 -Maximum 4),
+            ($global:Customers | Get-Random),
+            (Get-Random -Minimum 100000 -Maximum 999999),
+            ($global:BoardGrades | Get-Random),
+            (Get-Random -Minimum 5 -Maximum 400),
+            (Get-Random -Minimum 9000 -Maximum 26000),
+            (@("Scheduled","Running","Complete","Held - Material","Held - Tooling") | Get-Random)
+    }
+    return ($rows -join "`n")
+}
+
+function New-ShiftHandoverContent {
+    param([datetime]$DocDate = (Get-Date))
+    $out = Get-DocPerson; $inc = Get-DocPerson
+    $c = @()
+    $c += "SHIFT HANDOVER LOG"
+    $c += "=" * 60
+    $c += "Date:          $(Format-DocDate $DocDate)"
+    $c += "Shift Ending:  $($global:ShiftNames | Get-Random)"
+    $c += "Outgoing:      $($out.Name) ($($out.Title))"
+    $c += "Incoming:      $($inc.Name) ($($inc.Title))"
+    $c += ""
+    $c += "EQUIPMENT STATUS"
+    $c += "-" * 60
+    foreach ($eq in ($global:PlantEquipment | Get-Random -Count 5)) {
+        $c += ("  {0,-24} {1}" -f $eq, (@("Running","Running","Down - waiting on parts","Scheduled PM","Running slow - watch glue") | Get-Random))
+    }
+    $c += ""
+    $c += "OPEN ITEMS FOR NEXT SHIFT"
+    $c += "-" * 60
+    $c += "  - Order SO-$(Get-Random -Minimum 100000 -Maximum 999999) for $($global:Customers | Get-Random) still short $(Get-Random -Minimum 2 -Maximum 40) bundles"
+    $c += "  - $($global:PlantEquipment | Get-Random) needs $(@('a glue line check','blade change','ink wash-up','belt tracking adjusted') | Get-Random)"
+    $c += "  - Scrap running $(Get-Random -Minimum 3 -Maximum 14)% on Line $(Get-Random -Minimum 1 -Maximum 4), $(@('trim set too wide','warped board','score cracking') | Get-Random)"
+    $c += ""
+    $c += "Downtime this shift: $(Get-Random -Minimum 0 -Maximum 180) minutes"
+    $c += "Signed: $($out.Name)"
+    return ($c -join "`n")
+}
+
+function New-BillOfLadingContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $cust = $global:Customers | Get-Random
+    $clerk = Get-DocPerson
+    $c = @()
+    $c += "STRAIGHT BILL OF LADING - ORIGINAL - NOT NEGOTIABLE"
+    $c += "=" * 68
+    if (-not $DocId) { $DocId = "BOL-$(Get-Random -Minimum 400000 -Maximum 999999)" }
+    $c += "BOL Number:    $DocId"
+    $c += "Ship Date:     $(Format-DocDate $DocDate)"
+    $c += "Carrier:       $($global:Carriers | Get-Random)"
+    $c += "Pro Number:    $(Get-Random -Minimum 10000000 -Maximum 99999999)"
+    $c += "Trailer:       $(Get-Random -Minimum 100 -Maximum 999)"
+    $c += "Seal Number:   $(Get-Random -Minimum 1000000 -Maximum 9999999)"
+    $c += ""
+    $c += "SHIP FROM:     Springfield Box Factory, Plant $(Get-Random -Minimum 1 -Maximum 3)"
+    $c += "SHIP TO:       $cust"
+    $c += ""
+    $c += ("{0,-14}{1,-34}{2,8}{3,10}" -f "ITEM", "DESCRIPTION", "PALLETS", "WEIGHT")
+    $c += "-" * 68
+    $total = 0; $pal = 0
+    for ($i = 0; $i -lt (Get-Random -Minimum 2 -Maximum 7); $i++) {
+        $w = Get-Random -Minimum 400 -Maximum 4200
+        $pc = Get-Random -Minimum 1 -Maximum 12
+        $total += $w; $pal += $pc
+        $c += ("{0,-14}{1,-34}{2,8}{3,10}" -f ("ITM-" + (Get-Random -Minimum 1000 -Maximum 9999)),
+               ("RSC " + ($global:BoardGrades | Get-Random)), $pc, $w)
+    }
+    $c += "-" * 68
+    $c += ("{0,-48}{1,8}{2,10}" -f "TOTALS", $pal, $total)
+    $c += ""
+    $c += "Freight Charge Terms:  $(@('Prepaid','Collect','Third Party') | Get-Random)"
+    $c += "Shipper Signature:     $($clerk.Name)"
+    $c += "Title:                 $($clerk.Title)"
+    return ($c -join "`n")
+}
+
+function New-CycleCountContent {
+    param([datetime]$DocDate = (Get-Date))
+    $rows = @("CountDate,Location,SKU,Description,SystemQty,CountedQty,Variance,CountedBy")
+    $who = Get-DocPerson
+    for ($i = 0; $i -lt (Get-Random -Minimum 15 -Maximum 45); $i++) {
+        $sys = Get-Random -Minimum 0 -Maximum 900
+        $var = if ((Get-Random -Minimum 1 -Maximum 100) -le 22) { Get-Random -Minimum -30 -Maximum 30 } else { 0 }
+        $rows += "{0},{1}-{2:D2}-{3:D2},SKU-{4},{5},{6},{7},{8},{9}" -f `
+            (Format-DocDate $DocDate),
+            (@("A","B","C","D") | Get-Random), (Get-Random -Minimum 1 -Maximum 40), (Get-Random -Minimum 1 -Maximum 8),
+            (Get-Random -Minimum 10000 -Maximum 99999),
+            ("RSC " + ($global:BoardGrades | Get-Random)),
+            $sys, ($sys + $var), $var, $who.Name
+    }
+    return ($rows -join "`n")
+}
+
+function New-ISOProcedureContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $owner = Get-DocPerson
+    $num = if ($DocId) { $DocId } else { "QP-{0:D3}" -f (Get-Random -Minimum 1 -Maximum 60) }
+    $topic = @("Control of Nonconforming Product","Incoming Material Inspection","Internal Audit",
+               "Corrective and Preventive Action","Control of Documented Information",
+               "Calibration of Measuring Equipment","Customer Property Handling",
+               "Management Review","Training and Competence") | Get-Random
+    $c = @()
+    $c += "# $num - $topic"
+    $c += ""
+    $c += "| Field | Value |"
+    $c += "| :--- | :--- |"
+    $c += "| Document Number | $num |"
+    $c += "| Revision | $(Get-Random -Minimum 1 -Maximum 12) |"
+    $c += "| Effective Date | $(Format-DocDate $DocDate) |"
+    $c += "| Process Owner | $($owner.Name) |"
+    $c += "| Title | $($owner.Title) |"
+    $c += "| Standard | ISO 9001:2015 Clause $(Get-Random -Minimum 4 -Maximum 11).$(Get-Random -Minimum 1 -Maximum 5) |"
+    $c += ""
+    $c += "## 1. Purpose"
+    $c += "To define the method by which Springfield Box Factory controls $($topic.ToLower())"
+    $c += "across both the Springfield and Chicago plants."
+    $c += ""
+    $c += "## 2. Scope"
+    $c += "Applies to all corrugated product manufactured, stored or shipped by the company."
+    $c += ""
+    $c += "## 3. Responsibilities"
+    $c += "- Quality Supervisor: maintains this procedure and the associated records."
+    $c += "- Shift Supervisor: ensures the procedure is followed on the floor."
+    $c += "- Quality Inspector: performs the inspections and records the results."
+    $c += ""
+    $c += "## 4. Procedure"
+    for ($i = 1; $i -le (Get-Random -Minimum 5 -Maximum 9); $i++) {
+        $c += "$i. $(Get-CorporateIpsum -Sentences 1)"
+    }
+    $c += ""
+    $c += "## 5. Records"
+    $c += "Retained for 3 years in the Quality share. Audited annually."
+    return ($c -join "`n")
+}
+
+function New-NonconformanceContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $insp = Get-DocPerson; $disp = Get-DocPerson
+    $c = @()
+    $c += "NONCONFORMANCE REPORT (NCR)"
+    $c += "=" * 64
+    if (-not $DocId) { $DocId = "NCR-$($DocDate.Year)-$(Get-Random -Minimum 100 -Maximum 999)" }
+    $c += "NCR Number:    $DocId"
+    $c += "Raised:        $(Format-DocDate $DocDate)"
+    $c += "Customer:      $($global:Customers | Get-Random)"
+    $c += "Order:         SO-$(Get-Random -Minimum 100000 -Maximum 999999)"
+    $c += "Board Grade:   $($global:BoardGrades | Get-Random)"
+    $c += "Quantity Held: $(Get-Random -Minimum 50 -Maximum 9000) pieces"
+    $c += ""
+    $c += "DEFECT"
+    $c += "-" * 64
+    $c += "  $(@('Score cracking on fold','Print registration out by 3mm','Glue lap open','Warped board',
+                 'Incorrect flute direction','Die cut undersized','Ink colour off standard',
+                 'Crushed flutes at feed') | Get-Random)"
+    $c += ""
+    $c += "DETECTED AT"
+    $c += "-" * 64
+    $c += "  $(@('Incoming inspection','In-process check','Final audit','Customer return','Press operator') | Get-Random)"
+    $c += "  Inspector: $($insp.Name)"
+    $c += "  Title: $($insp.Title)"
+    $c += ""
+    $c += "DISPOSITION"
+    $c += "-" * 64
+    $c += "  $(@('Scrap','Rework','Use as is - customer concession','Return to supplier','Sort 100%') | Get-Random)"
+    $c += "  Approved by: $($disp.Name)"
+    $c += ""
+    $c += "ROOT CAUSE"
+    $c += "-" * 64
+    $c += "  $(Get-CorporateIpsum -Sentences 2)"
+    $c += ""
+    $c += "CORRECTIVE ACTION"
+    $c += "-" * 64
+    $c += "  $(Get-CorporateIpsum -Sentences 1)"
+    $c += "  Due: $(Format-DocDate $DocDate.AddDays((Get-Random -Minimum 7 -Maximum 60)))"
+    return ($c -join "`n")
+}
+
+function New-SafetyDataSheetContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $product = @("Flexo Water-Based Ink - Cyan","Flexo Water-Based Ink - Magenta","Corrugating Starch Adhesive",
+                 "Hot Melt Adhesive EVA","Press Wash Solvent","Anilox Roll Cleaner",
+                 "Hydraulic Oil ISO 46","Chain Lubricant") | Get-Random
+    $c = @()
+    $c += "SAFETY DATA SHEET"
+    $c += "=" * 64
+    $c += "Section 1 - Identification"
+    $c += "  Product Name:   $product"
+    if (-not $DocId) { $DocId = "SDS-$(Get-Random -Minimum 1000 -Maximum 9999)" }
+    $c += "  Product Code:   $DocId"
+    $c += "  Revision Date:  $(Format-DocDate $DocDate)"
+    $c += "  Supplier:       $(@('Ogdenville Chemical','Capital City Industrial','Shelbyville Supply') | Get-Random)"
+    $c += "  Emergency:      1-800-555-0$(Get-Random -Minimum 100 -Maximum 999)"
+    $c += ""
+    $c += "Section 2 - Hazard Identification"
+    $c += "  $(@('Causes serious eye irritation','May cause respiratory irritation',
+                 'Combustible liquid','Not classified as hazardous','Causes skin irritation') | Get-Random)"
+    $c += ""
+    $c += "Section 4 - First Aid Measures"
+    $c += "  Eyes: Flush with water for 15 minutes. Seek medical attention if irritation persists."
+    $c += "  Skin: Wash with soap and water. Remove contaminated clothing."
+    $c += "  Inhalation: Move to fresh air."
+    $c += ""
+    $c += "Section 8 - Exposure Controls / PPE"
+    $c += "  Safety glasses with side shields. Nitrile gloves. Adequate ventilation at the press."
+    $c += ""
+    $c += "Section 13 - Disposal"
+    $c += "  Dispose of in accordance with local regulations. Do not pour into the storm drain."
+    $c += ""
+    $c += "This SDS must be available at every point of use on the plant floor."
+    return ($c -join "`n")
+}
+
+function New-DieLineSpecContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $eng = Get-DocPerson
+    $cust = $global:Customers | Get-Random
+    $style = @("RSC - Regular Slotted Container","HSC - Half Slotted Container","FOL - Full Overlap",
+               "Die Cut Mailer","Five Panel Folder","Tray and Lid","Bliss Box") | Get-Random
+    $c = @()
+    $c += "DIE-LINE SPECIFICATION"
+    $c += "=" * 64
+    if (-not $DocId) { $DocId = "DIE-$(Get-Random -Minimum 10000 -Maximum 99999)" }
+    $c += "Die Number:    $DocId"
+    $c += "Issued:        $(Format-DocDate $DocDate)"
+    $c += "Revision:      $(Get-Random -Minimum 1 -Maximum 9)"
+    $c += "Customer:      $cust"
+    $c += "Style:         $style"
+    $c += "Board:         $($global:BoardGrades | Get-Random)"
+    $c += ""
+    $c += "INTERNAL DIMENSIONS (inches)"
+    $c += "-" * 64
+    $c += ("  Length {0}   Width {1}   Depth {2}" -f (Get-Random -Minimum 4 -Maximum 48),
+            (Get-Random -Minimum 4 -Maximum 40), (Get-Random -Minimum 2 -Maximum 36))
+    $c += ""
+    $c += "SCORES AND SLOTS"
+    $c += "-" * 64
+    $c += "  Score allowance: $(Get-Random -Minimum 1 -Maximum 9)/32 in"
+    $c += "  Slot width:      $(Get-Random -Minimum 1 -Maximum 5)/8 in"
+    $c += "  Joint:           $(@('Glued','Stitched','Taped') | Get-Random)"
+    $c += "  Blank size:      $(Get-Random -Minimum 20 -Maximum 120) x $(Get-Random -Minimum 20 -Maximum 90) in"
+    $c += ""
+    $c += "PRINT"
+    $c += "-" * 64
+    $c += "  Colours: $(Get-Random -Minimum 0 -Maximum 5)   Plate set: PLT-$(Get-Random -Minimum 1000 -Maximum 9999)"
+    $c += "  Coverage: $(Get-Random -Minimum 5 -Maximum 80)%"
+    $c += ""
+    $c += "Prepared by: $($eng.Name)"
+    $c += "Title: $($eng.Title)"
+    $c += "CAD file: ArtiosCAD ARD-$(Get-Random -Minimum 10000 -Maximum 99999).ard"
+    return ($c -join "`n")
+}
+
+function New-MaintenanceLogContent {
+    param([datetime]$DocDate = (Get-Date))
+    $rows = @("Date,Equipment,WorkOrder,Type,Technician,DowntimeMin,PartsUsed,Notes")
+    for ($i = 0; $i -lt (Get-Random -Minimum 14 -Maximum 40); $i++) {
+        $tech = Get-DocPerson
+        $d = $DocDate.AddDays(-(Get-Random -Minimum 0 -Maximum 30))
+        $rows += "{0},{1},WO-{2},{3},{4},{5},{6},{7}" -f `
+            (Format-DocDate $d),
+            ($global:PlantEquipment | Get-Random),
+            (Get-Random -Minimum 10000 -Maximum 99999),
+            (@("Preventive","Breakdown","Preventive","Inspection","Calibration") | Get-Random),
+            $tech.Name,
+            (Get-Random -Minimum 0 -Maximum 480),
+            (@("Bearing","Belt","Glue nozzle","Anilox roll","Blade","Sensor","None","Chain","Motor") | Get-Random),
+            (@("Returned to service","Monitoring","Temporary repair - order part","Completed on schedule") | Get-Random)
+    }
+    return ($rows -join "`n")
+}
+
+function New-OrderAcknowledgementContent {
+    param([datetime]$DocDate = (Get-Date), [string]$DocId = "")
+    $rep = Get-DocPerson
+    $cust = $global:Customers | Get-Random
+    $c = @()
+    $c += "ORDER ACKNOWLEDGEMENT"
+    $c += "=" * 64
+    $c += "Springfield Box Factory"
+    $c += ""
+    if (-not $DocId) { $DocId = "ACK-$(Get-Random -Minimum 100000 -Maximum 999999)" }
+    $c += "Acknowledgement No: $DocId"
+    $c += "Date:               $(Format-DocDate $DocDate)"
+    $c += "Customer:           $cust"
+    $c += "Customer PO:        PO-$(Get-Random -Minimum 10000 -Maximum 99999)"
+    $c += "Sales Order:        SO-$(Get-Random -Minimum 100000 -Maximum 999999)"
+    $c += ""
+    $c += ("{0,-12}{1,-30}{2,10}{3,12}" -f "ITEM", "DESCRIPTION", "QTY", "UNIT PRICE")
+    $c += "-" * 64
+    $lines = Get-Random -Minimum 1 -Maximum 5
+    for ($i = 0; $i -lt $lines; $i++) {
+        $c += ("{0,-12}{1,-30}{2,10}{3,12}" -f ("ITM-" + (Get-Random -Minimum 1000 -Maximum 9999)),
+                ($style = "RSC " + ($global:BoardGrades | Get-Random)),
+                (Get-Random -Minimum 500 -Maximum 60000),
+                ("`$" + ("{0:N3}" -f (Get-Random -Minimum 1 -Maximum 4))))
+    }
+    $c += "-" * 64
+    $c += ""
+    $c += "Requested Date:  $(Format-DocDate $DocDate.AddDays((Get-Random -Minimum 10 -Maximum 45)))"
+    $c += "Promised Date:   $(Format-DocDate $DocDate.AddDays((Get-Random -Minimum 12 -Maximum 60)))"
+    $c += "Lead Time:       $(Get-Random -Minimum 10 -Maximum 35) working days"
+    $c += "FOB:             $(@('Origin','Destination') | Get-Random)"
+    $c += "Carrier:         $($global:Carriers | Get-Random)"
+    $c += ""
+    $c += "Your contact for this order:"
+    $c += "  $($rep.Name)"
+    $c += "  Title: $($rep.Title)"
+    return ($c -join "`n")
+}
+
+function New-CompanyMemoContent {
+    param(
+        [datetime]$DocDate = (Get-Date),
+        [string]$Subject = "",
+        [string]$Audience = "All Employees"
+    )
+    $from = Get-DocPerson
+    if (-not $Subject) { $Subject = "Plant Notice" }
+    $c = @()
+    $c += "MEMORANDUM"
+    $c += "=" * 64
+    $c += "TO:      $Audience"
+    $c += "FROM:    $($from.Name)"
+    $c += "Title:   $($from.Title)"
+    $c += "DATE:    $(Format-DocDate $DocDate)"
+    $c += "SUBJECT: $Subject"
+    $c += "=" * 64
+    $c += ""
+    $c += (Get-CorporateIpsum -Sentences 3)
+    $c += ""
+    $c += (Get-CorporateIpsum -Sentences 2)
+    $c += ""
+    $c += "Questions should go to your supervisor or to $($from.Name)."
+    $c += ""
+    $c += "Please post a copy on the board in your area."
+    return ($c -join "`n")
+}
+
+$global:MemoSubjectTemplates = @(
+    "Freight carrier change - {CARRIER} effective Monday",
+    "Missing pallets in the north yard - report sightings",
+    "Overtime authorization for the {CUST} run",
+    "Plant shutdown week - maintenance schedule",
+    "Parking lot resurfacing - use the south entrance",
+    "New badge readers at the dock doors",
+    "Annual physical inventory - count teams posted",
+    "Scrap bin relocation behind Line 2",
+    "Open enrollment closes Friday",
+    "Visitor safety briefing now mandatory at reception",
+    "Recycling baler downtime - hold OCC bales",
+    "Shift bid results posted in the break room",
+    "Temporary dock door closure for resurfacing",
+    "Updated lockout-tagout procedure in effect"
+)
+
+function Resolve-MemoSubject {
+    param([string]$Template)
+    $t = $Template
+    $t = $t -replace '\{CARRIER\}', ($global:Carriers  | Get-Random)
+    $t = $t -replace '\{CUST\}',    ($global:Customers | Get-Random)
+    return $t
+}
+
+function Get-MemoSubject {
+    param([string]$DeptAcronym = "")
+    return (Resolve-MemoSubject ($global:MemoSubjectTemplates | Get-Random))
+}
+
+function New-OvertimeAuthContent {
+    param([datetime]$DocDate = (Get-Date))
+    $emp = Get-DocPerson; $sup = Get-DocPerson
+    $c = @()
+    $c += "OVERTIME AUTHORIZATION"
+    $c += "=" * 60
+    $c += "Form OT-$(Get-Random -Minimum 1000 -Maximum 9999)"
+    $c += "Week Ending:   $(Format-DocDate $DocDate)"
+    $c += ""
+    $c += "Employee:      $($emp.Name)"
+    $c += "Title:         $($emp.Title)"
+    $c += "Department:    $($emp.Department)"
+    $c += "Shift:         $($global:ShiftNames | Get-Random)"
+    $c += ""
+    $c += ("{0,-14}{1,-30}{2,10}" -f "DATE", "REASON", "HOURS")
+    $c += "-" * 60
+    $total = 0
+    for ($i = 0; $i -lt (Get-Random -Minimum 1 -Maximum 5); $i++) {
+        $h = Get-Random -Minimum 2 -Maximum 12
+        $total += $h
+        $c += ("{0,-14}{1,-30}{2,10}" -f (Format-DocDate $DocDate.AddDays(-$i)),
+               (@("Customer rush order","Equipment breakdown recovery","Short staffed",
+                  "Inventory count","Changeover overrun","Trailer loading") | Get-Random), $h)
+    }
+    $c += "-" * 60
+    $c += ("{0,-44}{1,10}" -f "TOTAL OVERTIME HOURS", $total)
+    $c += ""
+    $c += "Approved by:   $($sup.Name)"
+    $c += "Title:         $($sup.Title)"
+    $c += "Cost Center:   CC-$(Get-Random -Minimum 1000 -Maximum 9999)"
+    return ($c -join "`n")
+}
+
 $script:_bbFileWriteWorker = {
     param(
         [string]$FilePath,
         [string]$Content,
         [bool]$UseFsutil,
         [long]$SizeInBytes,
-        [string]$FsutilFallback
+        [string]$FsutilFallback,
+        [long]$CreatedTicks,
+        [long]$ModifiedTicks
     )
 
     if ($UseFsutil) {
@@ -1978,6 +2783,17 @@ $script:_bbFileWriteWorker = {
         }
     } else {
         [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
+    }
+
+    # Backdate the file so the share reads as years of work, not one instant.
+    if ($CreatedTicks -gt 0) {
+        try {
+            $c = [datetime]::new($CreatedTicks)
+            $m = if ($ModifiedTicks -gt 0) { [datetime]::new($ModifiedTicks) } else { $c }
+            [System.IO.File]::SetCreationTime($FilePath, $c)
+            [System.IO.File]::SetLastWriteTime($FilePath, $m)
+            [System.IO.File]::SetLastAccessTime($FilePath, $m)
+        } catch { }
     }
 }
 
@@ -1997,10 +2813,23 @@ function Write-GeneratedFile {
         [string]$Content,
         [bool]$UseFsutil = $false,
         [long]$SizeInBytes = 0,
-        [string]$FsutilFallback = "binary placeholder"
+        [string]$FsutilFallback = "binary placeholder",
+        [datetime]$Created = [datetime]::MinValue,
+        [datetime]$Modified = [datetime]::MinValue
     )
 
     if ($null -eq $Content) { $Content = '' }
+
+    # A file with no explicit date still gets a plausible one from its folder,
+    # so nothing in the share is stamped with the moment BadFS happened to run.
+    if ($Created -eq [datetime]::MinValue) {
+        $stamp    = New-DocTimestamp -FolderPath (Split-Path $FilePath -Parent)
+        $Created  = $stamp.Created
+        $Modified = $stamp.Modified
+    }
+    if ($Modified -eq [datetime]::MinValue) { $Modified = $Created }
+    $createdTicks  = $Created.Ticks
+    $modifiedTicks = $Modified.Ticks
 
     if ($script:_bbParallelFileWrites -and $script:_bbFileWritePool) {
         $ps = [PowerShell]::Create()
@@ -2011,6 +2840,8 @@ function Write-GeneratedFile {
         $null = $ps.AddArgument($UseFsutil)
         $null = $ps.AddArgument($SizeInBytes)
         $null = $ps.AddArgument($FsutilFallback)
+        $null = $ps.AddArgument($createdTicks)
+        $null = $ps.AddArgument($modifiedTicks)
         $handle = $ps.BeginInvoke()
         $script:_bbFileWriteJobs.Add([PSCustomObject]@{ PowerShell = $ps; Handle = $handle; Path = $FilePath })
         return
@@ -2025,6 +2856,12 @@ function Write-GeneratedFile {
     } else {
         [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
     }
+
+    try {
+        [System.IO.File]::SetCreationTime($FilePath, $Created)
+        [System.IO.File]::SetLastWriteTime($FilePath, $Modified)
+        [System.IO.File]::SetLastAccessTime($FilePath, $Modified)
+    } catch { }
 }
 
 function Complete-FileWritePipeline {
@@ -2056,6 +2893,108 @@ function Complete-FileWritePipeline {
     }
 }
 
+# ==============================================================================
+# DOCUMENT ROUTING
+# ==============================================================================
+# What a department produces is what lands in its share. Sprint retrospectives
+# and API documentation belong to the IT departments; the plant floor gets
+# production schedules, die-lines and bills of lading. Memos and overtime
+# forms are the two things genuinely everyone generates.
+
+$global:DeptDocPools = @{
+    'PRD' = @('ProductionSchedule','ProductionSchedule','ShiftHandover','ShiftHandover','Memo','OvertimeAuth','MeetingMinutes','IncidentReport')
+    'WHS' = @('BillOfLading','BillOfLading','CycleCount','Memo','OvertimeAuth','MeetingMinutes','ProjectSpec')
+    'QUA' = @('ISOProcedure','Nonconformance','Nonconformance','MeetingMinutes','Memo','ProjectSpec')
+    'SAF' = @('SafetyDataSheet','IncidentReport','IncidentReport','Memo','MeetingMinutes','OvertimeAuth')
+    'ENG' = @('DieLineSpec','DieLineSpec','MaintenanceLog','MaintenanceLog','ProjectSpec','MeetingMinutes','Memo')
+    'CSV' = @('OrderAck','OrderAck','Memo','MeetingMinutes','ProjectSpec','Financial')
+    'BDE' = @('OrderAck','ProjectSpec','MeetingMinutes','Financial','Memo','Legal')
+    'FIN' = @('Financial','Financial','EmployeeRoster','MeetingMinutes','Memo','ProjectSpec')
+    'HRE' = @('Resume','PerfReview','EmployeeRoster','Memo','OvertimeAuth','MeetingMinutes')
+    'OGC' = @('Legal','Legal','MeetingMinutes','Memo','ProjectSpec')
+    'ITS' = @('SprintRetro','Standup','BugReport','TechnicalDesign','DeploymentPlan','IncidentReport','APIDoc','ProjectSpec','MeetingMinutes')
+    'SEC' = @('IncidentReport','TechnicalDesign','BugReport','MeetingMinutes','ProjectSpec','DeploymentPlan')
+    'ESM' = @('DeploymentPlan','TechnicalDesign','Standup','BugReport','MeetingMinutes','ProjectSpec')
+    'TST' = @('BugReport','SprintRetro','Standup','TechnicalDesign','MeetingMinutes')
+}
+
+# Everything a person keeps in their own home folder, whatever they do.
+$global:PersonalDocPool = @('Resume','PerfReview','Memo','OvertimeAuth','MeetingMinutes','Legal','Financial')
+
+function Get-DeptDocPool {
+    param([string]$DeptAcronym)
+    if ($global:DeptDocPools.ContainsKey($DeptAcronym)) { return $global:DeptDocPools[$DeptAcronym] }
+    return @('MeetingMinutes','Memo','ProjectSpec','Financial','OvertimeAuth')
+}
+
+function New-TypedDocument {
+    <#
+      Builds one document of the named type. Returns a hashtable describing the
+      file so the caller can write it with a single consistent timestamp.
+    #>
+    param(
+        [string]$Type,
+        [string]$DeptAcronym = "General",
+        [string]$ProjectName = "",
+        [array]$TeamMembers = @(),
+        [hashtable]$UserObj = $null,
+        [datetime]$DocDate = (Get-Date)
+    )
+
+    $DeptFull = $DeptAcronym
+    if ($global:DepartmentContexts.ContainsKey($DeptAcronym)) {
+        $DeptFull = $global:DepartmentContexts[$DeptAcronym].FullName
+    }
+    $stampName = Format-DocDate $DocDate
+    $safeProj  = if ($ProjectName) { ($ProjectName -replace '[^\w\-]', '_') } else { "General" }
+
+    switch ($Type) {
+        'ProductionSchedule' { return @{ Name = "Production_Schedule_$stampName"; Ext = ".csv"; Content = (New-ProductionScheduleContent -DocDate $DocDate) } }
+        'ShiftHandover'      { return @{ Name = "Shift_Handover_$stampName";      Ext = ".txt"; Content = (New-ShiftHandoverContent      -DocDate $DocDate) } }
+        'BillOfLading'       { $id = "BOL-$(Get-Random -Minimum 400000 -Maximum 999999)"; return @{ Name = "${id}_$stampName"; Ext = ".txt"; Content = (New-BillOfLadingContent -DocDate $DocDate -DocId $id) } }
+        'CycleCount'         { return @{ Name = "Cycle_Count_$stampName";         Ext = ".csv"; Content = (New-CycleCountContent         -DocDate $DocDate) } }
+        'ISOProcedure'       { $id = "QP-$('{0:D3}' -f (Get-Random -Minimum 1 -Maximum 60))"; return @{ Name = "${id}_Procedure"; Ext = ".md"; Content = (New-ISOProcedureContent -DocDate $DocDate -DocId $id) } }
+        'Nonconformance'     { $id = "NCR-$($DocDate.Year)-$(Get-Random -Minimum 100 -Maximum 999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-NonconformanceContent -DocDate $DocDate -DocId $id) } }
+        'SafetyDataSheet'    { $id = "SDS-$(Get-Random -Minimum 1000 -Maximum 9999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-SafetyDataSheetContent -DocDate $DocDate -DocId $id) } }
+        'DieLineSpec'        { $id = "DIE-$(Get-Random -Minimum 10000 -Maximum 99999)"; return @{ Name = "${id}_Spec"; Ext = ".txt"; Content = (New-DieLineSpecContent -DocDate $DocDate -DocId $id) } }
+        'MaintenanceLog'     { return @{ Name = "Maintenance_Log_$stampName";     Ext = ".csv"; Content = (New-MaintenanceLogContent     -DocDate $DocDate) } }
+        'OrderAck'           { $id = "ACK-$(Get-Random -Minimum 100000 -Maximum 999999)"; return @{ Name = $id; Ext = ".txt"; Content = (New-OrderAcknowledgementContent -DocDate $DocDate -DocId $id) } }
+        'OvertimeAuth'       { return @{ Name = "OT_Authorization_$stampName";    Ext = ".txt"; Content = (New-OvertimeAuthContent       -DocDate $DocDate) } }
+        'Memo'               { return @{ Name = "Memo_$stampName";                Ext = ".txt"; Content = (New-CompanyMemoContent -DocDate $DocDate -Subject (Get-MemoSubject -DeptAcronym $DeptAcronym) -Audience "$DeptFull Team") } }
+
+        'MeetingMinutes'     { return @{ Name = "Minutes_${stampName}_$DeptAcronym"; Ext = ".txt"; Content = (New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym) } }
+        'ProjectSpec'        { return @{ Name = "Project_Charter_$safeProj";      Ext = ".docx.md"; Content = (New-ProjectSpecContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym -ProjectName $ProjectName) } }
+        'Financial'          { return @{ Name = "Q$(Get-Random -Minimum 1 -Maximum 5)_Ledger_Extract_$(Get-Random -Minimum 1000 -Maximum 9999)"; Ext = ".csv"; Content = (New-FinancialReportCSV) } }
+        'EmployeeRoster'     { return @{ Name = "CONFIDENTIAL_Employee_Roster_Salaries"; Ext = ".csv"; Content = (New-EmployeeRosterCSV) } }
+        'Legal'              { return @{ Name = "Signed_NDA_$(($global:Companies | Get-Random) -replace '\s','_')"; Ext = ".pdf.txt"; Content = (New-LegalDocumentContent) } }
+
+        'Resume' {
+            $t = if ($UserObj) { $UserObj } else { Get-DocPerson }
+            return @{ Name = "Resume_$($t.GivenName)_$($t.Surname)_$($DocDate.Year)"; Ext = ".md"; Content = (New-ResumeContent -User $t -DeptFullName $DeptFull) }
+        }
+        'PerfReview' {
+            $t = if ($UserObj) { $UserObj } else { Get-DocPerson }
+            $mgr = "Unassigned"
+            if ($t.Manager) {
+                $mo = $global:AllADUsers | Where-Object { $_.DistinguishedName -eq $t.Manager } | Select-Object -First 1
+                if ($mo) { $mgr = $mo.Name }
+            }
+            if ($mgr -eq "Unassigned") { $mgr = (Get-DocPerson).Name }
+            return @{ Name = "PerfReview_$($t.SamAccountName)_CONFIDENTIAL"; Ext = ".txt"; Content = (New-PerformanceReviewContent -User $t -ManagerName $mgr -DeptFullName $DeptFull) }
+        }
+
+        'SprintRetro'     { return @{ Name = "Sprint_$(Get-Random -Minimum 1 -Maximum 30)_Retrospective_$stampName"; Ext = ".txt"; Content = (New-SprintRetrospectiveContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym -TeamMembers $TeamMembers) } }
+        'Standup'         { return @{ Name = "Standup_Notes_$stampName"; Ext = ".txt"; Content = (New-StandupNotesContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym -TeamMembers $TeamMembers) } }
+        'BugReport'       { return @{ Name = "BUG-$(Get-Random -Minimum 1000 -Maximum 9999)_$stampName"; Ext = ".md"; Content = (New-BugReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+        'TechnicalDesign' { return @{ Name = "Technical_Design_${safeProj}_v$(Get-Random -Minimum 1 -Maximum 5)"; Ext = ".md"; Content = (New-TechnicalDesignDocContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+        'DeploymentPlan'  { return @{ Name = "Deployment_Runbook_v$(Get-Random -Minimum 1 -Maximum 20)"; Ext = ".txt"; Content = (New-DeploymentPlanContent -ProjectName $ProjectName) } }
+        'IncidentReport'  { return @{ Name = "INCIDENT_INC-$(Get-Random -Minimum 10000 -Maximum 99999)_PostMortem"; Ext = ".md"; Content = (New-IncidentReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+        'APIDoc'          { return @{ Name = "API_Documentation_$safeProj"; Ext = ".md"; Content = (New-APIDocumentationContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+    }
+
+    return @{ Name = "Notes_$stampName"; Ext = ".txt"; Content = (New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym) }
+}
+
 function New-ProjectFile {
     param(
         [string]$FolderPath,
@@ -2063,96 +3002,25 @@ function New-ProjectFile {
         [string]$DepartmentAcronym = "General",
         [array]$TeamMembers = @()
     )
-    
-    $FileTypeRoll = Get-Random -Minimum 1 -Maximum 100
-    
-    $DeptFull = $DepartmentAcronym
-    if ($global:DepartmentContexts.ContainsKey($DepartmentAcronym)) {
-        $DeptFull = $global:DepartmentContexts[$DepartmentAcronym].FullName
+
+    $stamp = New-DocTimestamp -FolderPath $FolderPath
+
+    # A small share of project artifacts are binaries (drawings, decks, scans).
+    if ((Get-Random -Minimum 1 -Maximum 100) -le 8) {
+        $ext  = @('.pdf', '.pptx', '.xlsx', '.zip', '.vsdx', '.ard') | Get-Random
+        $name = "$(($ProjectName -replace '[^\w\-]','_'))_Artifact_$(Get-RandomString -Length 8)"
+        Write-GeneratedFile -FilePath (Join-Path $FolderPath ($name + $ext)) -UseFsutil $true `
+            -SizeInBytes (Get-Random -Minimum 524288 -Maximum 10485760) -FsutilFallback "binary project artifact" `
+            -Created $stamp.Created -Modified $stamp.Modified
+        return
     }
-    
-    $FileName = ""
-    $Ext = ""
-    $Content = ""
-    $UseFsutil = $false
-    
-    # Project-specific file types with higher variety
-    if ($FileTypeRoll -le 15) {
-        # Sprint Retrospective
-        $Ext = ".txt"
-        $sprintNum = Get-Random -Min 1 -Max 30
-        $FileName = "Sprint_${sprintNum}_Retrospective_$(Get-RandomDate -DaysBack 14)"
-        $Content = New-SprintRetrospectiveContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym -TeamMembers $TeamMembers
-    }
-    elseif ($FileTypeRoll -le 30) {
-        # Daily Standup Notes
-        $Ext = ".txt"
-        $FileName = "Standup_Notes_$(Get-RandomDate -DaysBack 5)"
-        $Content = New-StandupNotesContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym -TeamMembers $TeamMembers
-    }
-    elseif ($FileTypeRoll -le 40) {
-        # Bug Report / Issue
-        $Ext = ".md"
-        $FileName = "BUG-$(Get-Random -Min 1000 -Max 9999)_$(Get-RandomDate -DaysBack 10)"
-        $Content = New-BugReportContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 50) {
-        # Technical Design Document
-        $Ext = ".md"
-        $FileName = "Technical_Design_${ProjectName}_v$(Get-Random -Min 1 -Max 5)"
-        $Content = New-TechnicalDesignDocContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 60) {
-        # Deployment Plan
-        $Ext = ".txt"
-        $FileName = "Deployment_Runbook_v$(Get-Random -Min 1 -Max 20)"
-        $Content = New-DeploymentPlanContent -ProjectName $ProjectName
-    }
-    elseif ($FileTypeRoll -le 68) {
-        # Incident Report 
-        $Ext = ".md"
-        $FileName = "INCIDENT_INC-$(Get-Random -Min 10000 -Max 99999)_PostMortem"
-        $Content = New-IncidentReportContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 75) {
-        # API Documentation
-        $Ext = ".md"
-        $FileName = "API_Documentation_${ProjectName}"
-        $Content = New-APIDocumentationContent -ProjectName $ProjectName -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 82) {
-        # Project Spec (now pass ProjectName)
-        $Ext = ".docx.md"
-        $FileName = "Project_Charter_${ProjectName}"
-        $Content = New-ProjectSpecContent -DeptFullName $DeptFull -DeptAcronym $DepartmentAcronym -ProjectName $ProjectName
-    }
-    elseif ($FileTypeRoll -le 88) {
-        # Meeting Minutes (project-specific)
-        $Ext = ".txt"
-        $FileName = "${ProjectName}_Meeting_Minutes_$(Get-RandomDate -DaysBack 20)"
-        $Content = New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 93) {
-        # Financial / Budget tracking
-        $Ext = ".csv"
-        $FileName = "${ProjectName}_Budget_Tracking_Q$(Get-Random -Min 1 -Max 4)"
-        $Content = New-FinancialReportCSV
-    }
-    else {
-        # Binary project artifacts (builds, diagrams, etc.)
-        $UseFsutil = $true
-        $Ext = @('.pdf', '.pptx', '.xlsx', '.zip', '.png', '.vsdx') | Get-Random
-        $FileName = "${ProjectName}_Artifact_$(Get-RandomString -Length 8)"
-    }
-    
-    $FullPath = Join-Path $FolderPath ($FileName + $Ext)
-    
-    if ($UseFsutil) {
-        $SizeInBytes = Get-Random -Minimum 524288 -Maximum 10485760 # 512KB to 10MB
-        Write-GeneratedFile -FilePath $FullPath -UseFsutil $true -SizeInBytes $SizeInBytes -FsutilFallback "binary project artifact"
-    } else {
-        Write-GeneratedFile -FilePath $FullPath -Content $Content
-    }
+
+    $type = Get-DeptDocPool -DeptAcronym $DepartmentAcronym | Get-Random
+    $doc  = New-TypedDocument -Type $type -DeptAcronym $DepartmentAcronym -ProjectName $ProjectName `
+                              -TeamMembers $TeamMembers -DocDate $stamp.Created
+
+    Write-GeneratedFile -FilePath (Join-Path $FolderPath ($doc.Name + $doc.Ext)) -Content $doc.Content `
+        -Created $stamp.Created -Modified $stamp.Modified
 }
 
 function New-DynamicFile {
@@ -2161,88 +3029,25 @@ function New-DynamicFile {
         [string]$DepartmentAcronym = "General",
         [hashtable]$UserObj = $null
     )
-    
-    $FileTypeRoll = Get-Random -Minimum 1 -Maximum 100
-    
-    $DeptFull = $DepartmentAcronym
-    if ($global:DepartmentContexts.ContainsKey($DepartmentAcronym)) {
-        $DeptFull = $global:DepartmentContexts[$DepartmentAcronym].FullName
-    }
-    
-    $FileName = ""
-    $Ext = ""
-    $Content = ""
-    $UseFsutil = $false
 
-    if ($FileTypeRoll -le 20) {
-        # Resume
-        $Ext = ".md"
-        $TargetUser = if ($UserObj) { $UserObj } else { Get-FakeUser }
-        $FileName = "Resume_$($TargetUser.GivenName)_$($TargetUser.Surname)_$(Get-Random -Min 2020 -Max 2024)"
-        $Content = New-ResumeContent -User $TargetUser -DeptFullName $DeptFull
-    }
-    elseif ($FileTypeRoll -le 40) {
-        # Project Spec
-        $Ext = ".docx.md"
-        $Proj = "$($global:ProjectPrefixes | Get-Random)_$($global:ProjectSuffixes | Get-Random)".Replace(" ","")
-        $FileName = "Draft_Spec_$Proj"
-        $Content = New-ProjectSpecContent -DeptFullName $DeptFull -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 55) {
-        # Meeting Minutes
-        $Ext = ".txt"
-        $FileName = "Minutes_$(Get-RandomDate -DaysBack 30)_$DepartmentAcronym"
-        $Content = New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DepartmentAcronym
-    }
-    elseif ($FileTypeRoll -le 65) {
-        # Financial / CSV Data
-        $Ext = ".csv"
-        if ((Get-Random -Min 1 -Max 10) -gt 7) {
-            $FileName = "CONFIDENTIAL_Employee_Roster_Salaries"
-            $Content = New-EmployeeRosterCSV
-        } else {
-            $FileName = "Q$(Get-Random -Min 1 -Max 4)_Ledger_Extract_$(Get-Random -Min 1000 -Max 9999)"
-            $Content = New-FinancialReportCSV
-        }
-    }
-    elseif ($FileTypeRoll -le 75) {
-        # HR / Performance Review (Highly Sensitive)
-        $Ext = ".txt"
-        $TargetUser = if ($UserObj) { $UserObj } else { Get-FakeUser }
-        
-        $ManagerName = "Department Supervisor"
-        if ($TargetUser.Manager) {
-            # Try to map the AD Manager DN to a real user name
-            $ManagerObj = $global:AllADUsers | Where-Object { $_.DistinguishedName -eq $TargetUser.Manager }
-            if ($ManagerObj) { $ManagerName = $ManagerObj.Name }
-        } else {
-            $ManagerName = "$($global:FirstNames | Get-Random) $($global:LastNames | Get-Random)"
-        }
+    $stamp = New-DocTimestamp -FolderPath $FolderPath
 
-        $FileName = "PerfReview_$($TargetUser.SamAccountName)_CONFIDENTIAL"
-        $Content = New-PerformanceReviewContent -User $TargetUser -ManagerName $ManagerName -DeptFullName $DeptFull
-    }
-    elseif ($FileTypeRoll -le 85) {
-        # Legal
-        $Ext = ".pdf.txt"
-        $FileName = "Signed_NDA_$($global:Companies | Get-Random | ForEach-Object {$_ -replace '\s','_'})"
-        $Content = New-LegalDocumentContent
-    }
-    else {
-        # Binary Dummy File
-        $UseFsutil = $true
-        $Ext = @('.pdf', '.pptx', '.xlsx', '.zip', '.iso') | Get-Random
-        $FileName = "Archive_Data_$(Get-RandomString -Length 8)"
+    if ((Get-Random -Minimum 1 -Maximum 100) -le 10) {
+        $ext  = @('.pdf', '.pptx', '.xlsx', '.zip') | Get-Random
+        Write-GeneratedFile -FilePath (Join-Path $FolderPath ("Archive_Data_$(Get-RandomString -Length 8)" + $ext)) `
+            -UseFsutil $true -SizeInBytes (Get-Random -Minimum 1048576 -Maximum 15728640) `
+            -FsutilFallback "dummy archive data" -Created $stamp.Created -Modified $stamp.Modified
+        return
     }
 
-    $FullPath = Join-Path $FolderPath ($FileName + $Ext)
-    
-    if ($UseFsutil) {
-        $SizeInBytes = Get-Random -Minimum 1048576 -Maximum 15728640 # 1MB to 15MB
-        Write-GeneratedFile -FilePath $FullPath -UseFsutil $true -SizeInBytes $SizeInBytes -FsutilFallback "dummy archive data"
-    } else {
-        Write-GeneratedFile -FilePath $FullPath -Content $Content
-    }
+    # A home folder holds personal paperwork plus whatever that person's
+    # department actually produces.
+    $pool = @($global:PersonalDocPool) + @(Get-DeptDocPool -DeptAcronym $DepartmentAcronym)
+    $type = $pool | Get-Random
+    $doc  = New-TypedDocument -Type $type -DeptAcronym $DepartmentAcronym -UserObj $UserObj -DocDate $stamp.Created
+
+    Write-GeneratedFile -FilePath (Join-Path $FolderPath ($doc.Name + $doc.Ext)) -Content $doc.Content `
+        -Created $stamp.Created -Modified $stamp.Modified
 }
 
 # ==============================================================================
@@ -2295,7 +3100,7 @@ for ($i=0; $i -lt 10; $i++) {
 Write-Progress -Activity "BadFS: Public Company Data" -Status "Public files complete" -Completed
 # Guarantee a massive sensitive CSV in the public share
 $PublicRosterPath = Join-Path $PublicPath "GLOBAL_ROSTER_WITH_COMPENSATION_DO_NOT_SHARE.csv"
-Write-GeneratedFile -FilePath $PublicRosterPath -Content (New-EmployeeRosterCSV)
+Write-GeneratedFile -FilePath $PublicRosterPath -Content (New-EmployeeRosterCSV -All)
 
 # --- POPULATE DEPARTMENT SHARES ---
 Write-Host "[*] Generating Department File Shares..." -ForegroundColor Cyan
@@ -2303,11 +3108,13 @@ $Departments = $global:DepartmentContexts.Keys
 $deptStartTime = Get-Date
 $deptTotal = $Departments.Count
 $deptProgress = 0
+$script:_bbDeptPaths = @{}
 foreach ($DeptAcronym in $Departments) {
     # Name the folder using the Full Department Name for realism
     $FolderName = $global:DepartmentContexts[$DeptAcronym].FullName -replace '[<>:"/\\|?*]', ''
     $DeptPath = Join-Path $DepartmentsPath $FolderName
     New-Item -Path $DeptPath -ItemType Directory -Force | Out-Null
+    $script:_bbDeptPaths[$DeptAcronym] = $DeptPath
     
     # Generate files directly in the department root
     $NumFiles = Get-Random -Minimum ($MaxFilesPerFolder/2) -Maximum $MaxFilesPerFolder
@@ -2331,15 +3138,16 @@ foreach ($DeptAcronym in $Departments) {
     # If no groups match, create some synthetic project folders
     if ($DeptGroups.Count -eq 0) {
         Write-Verbose "No AD groups found for $DeptAcronym, creating synthetic project folders"
-        $ProjectNames = @(
-            "$($global:ProjectPrefixes | Get-Random) $($global:ProjectSuffixes | Get-Random)",
-            "$($global:ProjectPrefixes | Get-Random) $($global:ProjectSuffixes | Get-Random)",
-            "$($global:ProjectPrefixes | Get-Random) $($global:ProjectSuffixes | Get-Random)"
-        )
+        # Projects are named for what the department actually runs: legal
+        # matters, sales accounts, quality audits, plant capital projects.
+        $ProjectNames = Get-DeptProjectNames -DeptAcronym $DeptAcronym -Count 3
         foreach ($ProjName in $ProjectNames) {
             $SafeProjName = $ProjName -replace '[<>:"/\\|?*]', '_'
             $ProjectPath = Join-Path $DeptPath $SafeProjName
             New-Item -Path $ProjectPath -ItemType Directory -Force | Out-Null
+            # Projects run for months. Charter early, minutes throughout,
+            # closeout late - not ten files inside one week.
+            Register-FolderTimeline -FolderPath $ProjectPath -SpanDays (Get-Random -Minimum 60 -Maximum 540)
             
             # Generate synthetic team members for the project
             $SyntheticTeam = @()
@@ -2358,6 +3166,7 @@ foreach ($DeptAcronym in $Departments) {
             $SafeGroupName = $Group.Name -replace '[<>:"/\\|?*]', '_'
             $ProjectPath = Join-Path $DeptPath $SafeGroupName
             New-Item -Path $ProjectPath -ItemType Directory -Force | Out-Null
+            Register-FolderTimeline -FolderPath $ProjectPath -SpanDays (Get-Random -Minimum 60 -Maximum 540)
             Write-Verbose "Created project folder: $SafeGroupName"
             
             # Get actual team members from the group
@@ -2445,16 +3254,36 @@ if ($global:AllADUsers.Count -gt 0) {
 }
 
 if ($ForceLocalMode) {
-    for ($i=0; $i -lt 50; $i++) {
-        $TargetUsers += Get-FakeUser
+    if ($global:EmployeeMaster.Count -gt 0) {
+        # Draw from the master record so a local run exercises the real
+        # tenure, salary and department data instead of inventing people.
+        $sampleCount = [Math]::Min($global:EmployeeMaster.Count, 50)
+        foreach ($emp in ($global:EmployeeMaster | Get-Random -Count $sampleCount)) {
+            $TargetUsers += [PSCustomObject]@{
+                SamAccountName = $emp.SamAccountName
+                GivenName      = $emp.FirstName
+                Surname        = $emp.LastName
+                Name           = $emp.DisplayName
+                Department     = $emp.DeptCode
+                Title          = $emp.Title
+                EmailAddress   = $emp.WorkEmail
+                Manager        = $null
+            }
+        }
+        Write-Host "[+] Using $sampleCount people from the employee master record." -ForegroundColor Green
+    } else {
+        for ($i=0; $i -lt 50; $i++) {
+            $TargetUsers += Get-FakeUser
+        }
+        Write-Host "[+] Generated 50 local dummy users for file share population." -ForegroundColor Yellow
     }
-    Write-Host "[+] Generated 50 local dummy users for file share population." -ForegroundColor Yellow
 }
 
 $progress = 0
 $TotalUsers = $TargetUsers.Count
 $userHomesStartTime = Get-Date
 
+if (-not $script:_bbUserPaths) { $script:_bbUserPaths = [System.Collections.Generic.List[string]]::new() }
 foreach ($User in $TargetUsers) {
     $progress++
     if ($progress % 10 -eq 0 -or $progress -eq 1 -or $progress -eq $TotalUsers) {
@@ -2468,6 +3297,24 @@ foreach ($User in $TargetUsers) {
     
     $UserDirPath = Join-Path $UsersPath $User.SamAccountName
     New-Item -Path $UserDirPath -ItemType Directory -Force | Out-Null
+    $script:_bbUserPaths.Add($UserDirPath)
+
+    # Nothing in someone's home folder can predate the day they were hired.
+    # Tenure also sets how far back their files spread: a twenty-year veteran
+    # has two decades of clutter, a new starter has a fortnight of it.
+    $empRec    = $global:EmployeeBySam[$User.SamAccountName]
+    $hiredOn   = [datetime]::MinValue
+    $spreadDays = 400
+    if ($empRec -and $empRec.HireDate) {
+        try {
+            $hiredOn = [datetime]$empRec.HireDate
+            $tenureDays = [int]([math]::Max(14, ($global:DocNow - $hiredOn).TotalDays))
+            $spreadDays = [math]::Min($tenureDays, 2200)
+        } catch { }
+    }
+    Register-FolderTimeline -FolderPath $UserDirPath -SpanDays $spreadDays -MaxAgeDays 4000 -NotBefore $hiredOn
+    if (-not $script:_bbHireByPath) { $script:_bbHireByPath = @{} }
+    $script:_bbHireByPath[$UserDirPath] = $hiredOn
 
     # Set AD home folder, profile path, and logon script on the user now that the directory exists.
     # HomeDrive H: maps to \\SERVER\CorpData\Users\<sam>
@@ -2492,7 +3339,7 @@ foreach ($User in $TargetUsers) {
         Name = $User.Name
         SamAccountName = $User.SamAccountName
         Department = if ($User.Department) { $User.Department } else { $global:DepartmentContexts.Keys | Get-Random }
-        Title = if ($User.Title) { $User.Title } else { "Staff" }
+        Title = if ($User.Title) { $User.Title } else { Get-TitleForDept -DeptAcronym $User.Department }
         EmailAddress = if ($User.EmailAddress) { $User.EmailAddress } else { "$($User.SamAccountName)@corp.local" }
         Manager = $User.Manager
     }
@@ -2508,6 +3355,89 @@ foreach ($User in $TargetUsers) {
     }
 }
 Write-Progress -Activity "Creating User Home Directories and Data" -Completed
+
+# --- CROSS-DEPARTMENT PROJECTS ---
+# A lawsuit is not a legal-only folder: HR and Safety work the same claim, and
+# a customer account pulls in sales, customer service and quality. These sit in
+# their own tree so one folder is genuinely shared between departments, which
+# is both realistic and a ready-made cross-department access problem.
+Write-Host "[*] Creating Cross-Department Project Folders..." -ForegroundColor Cyan
+$CrossPath = Join-Path $BaseSharePath "Projects"
+New-Item -Path $CrossPath -ItemType Directory -Force | Out-Null
+
+foreach ($proj in $global:CrossDeptProjects) {
+    $pname = Resolve-ProjectName $proj.Name
+    $safe  = $pname -replace '[<>:"/\\|?*]', '_'
+    $ppath = Join-Path $CrossPath $safe
+    New-Item -Path $ppath -ItemType Directory -Force | Out-Null
+    # Cross-department work runs longest of all: a lawsuit or a capital
+    # project is measured in quarters.
+    Register-FolderTimeline -FolderPath $ppath -SpanDays (Get-Random -Minimum 180 -Maximum 900)
+
+    $stamp  = New-DocTimestamp -FolderPath $ppath
+    $readme = @()
+    $readme += "PROJECT: $pname"
+    $readme += "=" * 70
+    $readme += "Opened: $(Format-DocDate $stamp.Created)"
+    $readme += ""
+    $readme += "PARTICIPATING DEPARTMENTS"
+    $readme += "-" * 70
+    foreach ($d in $proj.Depts) {
+        $dn = if ($global:DepartmentContexts.ContainsKey($d)) { $global:DepartmentContexts[$d].FullName } else { $d }
+        $readme += ("  {0,-6}{1}" -f $d, $dn)
+    }
+    $readme += ""
+    $readme += "Everyone in the departments listed above works out of this folder."
+    Write-GeneratedFile -FilePath (Join-Path $ppath "_README_Access.txt") -Content ($readme -join "`n") `
+        -Created $stamp.Created -Modified $stamp.Modified
+
+    # Each participating department contributes its own kind of paperwork.
+    foreach ($d in $proj.Depts) {
+        for ($i = 0; $i -lt (Get-Random -Minimum 2 -Maximum 6); $i++) {
+            New-ProjectFile -FolderPath $ppath -ProjectName $pname -DepartmentAcronym $d
+        }
+    }
+}
+
+# --- PLANT-WIDE MEMOS: one document, many folders ---
+# A memo sent to the whole plant is ONE document. Every copy is byte-identical
+# and carries the same created/modified stamp, the way a real distributed file
+# does, rather than looking like 20 unrelated documents.
+Write-Host "[*] Distributing Plant-Wide Memos..." -ForegroundColor Cyan
+$memoTargets = [System.Collections.Generic.List[string]]::new()
+foreach ($dp in $script:_bbDeptPaths.Values) { $memoTargets.Add($dp) }
+if ($script:_bbUserPaths -and $script:_bbUserPaths.Count -gt 0) {
+    $sampleCount = [Math]::Min($script:_bbUserPaths.Count, 40)
+    foreach ($up in ($script:_bbUserPaths | Get-Random -Count $sampleCount)) { $memoTargets.Add($up) }
+}
+$memoTargets.Add($PublicPath)
+
+$memoCount    = 6
+$memoSubjects = @($global:MemoSubjectTemplates | Get-Random -Count $memoCount)
+for ($m = 0; $m -lt $memoCount; $m++) {
+    $subject = Resolve-MemoSubject $memoSubjects[$m]
+    $stamp   = New-DocTimestamp -FolderPath $PublicPath -ClusterDays 2
+    $content = New-CompanyMemoContent -DocDate $stamp.Created -Subject $subject -Audience "All Employees"
+
+    $base = "MEMO_$(Format-DocDate $stamp.Created)_$($subject -replace '[^\w]','_')"
+    if ($base.Length -gt 80) { $base = $base.Substring(0, 80) }
+
+    # Only people who already worked here on the day it went out can have a
+    # copy. A 2024 memo in a 2026 starter's folder is the exact kind of thing
+    # that gives a seeded lab away.
+    $eligible = [System.Collections.Generic.List[string]]::new()
+    foreach ($t in $memoTargets) {
+        $hired = if ($script:_bbHireByPath -and $script:_bbHireByPath.ContainsKey($t)) { $script:_bbHireByPath[$t] } else { [datetime]::MinValue }
+        if ($hired -ne [datetime]::MinValue -and $hired -gt $stamp.Created) { continue }
+        $eligible.Add($t)
+    }
+    if ($eligible.Count -eq 0) { continue }
+
+    $spreadCount = [Math]::Min($eligible.Count, (Get-Random -Minimum 8 -Maximum 25))
+    $spread = @($eligible | Get-Random -Count $spreadCount)
+    Publish-SharedDocument -FolderPaths $spread -FileName ($base + ".txt") -Content $content -Stamp $stamp
+}
+
 Complete-FileWritePipeline
 
 # --- LOGON SCRIPTS: drop logon.bat + Set-Wallpaper.ps1 into NETLOGON ---
