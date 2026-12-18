@@ -111,7 +111,10 @@ Function CreateComputer {
     } else {
         # ==================== SERVER ====================
         $dept = ($3lettercodes | Get-Random).NAME
-        $office = $OfficeList | Where-Object { $_.Office -like "DC-*" -or $_.Office -like "HQ-*" } | Get-Random
+        # Servers live in the HQ server room. There are no data centres: this
+        # is a box plant. The old DC-* / HQ-* filter matched nothing once the
+        # office list became two real locations.
+        $office = $OfficeList | Where-Object { $_.Office -like "*HQ*" } | Get-Random
         if (!$office) { $office = $OfficeList | Get-Random }
 
         # Server role

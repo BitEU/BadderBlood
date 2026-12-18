@@ -146,6 +146,32 @@ function Initialize-BBGeneratorCaches {
 # =====================================================================
 # TITLE SELECTION (singleton caps enforced by a running tally)
 # =====================================================================
+function Select-BBOffice {
+    <#
+      People sit where their work is: warehouse staff at the shipping end,
+      maintenance in the maintenance shop, office functions in HQ. Roughly one
+      person in ten works at the much smaller Chicago plant.
+    #>
+    param([string]$DeptCode, [Object[]]$OfficeList)
+
+    if ((Get-Random -Minimum 1 -Maximum 101) -le 10) {
+        $chi = @($OfficeList | Where-Object { $_.City -eq 'Chicago' })
+        if ($chi.Count -gt 0) { return ($chi | Get-Random) }
+    }
+
+    $preferred = switch ($DeptCode) {
+        'WHS'   { 'Springfield-Shipping' }
+        'ENG'   { 'Springfield-Maintenance' }
+        'PRD'   { 'Springfield-Plant' }
+        'QUA'   { 'Springfield-Plant' }
+        'SAF'   { 'Springfield-Plant' }
+        default { 'Springfield-HQ' }
+    }
+    $o = @($OfficeList | Where-Object { $_.Office -eq $preferred })
+    if ($o.Count -gt 0) { return $o[0] }
+    return ($OfficeList | Get-Random)
+}
+
 function Select-BBTitle {
     param([string]$DeptCode)
 
@@ -244,7 +270,7 @@ function New-EmployeeMasterSet {
         $deptName = $script:_bbDeptMap[$deptCode]
 
         # ---- office ----
-        $office = $OfficeList | Get-Random
+        $office = Select-BBOffice -DeptCode $deptCode -OfficeList $OfficeList
 
         # ---- OU, with drift ----
         $targetOU = "OU=$deptCode,OU=People,$DomainDN"

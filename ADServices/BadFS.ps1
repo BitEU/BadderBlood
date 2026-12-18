@@ -88,13 +88,15 @@ $global:Offices = @()
 if (Test-Path $OfficesCSVPath) { 
     $global:Offices = Import-Csv $OfficesCSVPath 
 } else {
-    # Fallback office data if CSV not available
+    # Fallback office data if CSV not available. Two locations only, and they
+    # must match AD_Data\offices.csv - a fallback that disagrees with the real
+    # file is worse than no fallback, because it fails silently.
     $global:Offices = @(
-        @{Office="HQ"; City="New York"; State="NY"}
-        @{Office="West Coast"; City="San Francisco"; State="CA"}
-        @{Office="Midwest Regional"; City="Chicago"; State="IL"}
-        @{Office="South Regional"; City="Austin"; State="TX"}
-        @{Office="East Coast"; City="Boston"; State="MA"}
+        @{Office="Springfield-Plant";       City="Springfield"; State="IL"}
+        @{Office="Springfield-HQ";          City="Springfield"; State="IL"}
+        @{Office="Springfield-Shipping";    City="Springfield"; State="IL"}
+        @{Office="Springfield-Maintenance"; City="Springfield"; State="IL"}
+        @{Office="Chicago-Plant";           City="Chicago";     State="IL"}
     )
 }
 
@@ -300,7 +302,7 @@ $global:Universities = @(
     "Washington University in St. Louis", "University of Notre Dame", "University of California Berkeley", 
     "University of California Los Angeles", "Emory University", "Georgetown University", 
     "Carnegie Mellon University", "University of Virginia", "University of Southern California", 
-    "New York University", "Tufts University", "University of North Carolina at Chapel Hill", 
+    "Springfield A&M", "Shelbyville State", "Ogdenville Technical Institute", 
     "Wake Forest University", "University of Florida", "University of Texas at Austin", 
     "Georgia Institute of Technology", "University of Rochester", "Boston College", "Boston University", 
     "College of William & Mary", "Brandeis University", "Case Western Reserve University", 

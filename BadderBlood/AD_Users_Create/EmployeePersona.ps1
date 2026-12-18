@@ -116,6 +116,14 @@ $script:BBStreets      = @('Evergreen Terrace','Maple Street','Spruce Street','P
                            'Mill Road','Industrial Parkway','Elm Street','Oak Hollow Road','Shelbyville Pike',
                            'Dogwood Lane','Riverside Drive','Pine Ridge Court')
 
+# People live near the plant they work at. Springfield staff come from the
+# surrounding towns; the small Chicago plant draws from the city and its
+# suburbs. Nobody commutes between the two.
+$script:BBTownsByPlant = @{
+    'Springfield' = @('Springfield','Springfield','Springfield','Springfield','Shelbyville','Ogdenville','North Haverbrook','Capital City')
+    'Chicago'     = @('Chicago','Chicago','Cicero','Berwyn','Oak Park','Naperville','Joliet')
+}
+
 # ==============================================================================
 # HELPERS
 # ==============================================================================
@@ -256,6 +264,13 @@ function New-EmployeePersona {
     $marital  = Get-BBPick $script:BBMarital
     $deps     = if ($marital -eq 'Married') { Get-Random -Minimum 0 -Maximum 5 } else { Get-Random -Minimum 0 -Maximum 3 }
 
+    # Which plant they work at drives where they live and how far they drive.
+    $plantCity = if ($Core.OfficeCity -eq 'Chicago') { 'Chicago' } else { 'Springfield' }
+    $plantName = if ($plantCity -eq 'Chicago') { 'Plant 2 - Chicago' } else { 'Plant 1 - Springfield' }
+    $townPool  = if ($script:BBTownsByPlant.ContainsKey($plantCity)) { $script:BBTownsByPlant[$plantCity] } else { @($plantCity) }
+    $homeTown  = Get-BBPick $townPool
+    $commute   = if ($homeTown -eq $plantCity) { Get-Random -Minimum 1 -Maximum 16 } else { Get-Random -Minimum 12 -Maximum 55 }
+
     $lateLife = [int]([math]::Round($tenure * (Get-Random -Minimum 0 -Maximum 7)))
     $vehMake  = Get-BBPick $script:BBVehicleMake
     $vehModel = if ($script:BBVehicleModel.ContainsKey($vehMake)) { $script:BBVehicleModel[$vehMake] } else { 'Unknown' }
@@ -289,7 +304,7 @@ function New-EmployeePersona {
         ManagerName           = ''
         TargetOU              = $Core.TargetOU
         Office                = $Core.Office
-        Plant                 = if ($Core.OfficeCity -eq 'Chicago') { 'Plant 2 - Chicago' } else { 'Plant 1 - Springfield' }
+        Plant                 = $plantName
         WorkPhone             = $Core.WorkPhone
         Extension             = (Get-Random -Minimum 1000 -Maximum 9999)
         EmployeeType          = $Core.EmployeeType
@@ -372,7 +387,7 @@ function New-EmployeePersona {
         SafetyCommitteeYears  = Get-BBPick @(0,0,0,0,1,2,3,7)
 
         # ---- education, resume and cover letter --------------------------
-        HighSchool            = Get-BBPick @('Springfield High','Shelbyville High','Ogdenville High','Capital City High','West Springfield High')
+        HighSchool            = if ($plantCity -eq 'Chicago') { Get-BBPick @('Lane Tech','Whitney Young','Oak Park River Forest','Cicero East') } else { Get-BBPick @('Springfield High','Shelbyville High','Ogdenville High','Capital City High','West Springfield High') }
         University            = $school.School
         Degree                = $school.Degree
         Major                 = $school.Major
@@ -400,16 +415,16 @@ function New-EmployeePersona {
         PassportNumber        = if ((Get-Random -Minimum 1 -Maximum 100) -le 35) { "{0:D9}" -f (Get-Random -Minimum 100000000 -Maximum 999999999) } else { '' }
         BloodType             = Get-BBPick $script:BBBloodTypes
         HomeAddress           = "{0} {1}" -f (Get-Random -Minimum 1 -Maximum 9999), (Get-BBPick $script:BBStreets)
-        HomeCity              = Get-BBPick @('Springfield','Springfield','Springfield','Shelbyville','Ogdenville','North Haverbrook','Capital City')
+        HomeCity              = $homeTown
         HomeState             = 'IL'
-        HomeZip               = "{0:D5}" -f (Get-Random -Minimum 60001 -Maximum 62999)
+        HomeZip               = if ($plantCity -eq 'Chicago') { "{0:D5}" -f (Get-Random -Minimum 60601 -Maximum 60827) } else { "{0:D5}" -f (Get-Random -Minimum 62701 -Maximum 62799) }
         HomePhone             = "555-{0:D4}" -f (Get-Random -Minimum 0 -Maximum 9999)
         PersonalCell          = "555-{0:D4}" -f (Get-Random -Minimum 0 -Maximum 9999)
         PersonalEmail         = ("{0}.{1}@{2}" -f $Core.FirstName, $Core.LastName, (Get-BBPick @('mailbox.com','springfieldmail.net','webmail.org','fastmail.us'))).ToLower()
         MaritalStatus         = $marital
         SpouseName            = if ($marital -eq 'Married') { (Get-BBPick @('Pat','Chris','Jamie','Alex','Morgan','Terry','Jordan','Casey')) + ' ' + $Core.LastName } else { '' }
         DependentCount        = $deps
-        CommuteMiles          = Get-Random -Minimum 1 -Maximum 60
+        CommuteMiles          = $commute
         EmergencyContactName  = (Get-BBPick @('Pat','Chris','Jamie','Alex','Morgan','Terry','Dale','Robin')) + ' ' + $Core.LastName
         EmergencyContactRel   = Get-BBPick $script:BBRelations
         EmergencyContactPhone = "555-{0:D4}" -f (Get-Random -Minimum 0 -Maximum 9999)

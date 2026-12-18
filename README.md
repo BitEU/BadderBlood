@@ -17,9 +17,13 @@ See [info_on_structure.md](info_on_structure.md) for statistical misconfiguratio
 
 ## Why every account shares a creation date
 
-Springfield Box Factory has been making corrugated since **1994-02-03**. The old domain was built
-on the graveyard of a Novell NetWare estate and had been running for three decades until the
+Springfield Box Factory has been making boxes since **1944**. Only the paperwork goes back to
+**1994-02-03**, the day the plant computerised; no employment record predates it. The old domain was
+built on the graveyard of a Novell NetWare estate and had been running for three decades until the
 instability required the whole forest to be rebuilt.
+
+`whenCreated` is `systemOnly` in the AD schema and cannot be backdated, so the real hire date lives
+in `C:\content\employee_master.csv` and in `msDS-cloudExtensionAttribute1` on each account.
 
 ## Acknowledgments
 
