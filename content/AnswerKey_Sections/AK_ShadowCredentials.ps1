@@ -40,7 +40,7 @@ function Invoke-AKShadowCredentialsAudit {
                     if ($ace.ObjectType -eq $keyCredLinkGuid -and
                         $ace.ActiveDirectoryRights -match "WriteProperty" -and
                         $ace.AccessControlType -eq "Allow" -and
-                        $ace.IdentityReference -notmatch "(SYSTEM|Domain Admins|Enterprise Admins|Administrators|SELF)$") {
+                        $ace.IdentityReference -notmatch "(SYSTEM|Domain Admins|Enterprise Admins|Administrators|SELF|Key Admins|Enterprise Key Admins)$") {
 
                         $ri = $NewAttackVectorExplanations["ShadowCredentials"]
                         $Findings.Add((Write-Finding -Category "Shadow Credentials" `

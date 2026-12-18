@@ -389,9 +389,9 @@ function Invoke-AKGPOAudit {
                 if ($permLevel -in @("GpoEdit", "GpoEditDeleteModifySecurity", "GpoCustom")) {
                     $isBadderBlood = $false
                     try {
-                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description
+                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description, msDS-cloudExtensionAttribute3
                         if ($obj.Description) {
-                            $isBadderBlood = Test-IsBadderBloodObject -Description $obj.Description
+                            $isBadderBlood = Test-IsBadderBloodADObject -ADObject $obj
                         }
                     } catch {}
 

@@ -204,7 +204,13 @@ Write-Log "Connecting to hMailServer COM API..." "STEP"
 
 try {
     $hms = New-Object -ComObject hMailServer.Application -ErrorAction Stop
-    $hms.Authenticate("Administrator", $hmsAdminPlain) | Out-Null
+    # Authenticate returns an Account object on success and $null on failure.
+    # Piping it to Out-Null threw the answer away and reported success either
+    # way, so a wrong password only surfaced later as a confusing COM error.
+    $hmsAuth = $hms.Authenticate("Administrator", $hmsAdminPlain)
+    if (-not $hmsAuth) {
+        throw "hMailServer rejected the Administrator credentials. Check -HMailAdminPassword matches the password set during hMailServer setup."
+    }
     Write-Log "Authenticated to hMailServer COM API." "SUCCESS"
 } catch {
     Write-Log "Failed to connect or authenticate to hMailServer COM API: $_" "ERROR"

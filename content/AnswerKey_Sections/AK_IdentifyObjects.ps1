@@ -24,11 +24,11 @@ function Invoke-AKIdentifyObjects {
     Write-Status "SECTION 1: Identifying all BadderBlood-created objects..."
 
     $BadderBloodUsers = @($AllUsers | Where-Object {
-        Test-IsBadderBloodObject -Description $_.Description
+        Test-IsBadderBloodADObject -ADObject $_
     })
 
     $BadderBloodGroups = @($AllGroups | Where-Object {
-        Test-IsBadderBloodObject -Description $_.Description
+        Test-IsBadderBloodADObject -ADObject $_
     })
 
     Write-Status "Found $($BadderBloodUsers.Count) BadderBlood-created users" "Green"

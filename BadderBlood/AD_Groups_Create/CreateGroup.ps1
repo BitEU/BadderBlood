@@ -183,12 +183,12 @@ Function CreateGroup {
             -GroupCategory $groupCategory `
             -GroupScope $groupScope `
             -ManagedBy $ownerinfo.DistinguishedName `
-            -OtherAttributes @{ mail = $groupMail }
+            -OtherAttributes @{ mail = $groupMail; 'msDS-cloudExtensionAttribute3' = 'BadderBlood' }
     } catch {
         try {
             New-ADGroup -Server $setDC -Name $groupName -Description $description `
                 -Path $targetOU -GroupCategory $groupCategory -GroupScope $groupScope `
-                -OtherAttributes @{ mail = $groupMail }
+                -OtherAttributes @{ mail = $groupMail; 'msDS-cloudExtensionAttribute3' = 'BadderBlood' }
         } catch {}
     }
 }

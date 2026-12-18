@@ -364,8 +364,33 @@ function Write-Finding {
     }
 }
 
+# Objects BadderBlood created are tagged on an attribute rather than in their
+# Description. Descriptions are meant to look like a real company wrote them,
+# so identifying objects by a tell-tale description string meant that once
+# CreateGroup.ps1 started writing realistic descriptions the answer key found
+# zero groups. msDS-cloudExtensionAttribute3 is base AD DS schema (attributes
+# 1 and 2 already carry hire date and employee ID).
+$BadderBloodTagAttribute = "msDS-cloudExtensionAttribute3"
+$BadderBloodTagValue     = "BadderBlood"
+
 function Test-IsBadderBloodObject {
-    param([string]$Description)
+    param(
+        [string]$Description,
+        [string]$Tag
+    )
+    # The tag is authoritative when present.
+    if ($Tag -and $Tag -eq $BadderBloodTagValue) { return $true }
+    # Fall back to the description patterns so the answer key still works
+    # against a domain built before the tag existed.
     if (-not $Description) { return $false }
     ($BadderBloodDescPatterns | ForEach-Object { $Description -like $_ }) -contains $true
+}
+
+function Test-IsBadderBloodADObject {
+    <# Convenience wrapper: hand it the AD object and it works out the rest. #>
+    param($ADObject)
+    if (-not $ADObject) { return $false }
+    $tagValue = $null
+    try { $tagValue = $ADObject.$BadderBloodTagAttribute } catch { }
+    return (Test-IsBadderBloodObject -Description $ADObject.Description -Tag $tagValue)
 }

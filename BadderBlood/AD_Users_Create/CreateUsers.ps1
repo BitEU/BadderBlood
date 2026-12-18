@@ -413,7 +413,25 @@ function New-ADUserFromRecord {
     if ($OfficeList) { $office = $OfficeList | Where-Object { $_.Office -eq $Record.Office } | Select-Object -First 1 }
 
     $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
-    $description = "Created with BadderBlood"
+
+    # Objects are identified by msDS-cloudExtensionAttribute3, not by a
+    # give-away Description, so these can read like a real admin wrote them.
+    # Most accounts in a real directory have no description at all.
+    $descPool = @(
+        "", "", "", "", "",
+        "$($Record.Title)",
+        "$($Record.Department)",
+        "$($Record.Department) - $($Record.Office)",
+        "Badge $($Record.BadgeNumber)",
+        "Starter $($Record.HireDate)",
+        "Shift: $($Record.Shift)",
+        "Do not disable - payroll",
+        "Transferred from $($Record.Department)"
+    )
+    $description = $descPool | Get-Random
+
+    # Classic lazy-admin tell, kept on purpose: ~1% of accounts leak the
+    # password in the description.
     if ((Get-Random -Minimum 1 -Maximum 1001) -le 10) {
         $description = "Just so I dont forget my password is $plainPassword"
     }
@@ -426,6 +444,7 @@ function New-ADUserFromRecord {
         'employeeType'                  = 'Employee'
         'msDS-cloudExtensionAttribute1' = [string]$Record.HireDate
         'msDS-cloudExtensionAttribute2' = [string]$Record.EmployeeID
+        'msDS-cloudExtensionAttribute3' = 'BadderBlood'
     }
 
     try {
@@ -527,7 +546,12 @@ function New-BBServiceAccount {
     catch { $targetOU = "OU=$tier,$DomainDN" }
 
     $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
-    $description = "Service Account - $dept - Created by BadderBlood"
+    $description = @(
+        "Service account - $dept",
+        "$dept application service account",
+        "svc - $dept - do not disable",
+        "Automation account for $dept"
+    ) | Get-Random
     if ((Get-Random -Minimum 1 -Maximum 101) -le 5) {
         $description = "Service Account - $dept - pwd: $plainPassword"
     }
@@ -540,9 +564,10 @@ function New-BBServiceAccount {
             -SamAccountName $name -Enabled $true -Path $targetOU `
             -AccountPassword (ConvertTo-SecureString $plainPassword -AsPlainText -Force) `
             -OtherAttributes @{
-                'employeeType'     = 'Service'
-                'departmentNumber' = $dept
-                'department'       = $script:_bbDeptMap[$dept]
+                'employeeType'                  = 'Service'
+                'departmentNumber'              = $dept
+                'department'                    = $script:_bbDeptMap[$dept]
+                'msDS-cloudExtensionAttribute3' = 'BadderBlood'
             }
         try { Set-ADUser -Identity $name -UserPrincipalName "$name@$DnsRoot" -Server $SetDC } catch {}
     } catch { return }

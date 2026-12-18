@@ -3618,6 +3618,21 @@ public class Wallpaper {
 }
 '@
         Write-Host "[+] Set-Wallpaper.ps1 deployed to NETLOGON" -ForegroundColor Green
+
+        # MISCONFIG: every workstation runs this script at every logon, and
+        # Domain Users can rewrite it. That is domain-wide code execution in
+        # other people's sessions. NETLOGON being READABLE is normal and is
+        # not a finding; being WRITABLE is.
+        try {
+            $wpAcl  = Get-Acl -Path $wallpaperPs1
+            $wpRule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                "Domain Users", "Modify", "Allow")
+            $wpAcl.AddAccessRule($wpRule)
+            Set-Acl -Path $wallpaperPs1 -AclObject $wpAcl
+            Write-Host "[!] Domain Users granted Modify on Set-Wallpaper.ps1 (intentional misconfiguration)" -ForegroundColor Yellow
+        } catch {
+            Write-Verbose "Could not set ACL on Set-Wallpaper.ps1: $_"
+        }
     }
 
     # logon.bat - maps H: then calls the wallpaper script

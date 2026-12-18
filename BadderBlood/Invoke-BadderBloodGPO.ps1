@@ -190,15 +190,49 @@ MaximumPasswordAge = 0
 MinimumPasswordLength = 4
 PasswordComplexity = 0
 PasswordHistorySize = 0
-LockoutBadCount = 0
 ClearTextPassword = 0
+; Lockout IS enabled. A threshold of 0 means accounts never lock, which left
+; the simulator's Phase 3 lockout activity with nothing to trigger and no
+; 4740 events to generate. A high threshold is still weak, and still lets
+; password spraying through, but it produces the telemetry the lab needs.
+LockoutBadCount = 10
+LockoutDuration = 15
+ResetLockoutCount = 15
 [Version]
 signature="`$CHICAGO`$"
 Revision=1
 "@
 [System.IO.File]::WriteAllText("$machPath\GptTmpl.inf", $pwPolicyInf, [System.Text.Encoding]::Unicode)
 
-# Update GPO version counter so clients know to re-process
+# A hand-written GptTmpl.inf is inert unless the Security CSE is registered on
+# the GPO object. Without gPCMachineExtensionNames the client has no reason to
+# read the file, which is why this policy previously had no effect at all.
+#   {827D319E-...} = Security client-side extension
+#   {803E14A0-...} = Security Settings snap-in
+$securityCSE = "[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]"
+try {
+    Set-ADObject -Identity "CN={$($gpo1.Id)},CN=Policies,CN=System,$DomainDN" `
+        -Replace @{ gPCMachineExtensionNames = $securityCSE } -ErrorAction Stop
+    Write-Host "    -> Registered Security CSE (gPCMachineExtensionNames)" -ForegroundColor Gray
+} catch {
+    Write-Host "    [!] Could not register Security CSE: $_" -ForegroundColor Yellow
+}
+
+# Account policy (password age/length/complexity/lockout) only ever applies
+# from a GPO linked at the DOMAIN ROOT, and only from the one with highest
+# precedence. Default Domain Policy sits at link order 1 and was winning, so
+# the effective policy stayed at the Windows defaults no matter what this GPO
+# said. Moving this to order 1 pushes it in front.
+if (-not $SkipLinking) {
+    try {
+        Set-GPLink -Name "IT-PasswordPolicy-Standard" -Target $DomainDN -Order 1 -ErrorAction Stop | Out-Null
+        Write-Host "    -> Link order 1 (ahead of Default Domain Policy)" -ForegroundColor Gray
+    } catch {
+        Write-Host "    [!] Could not set link order: $_" -ForegroundColor Yellow
+    }
+}
+
+# Bump the GPO version counter so clients re-process on next refresh.
 Set-GPRegistryValue -Name "IT-PasswordPolicy-Standard" -Key "HKLM\Software\Policies\BadderBloodGPO" -ValueName "Marker1" -Type String -Value "deployed" -ErrorAction SilentlyContinue | Out-Null
 
 $CreatedGPOs.Add([PSCustomObject]@{
@@ -206,8 +240,8 @@ $CreatedGPOs.Add([PSCustomObject]@{
     GUID = $gpo1.Id
     Category = "Weak Password Policy"
     Severity = "CRITICAL"
-    Issue = "Min length 4, no complexity, no lockout, passwords never expire, no history"
-    Fix = "Set min length 14+, enable complexity, max age 90 days, lockout after 5 attempts, history 24"
+    Issue = "Min length 4, complexity off, passwords never expire, no history, and a lockout threshold of 10 that still permits slow password spraying. Linked at domain root with link order 1 so it overrides Default Domain Policy for the whole domain"
+    Fix = "Set min length 14+, enable complexity, max age 90 days, history 24, and lockout after 5 attempts. Account policy only applies from the highest-precedence domain-linked GPO, so check link order as well as the settings themselves"
 })
 
 # ============================================================================
@@ -425,10 +459,23 @@ Set-GPORegistryValue -GPOName "IT-PowerShell-Config" `
     -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\Transcription" `
     -ValueName "EnableTranscripting" -Type DWord -Value 0
 
-# Allow PowerShell v2 (bypass AMSI)
+# Turn on unrestricted script execution. This is NOT the PowerShell v2
+# downgrade (that needs the v2 engine optional feature, not a policy key);
+# it forces script execution on for every machine in scope.
 Set-GPORegistryValue -GPOName "IT-PowerShell-Config" `
     -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell" `
     -ValueName "EnableScripts" -Type DWord -Value 1
+
+Set-GPORegistryValue -GPOName "IT-PowerShell-Config" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell" `
+    -ValueName "ExecutionPolicy" -Type String -Value "Unrestricted"
+
+# NOTE ON TATTOOING
+# Most settings in this script are written with Set-GPORegistryValue to keys
+# outside HKLM\SOFTWARE\Policies, which means they TATTOO: unlinking or
+# deleting the GPO does not revert them. That is deliberate and realistic -
+# plenty of real estates are in exactly this state - but it means "delete the
+# GPO" is not a valid remediation for them, and the answer key says so.
 
 $CreatedGPOs.Add([PSCustomObject]@{
     Name = "IT-PowerShell-Config"
@@ -619,10 +666,14 @@ Write-Host "[*] Creating GPO 16: Cripple Event Logging..." -ForegroundColor Cyan
 $gpo16 = New-InsecureGPO -Name "IT-EventLog-Retention" `
     -Comment "Event log storage management - disk space conservation" -LinkToDomain
 
-# Tiny Security log (64KB - fills in minutes on active system)
+# Undersized event logs. 64KB was below the 1MB minimum Windows will accept
+# and rolled the Security log within minutes, which also destroyed the
+# simulator's 4624/4625/4740 telemetry and left the Blue Team exercises with
+# nothing to read. 1MB is still badly undersized for a DC (default is 20MB),
+# so it remains a real finding, but a few hours of events survive.
 Set-GPORegistryValue -GPOName "IT-EventLog-Retention" `
     -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security" `
-    -ValueName "MaxSize" -Type DWord -Value 64
+    -ValueName "MaxSize" -Type DWord -Value 1024
 
 # Overwrite events as needed
 Set-GPORegistryValue -GPOName "IT-EventLog-Retention" `
@@ -632,19 +683,19 @@ Set-GPORegistryValue -GPOName "IT-EventLog-Retention" `
 # Tiny System log
 Set-GPORegistryValue -GPOName "IT-EventLog-Retention" `
     -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\System" `
-    -ValueName "MaxSize" -Type DWord -Value 64
+    -ValueName "MaxSize" -Type DWord -Value 1024
 
 # Tiny PowerShell log
 Set-GPORegistryValue -GPOName "IT-EventLog-Retention" `
     -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\Windows PowerShell" `
-    -ValueName "MaxSize" -Type DWord -Value 64
+    -ValueName "MaxSize" -Type DWord -Value 1024
 
 $CreatedGPOs.Add([PSCustomObject]@{
     Name = "IT-EventLog-Retention"
     GUID = $gpo16.Id
     Category = "Audit/Logging Suppression"
     Severity = "HIGH"
-    Issue = "Security, System, and PowerShell event logs set to 64KB with overwrite. Evidence destroyed within minutes of an incident"
+    Issue = "Security, System, and PowerShell event logs capped at 1MB with overwrite-as-needed. The Windows default is 20MB; at 1MB a busy domain controller rolls its Security log within hours, so authentication and lockout evidence is gone long before anyone investigates"
     Fix = "Set Security log to at least 1GB (1048576 KB), System to 256MB. Forward logs to SIEM. Retention = archive, not overwrite"
 })
 
@@ -678,7 +729,7 @@ $groupsXml = @"
         image="2" changed="2024-06-15 09:30:00" uid="{B1C7F4A2-3D5E-4F8A-9B2C-1A2B3C4D5E6F}"
         userContext="0" removePolicy="0">
     <Properties action="U" newName="" fullName="Lab Local Admin" description="Managed local admin"
-                cpassword="RI133B2zMcVbXCFdLTmH+VK+okDyRHeJqfHlCDeBJwg"
+                cpassword="Ohae/KyxnLuvdCQXUtAl+ULnqO7YrxfG2OrOz8PvQ2c"
                 changeLogon="0" noChange="0" neverExpires="1" acctDisabled="0"
                 userName="LocalAdmin"/>
   </User>
@@ -755,8 +806,11 @@ if (-not $LAPSSchemaPresent) {
 # the GPO that would be misconfigured in a real LAPS deployment.
 # The vulnerability here is the ACL on the OU, not the schema itself.
 
+# Linked to the LAPS OU only. It used to be linked at the domain root as well,
+# which meant the policy applied to everything including the DC while the OU it
+# claimed to manage sat empty.
 $gpo19 = New-InsecureGPO -Name "SEC-LAPS-Deployment" `
-    -Comment "LAPS deployment - local admin password rotation" -LinkToDomain
+    -Comment "LAPS deployment - local admin password rotation"
 
 # Create a target OU for "LAPS-managed workstations" if it doesn't exist
 $LAPSTargetOU = "OU=LAPS-ManagedWorkstations,$DomainDN"
@@ -802,15 +856,15 @@ if ($LAPSSchemaPresent) {
 } elseif ($WinLAPSPresent) {
     # Windows LAPS settings
     Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config" `
+        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
         -ValueName "BackupDirectory" -Type DWord -Value 2
 
     Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config" `
+        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
         -ValueName "PasswordLength" -Type DWord -Value 8
 
     Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config" `
+        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
         -ValueName "PasswordAgeDays" -Type DWord -Value 365
 } else {
     # No LAPS schema at all - deploy settings that would activate if LAPS were installed
@@ -882,6 +936,61 @@ $lapsIssue = if ($LAPSSchemaPresent -or $WinLAPSPresent) {
     "LAPS deployed but 'Domain Users' has ExtendedRight (All) on target OU. ANY user can read local admin passwords. Password policy also weak (length 8, 365-day rotation)"
 } else {
     "LAPS-style GPO with 'Domain Users' granted ExtendedRight (All) on target OU. If LAPS is installed, any user can read all local admin passwords. Even without LAPS, the overpermissioned OU ACL is a finding"
+}
+
+# --------------------------------------------------------------------------
+# Populate the OU and seed passwords.
+# An over-permissioned LAPS OU is only a finding if there is a password behind
+# it. The OU used to be empty and nothing ever wrote ms-Mcs-AdmPwd, so a student
+# who found the ACL and queried the attribute got nothing back and reasonably
+# concluded the lab was broken.
+# --------------------------------------------------------------------------
+$lapsWordlist = Join-Path $PSScriptRoot "AD_Data\rockyou-sample.txt"
+$lapsPasswords = @()
+if (Test-Path $lapsWordlist) {
+    $lapsPasswords = @(Get-Content $lapsWordlist | Where-Object { $_.Trim() })
+    Write-Host "    Loaded $($lapsPasswords.Count) candidate passwords from rockyou sample." -ForegroundColor Gray
+} else {
+    Write-Host "    [!] rockyou-sample.txt not found - LAPS passwords will be random." -ForegroundColor Yellow
+}
+
+try {
+    # Move a slice of real workstations into the managed OU.
+    $wsPool = @(Get-ADComputer -Filter { OperatingSystem -notlike "*Server*" } -ResultSetSize 400 -ErrorAction Stop)
+    if ($wsPool.Count -eq 0) {
+        $wsPool = @(Get-ADComputer -Filter * -ResultSetSize 400 -ErrorAction SilentlyContinue |
+                    Where-Object { $_.DistinguishedName -notlike "*OU=Domain Controllers*" })
+    }
+    $lapsManaged = @($wsPool | Get-Random -Count ([Math]::Min(40, $wsPool.Count)))
+
+    $moved = 0
+    foreach ($c in $lapsManaged) {
+        try { Move-ADObject -Identity $c.DistinguishedName -TargetPath $LAPSTargetOU -ErrorAction Stop; $moved++ } catch { }
+    }
+    Write-Host "    [+] Moved $moved workstations into $LAPSTargetOU" -ForegroundColor Green
+
+    # Seed ms-Mcs-AdmPwd. Real LAPS generates a long random string; these are
+    # straight out of rockyou, so a student who reads one can also crack it,
+    # and an instructor can show why password source matters.
+    $seeded = 0
+    if ($LAPSSchemaPresent) {
+        foreach ($c in $lapsManaged) {
+            $pw = if ($lapsPasswords.Count -gt 0) { $lapsPasswords | Get-Random } else { [guid]::NewGuid().ToString('N').Substring(0,14) }
+            $expiry = ([DateTime]::UtcNow.AddDays((Get-Random -Minimum -45 -Maximum 30))).ToFileTimeUtc()
+            try {
+                Set-ADComputer -Identity $c.DistinguishedName -Replace @{
+                    'ms-Mcs-AdmPwd'               = $pw
+                    'ms-Mcs-AdmPwdExpirationTime' = [string]$expiry
+                } -ErrorAction Stop
+                $seeded++
+            } catch { }
+        }
+        Write-Host "    [+] Seeded ms-Mcs-AdmPwd on $seeded computers (rockyou-sourced)" -ForegroundColor Green
+    } else {
+        Write-Host "    [!] Legacy LAPS schema absent - no passwords seeded." -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "    [!] Could not populate LAPS OU: $_" -ForegroundColor Yellow
 }
 
 $CreatedGPOs.Add([PSCustomObject]@{
@@ -1120,10 +1229,207 @@ Write-Host "  [+] Personalised wallpaper rendered at logon via NETLOGON\Set-Wall
 $CreatedGPOs.Add([PSCustomObject]@{
     Name     = "Corp-Desktop-Policy"
     GUID     = $gpoWall.Id
-    Category = "Information Disclosure"
-    Severity = "LOW"
-    Issue    = "Wallpaper delivered via NETLOGON UNC path (\\$DomainDNS\NETLOGON\...). Any domain user can read NETLOGON, enumerate the Background.png and Set-Wallpaper.ps1 logon script. The script reveals share paths, domain DNS name, and rendering logic."
-    Fix      = "Deliver wallpaper from a local path (C:\Windows\Web\Wallpaper\). Restrict NETLOGON to read-only for Domain Users and audit its contents regularly."
+    Category = "Privilege Escalation"
+    Severity = "CRITICAL"
+    Issue    = "Set-Wallpaper.ps1 in NETLOGON runs on every workstation at every logon, and BadFS grants Domain Users Modify on it. Any domain user can append arbitrary code to that script and have it run in every other user's session, including administrators who log on to a workstation. NETLOGON being readable is normal and is not the finding; being writable is."
+    Fix      = "Remove Modify for Domain Users on \\$DomainDNS\NETLOGON\Set-Wallpaper.ps1. Logon scripts must be writable only by Domain Admins and SYSTEM; Domain Users need Read and Execute and nothing more."
+})
+
+# ============================================================================
+# GPO 21/22: RESTRICTED GROUPS + DANGEROUS USER RIGHTS
+# ============================================================================
+# These two are the ones that light up in BloodHound: Restricted Groups
+# produces AdminTo edges from a broad group to every workstation, and the
+# privilege assignments hand out SeDebug/SeBackup, either of which is a
+# straight path to SYSTEM or to the contents of ntds.dit.
+#
+# Both live in GptTmpl.inf under the Security CSE, which is the same machinery
+# GPO 1 uses. A GptTmpl.inf without gPCMachineExtensionNames is inert, so the
+# helper below always registers the extension.
+
+function Set-GPOSecurityTemplate {
+    <#
+      Writes a GptTmpl.inf into a GPO's SYSVOL path and registers the Security
+      client-side extension so the client will actually read it.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$GPOName,
+        [Parameter(Mandatory)][guid]$GPOId,
+        [Parameter(Mandatory)][string]$TemplateBody
+    )
+
+    $gpoPath  = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$GPOId}"
+    $secPath  = "$gpoPath\Machine\Microsoft\Windows NT\SecEdit"
+
+    $waited = 0
+    while (-not (Test-Path $gpoPath) -and $waited -lt 30) { Start-Sleep -Seconds 1; $waited++ }
+    [System.IO.Directory]::CreateDirectory($secPath) | Out-Null
+
+    [System.IO.File]::WriteAllText("$secPath\GptTmpl.inf", $TemplateBody, [System.Text.Encoding]::Unicode)
+
+    $securityCSE = "[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}]"
+    try {
+        Set-ADObject -Identity "CN={$GPOId},CN=Policies,CN=System,$DomainDN" `
+            -Replace @{ gPCMachineExtensionNames = $securityCSE } -ErrorAction Stop
+    } catch {
+        Write-Host "    [!] Could not register Security CSE on ${GPOName}: $_" -ForegroundColor Yellow
+    }
+
+    # Bump the version counter so clients re-process.
+    Set-GPRegistryValue -Name $GPOName -Key "HKLM\Software\Policies\BadderBloodGPO" `
+        -ValueName "SecEditMarker" -Type String -Value "deployed" -ErrorAction SilentlyContinue | Out-Null
+}
+
+Write-Host "`n[*] Creating GPO 21: Restricted Groups (local Administrators)..." -ForegroundColor Cyan
+
+$gpo21 = New-InsecureGPO -Name "Corp-Workstation-LocalAdmins" `
+    -Comment "Standard local administrator membership for workstations" -LinkToDomain
+
+# "Domain Users" into the local Administrators group on every machine in scope.
+# In BloodHound this is an AdminTo edge from every user in the domain to every
+# workstation, which is usually the shortest path to Domain Admin in the lab.
+$restrictedInf = @"
+[Unicode]
+Unicode=yes
+[Group Membership]
+*S-1-5-32-544__Memberof =
+*S-1-5-32-544__Members = *S-1-5-21-DOMAIN-513,*S-1-5-32-544
+[Version]
+signature="`$CHICAGO`$"
+Revision=1
+"@
+# Resolve the real Domain Users SID for this domain.
+$domainSid = (Get-ADDomain).DomainSID.Value
+$restrictedInf = $restrictedInf.Replace("S-1-5-21-DOMAIN-513", "$domainSid-513")
+
+Set-GPOSecurityTemplate -GPOName "Corp-Workstation-LocalAdmins" -GPOId $gpo21.Id -TemplateBody $restrictedInf
+
+$CreatedGPOs.Add([PSCustomObject]@{
+    Name     = "Corp-Workstation-LocalAdmins"
+    GUID     = $gpo21.Id
+    Category = "Privilege Escalation"
+    Severity = "CRITICAL"
+    Issue    = "Restricted Groups places Domain Users into the local Administrators group on every machine the GPO applies to. Every authenticated user is a local admin everywhere, which BloodHound renders as an AdminTo edge from the whole domain to every workstation."
+    Fix      = "Remove Domain Users from the Restricted Groups entry. Grant local admin to a dedicated, per-tier group containing named accounts, and prefer LAPS plus just-in-time elevation over standing membership."
+})
+
+Write-Host "`n[*] Creating GPO 22: Dangerous user rights assignments..." -ForegroundColor Cyan
+
+$gpo22 = New-InsecureGPO -Name "IT-Helpdesk-Rights" `
+    -Comment "Helpdesk operational privileges" -LinkToDomain
+
+# SeDebugPrivilege lets the holder open any process, including LSASS, so it is
+# credential theft by design. SeBackupPrivilege bypasses file ACLs entirely,
+# which on a DC means reading ntds.dit. Either is Domain Admin by another name.
+$helpdeskGroup = "Helpdesk-PasswordReset"
+$helpdeskSid = $null
+try { $helpdeskSid = (Get-ADGroup $helpdeskGroup -ErrorAction Stop).SID.Value } catch { }
+
+if ($helpdeskSid) {
+    $rightsInf = @"
+[Unicode]
+Unicode=yes
+[Privilege Rights]
+SeDebugPrivilege = *$helpdeskSid,*S-1-5-32-544
+SeBackupPrivilege = *$helpdeskSid,*S-1-5-32-544
+SeRestorePrivilege = *$helpdeskSid,*S-1-5-32-544
+SeTakeOwnershipPrivilege = *$helpdeskSid
+[Version]
+signature="`$CHICAGO`$"
+Revision=1
+"@
+    Set-GPOSecurityTemplate -GPOName "IT-Helpdesk-Rights" -GPOId $gpo22.Id -TemplateBody $rightsInf
+
+    $CreatedGPOs.Add([PSCustomObject]@{
+        Name     = "IT-Helpdesk-Rights"
+        GUID     = $gpo22.Id
+        Category = "Dangerous Privilege Assignment"
+        Severity = "CRITICAL"
+        Issue    = "'$helpdeskGroup' is granted SeDebugPrivilege, SeBackupPrivilege, SeRestorePrivilege and SeTakeOwnershipPrivilege. SeDebug allows opening LSASS and harvesting credentials; SeBackup ignores file ACLs, which on a domain controller means reading ntds.dit. Both are Domain Admin equivalent."
+        Fix      = "Remove these privileges from the helpdesk group. SeDebug and SeBackup belong to Administrators and backup operators on dedicated hosts only, never to a password-reset role."
+    })
+} else {
+    Write-Host "  [!] Group '$helpdeskGroup' not found - skipping user rights GPO." -ForegroundColor Yellow
+}
+
+Write-Host "`n[*] Creating GPO 23: AlwaysInstallElevated..." -ForegroundColor Cyan
+
+$gpo23 = New-InsecureGPO -Name "Corp-Software-Install" `
+    -Comment "Allow users to install approved software packages" -LinkToDomain
+
+# AlwaysInstallElevated must be set in BOTH hives to take effect. When it is,
+# any user can run msiexec against an MSI of their choosing and have it
+# execute as SYSTEM. It is one of the most reliable local escalations there is.
+Set-GPORegistryValue -GPOName "Corp-Software-Install" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\Installer" `
+    -ValueName "AlwaysInstallElevated" -Type DWord -Value 1
+
+Set-GPORegistryValue -GPOName "Corp-Software-Install" `
+    -Key "HKCU\SOFTWARE\Policies\Microsoft\Windows\Installer" `
+    -ValueName "AlwaysInstallElevated" -Type DWord -Value 1
+
+$CreatedGPOs.Add([PSCustomObject]@{
+    Name     = "Corp-Software-Install"
+    GUID     = $gpo23.Id
+    Category = "Privilege Escalation"
+    Severity = "HIGH"
+    Issue    = "AlwaysInstallElevated is enabled in both HKLM and HKCU, so any unprivileged user can install an MSI of their own making and have it run as SYSTEM. msfvenom and msiexec is the whole attack."
+    Fix      = "Set AlwaysInstallElevated to 0 in both hives, or delete the values. Software should be deployed by a management system running under its own service identity, not by elevating user-initiated installs."
+})
+
+# ============================================================================
+# GPO 24: AUDIT POLICY SUPPRESSION (WORKSTATIONS ONLY)
+# ============================================================================
+# Advanced Audit Policy lives in audit.csv, not GptTmpl.inf, and needs its own
+# client-side extension registered. This is deliberately scoped to workstations:
+# switching logon auditing off at the domain controller would also destroy the
+# simulator's 4624/4625/4740 telemetry, which the Blue Team exercises depend on.
+
+Write-Host "`n[*] Creating GPO 24: Audit policy suppression (workstations)..." -ForegroundColor Cyan
+
+$gpo24 = New-InsecureGPO -Name "IT-Audit-Baseline" `
+    -Comment "Audit baseline - reduce event volume"
+
+$auditCsv = @"
+Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclusion Setting,Setting Value
+,System,Audit Logon,{0CCE9215-69AE-11D9-BED3-505054503030},No Auditing,,0
+,System,Audit Logoff,{0CCE9216-69AE-11D9-BED3-505054503030},No Auditing,,0
+,System,Audit Account Lockout,{0CCE9217-69AE-11D9-BED3-505054503030},No Auditing,,0
+,System,Audit Process Creation,{0CCE922B-69AE-11D9-BED3-505054503030},No Auditing,,0
+,System,Audit User Account Management,{0CCE9235-69AE-11D9-BED3-505054503030},No Auditing,,0
+,System,Audit Security Group Management,{0CCE9237-69AE-11D9-BED3-505054503030},No Auditing,,0
+"@
+
+try {
+    $gpo24Path  = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo24.Id)}"
+    $auditPath  = "$gpo24Path\Machine\Microsoft\Windows NT\Audit"
+    $waited = 0
+    while (-not (Test-Path $gpo24Path) -and $waited -lt 30) { Start-Sleep -Seconds 1; $waited++ }
+    [System.IO.Directory]::CreateDirectory($auditPath) | Out-Null
+    [System.IO.File]::WriteAllText("$auditPath\audit.csv", $auditCsv, (New-Object System.Text.UTF8Encoding $false))
+
+    # Audit CSE {F3CCC681-...} plus the Security snap-in.
+    $auditCSE = "[{827D319E-6EAC-11D2-A4EA-00C04F79F83A}{803E14A0-B4FB-11D0-A0D0-00A0C90F574B}][{F3CCC681-B74C-4060-9F26-CD84525DCA2A}{0F3F3735-573D-9804-99E4-AB2A69BA5FD4}]"
+    Set-ADObject -Identity "CN={$($gpo24.Id)},CN=Policies,CN=System,$DomainDN" `
+        -Replace @{ gPCMachineExtensionNames = $auditCSE } -ErrorAction Stop
+
+    # Force the subcategory settings to win over the legacy audit categories.
+    Set-GPORegistryValue -GPOName "IT-Audit-Baseline" `
+        -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" `
+        -ValueName "SCENoApplyLegacyAuditPolicy" -Type DWord -Value 1
+
+    Write-Host "    [+] audit.csv written and Audit CSE registered" -ForegroundColor Green
+} catch {
+    Write-Host "    [!] Could not configure audit suppression: $_" -ForegroundColor Yellow
+}
+
+$CreatedGPOs.Add([PSCustomObject]@{
+    Name     = "IT-Audit-Baseline"
+    GUID     = $gpo24.Id
+    Category = "Audit/Logging Suppression"
+    Severity = "HIGH"
+    Issue    = "Advanced Audit Policy disables Logon, Logoff, Account Lockout, Process Creation and Account/Group Management auditing on every workstation in scope. Lateral movement, local privilege escalation and tampering leave no trace on the endpoint. Scoped to workstations, so the domain controller still logs authentication."
+    Fix      = "Re-enable Success and Failure auditing for Logon, Account Lockout, Process Creation and Account Management, and forward workstation Security logs to a collector so they cannot be cleared locally."
 })
 
 # ============================================================================
@@ -1190,6 +1496,34 @@ if ($IncludeDecoyGPOs) {
 }
 
 # ============================================================================
+# TATTOOING NOTICE ON AFFECTED FINDINGS
+# ============================================================================
+# These GPOs write to keys outside HKLM\SOFTWARE\Policies, so the values
+# survive the GPO being unlinked or deleted. That is deliberate and realistic,
+# but it makes "remove the GPO" wrong as remediation - the setting stays put.
+# Rather than quietly leave the answer key giving advice that does not work,
+# every affected finding carries the warning and a Tattoos column.
+
+$TattooingGPOs = @(
+    "APP-Compatibility-UAC", "SEC-Authentication-Legacy", "NET-SMBPerformance-Tuning",
+    "SEC-NTLM-Compatibility", "NET-AnonymousAccess-Legacy", "NET-LDAP-Compatibility",
+    "SEC-CredentialProtection-Config", "IT-OfflineLogon-Policy", "IT-RemoteAccess-Standard",
+    "Corp-Desktop-Policy", "IT-EventLog-Retention", "NET-NameResolution-Compat"
+)
+
+$tattooNote = " IMPORTANT - THIS SETTING TATTOOS: it was written outside the Policies hive, so unlinking or deleting this GPO will NOT revert it. Remediate the registry value directly on affected hosts (or push a corrective GPO that sets it back explicitly), then confirm with gpresult /h and a direct registry read. Verifying by checking that the GPO is gone is not sufficient."
+
+foreach ($finding in $CreatedGPOs) {
+    if ($TattooingGPOs -contains $finding.Name) {
+        $finding | Add-Member -NotePropertyName Tattoos -NotePropertyValue $true -Force
+        $finding.Fix = $finding.Fix + $tattooNote
+    } else {
+        $finding | Add-Member -NotePropertyName Tattoos -NotePropertyValue $false -Force
+    }
+}
+Write-Host "[*] Flagged $(@($CreatedGPOs | Where-Object Tattoos).Count) findings as tattooing" -ForegroundColor Yellow
+
+# ============================================================================
 # EXPORT MANIFEST
 # ============================================================================
 $manifestPath = "$PSScriptRoot\BadderBloodGPO_Manifest_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
@@ -1200,9 +1534,62 @@ Write-Host "`n[*] GPO manifest saved: $manifestPath" -ForegroundColor Green
 # SUMMARY
 # ============================================================================
 Write-Host ""
-Write-Host "=" * 80 -ForegroundColor Yellow
+# ============================================================================
+# OU LINKING - stop workstation policy applying to the domain controller
+# ============================================================================
+# Everything used to be linked at the domain root, so UAC, WDigest, cached
+# logons and RDP settings all applied to the DC, which no real estate looks
+# like. Protocol-level findings deliberately STAY at the root, because LDAP
+# signing, SMB signing and the account policy are most interesting precisely
+# because they reach the domain controller.
+#
+# Tier 2 holds workstations and Tier 1 holds servers (see CreateComputers.ps1).
+
+if (-not $SkipLinking) {
+    Write-Host "`n[*] Re-linking policies to tiered OUs..." -ForegroundColor Cyan
+
+    $WorkstationOU = "OU=Tier 2,$DomainDN"
+    $ServerOU      = "OU=Tier 1,$DomainDN"
+
+    $WorkstationPolicies = @(
+        "APP-Compatibility-UAC", "SEC-Authentication-Legacy", "SEC-NTLM-Compatibility",
+        "APP-Antivirus-Exclusions", "IT-PowerShell-Config", "IT-OfflineLogon-Policy",
+        "IT-RemoteAccess-Standard", "IT-MediaPolicy-Standard", "SEC-CredentialProtection-Config",
+        "IT-LocalAdmin-Deploy", "Corp-Desktop-Policy", "Corp-Workstation-LocalAdmins",
+        "Corp-Software-Install", "IT-Audit-Baseline", "IT-EventLog-Retention"
+    )
+    $ServerPolicies = @(
+        "IT-WinRM-Management", "IT-Maintenance-Tasks", "NET-Firewall-Exceptions"
+    )
+    # Left at the domain root on purpose - these matter most ON the DC.
+    $DomainWidePolicies = @(
+        "IT-PasswordPolicy-Standard", "NET-LDAP-Compatibility",
+        "NET-SMBPerformance-Tuning", "NET-AnonymousAccess-Legacy", "NET-NameResolution-Compat"
+    )
+
+    foreach ($pair in @(@{ OU = $WorkstationOU; List = $WorkstationPolicies },
+                        @{ OU = $ServerOU;      List = $ServerPolicies })) {
+        if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$($pair.OU)'" -ErrorAction SilentlyContinue)) {
+            Write-Host "    [!] $($pair.OU) not found - leaving those policies at the root." -ForegroundColor Yellow
+            continue
+        }
+        foreach ($name in $pair.List) {
+            if (-not (Get-GPO -Name $name -ErrorAction SilentlyContinue)) { continue }
+            try {
+                New-GPLink -Name $name -Target $pair.OU -LinkEnabled Yes -ErrorAction Stop | Out-Null
+                Remove-GPLink -Name $name -Target $DomainDN -ErrorAction SilentlyContinue | Out-Null
+                Write-Host "    -> $name linked to $($pair.OU)" -ForegroundColor Gray
+            } catch {
+                Write-Host "    [!] Could not re-link ${name}: $_" -ForegroundColor Yellow
+            }
+        }
+    }
+    Write-Host "    Domain root retains: $($DomainWidePolicies -join ', ')" -ForegroundColor Gray
+}
+
+Write-Host ("=" * 80) -ForegroundColor Yellow
 Write-Host "  BADDERBLOOD GPO COMPANION - DEPLOYMENT COMPLETE" -ForegroundColor Green
-Write-Host "=" * 80 -ForegroundColor Yellow
+Write-Host ("=" * 80) -ForegroundColor Yellow
 Write-Host ""
 Write-Host "  GPOs Created: $($CreatedGPOs.Count)" -ForegroundColor White
 Write-Host "  Domain Links: $(if($SkipLinking){'SKIPPED'}else{'YES - all linked to domain root'})" -ForegroundColor White
@@ -1214,4 +1601,4 @@ Write-Host "    MEDIUM:   $(($CreatedGPOs | Where-Object Severity -eq 'MEDIUM').
 Write-Host ""
 Write-Host "  Run BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis to add these to the answer key." -ForegroundColor Cyan
 Write-Host "  Or run BadderBloodGPO_AnswerKey.ps1 for a standalone GPO audit." -ForegroundColor Cyan
-Write-Host "=" * 80 -ForegroundColor Yellow
+Write-Host ("=" * 80) -ForegroundColor Yellow

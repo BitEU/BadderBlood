@@ -261,7 +261,43 @@ if (-not $SkipPhase2) {
     try {
         & $phase2Script @phase2Args
         if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 2 script exited with code $LASTEXITCODE" }
-        Write-Log "Phase 2 completed successfully." "SUCCESS"
+
+        # The deploy script succeeding only means the scheduled tasks were
+        # REGISTERED. It says nothing about whether they run. They were exiting
+        # with Result 1 and delivering 0 rows while this still logged success,
+        # so run each one now and report what actually happened.
+        $phase2Tasks = @("SBF - Supplier Delivery Simulation", "SBF - Inventory Reorder Check")
+        $taskFailures = @()
+        foreach ($tn in $phase2Tasks) {
+            $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
+            if (-not $task) { $taskFailures += "$tn was not registered"; continue }
+            try {
+                Start-ScheduledTask -TaskName $tn -ErrorAction Stop
+                $waited = 0
+                do {
+                    Start-Sleep -Seconds 2; $waited += 2
+                    $info = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue
+                } while ($info -and $info.LastTaskResult -eq 267009 -and $waited -lt 60)   # 267009 = still running
+
+                if (-not $info) {
+                    $taskFailures += "$tn produced no run information"
+                } elseif ($info.LastTaskResult -ne 0) {
+                    $taskFailures += "$tn exited with result $($info.LastTaskResult)"
+                } else {
+                    Write-Log "  Task '$tn' ran and exited 0." "SUCCESS"
+                }
+            } catch {
+                $taskFailures += "$tn could not be started: $($_.Exception.Message)"
+            }
+        }
+
+        if ($taskFailures.Count -gt 0) {
+            Write-Log "Phase 2 deployed but its scheduled tasks are NOT working:" "ERROR"
+            foreach ($tf in $taskFailures) { Write-Log "  - $tf" "ERROR" }
+            Write-Log "Phase 2 will generate no SQL activity until these run cleanly. Check the task's Actions tab and the account it runs as." "ERROR"
+        } else {
+            Write-Log "Phase 2 completed successfully." "SUCCESS"
+        }
     } catch {
         Write-Log "Phase 2 failed: $_" "ERROR"
         exit 1

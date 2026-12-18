@@ -174,7 +174,8 @@ Function CreateComputer {
             -OperatingSystem $osName `
             -OperatingSystemVersion $osVersion `
             -Enabled $true `
-            -Path $targetOU
+            -Path $targetOU `
+            -OtherAttributes @{ 'msDS-cloudExtensionAttribute3' = 'BadderBlood' }
     } catch {
         # Fallback: simpler creation
         try {

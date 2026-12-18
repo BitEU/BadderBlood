@@ -22,8 +22,9 @@ function Invoke-AKNestedGroupAudit {
             $nestedGroups = $directMembers | Where-Object { $_.objectClass -eq "group" }
 
             foreach ($nestedGroup in $nestedGroups) {
-                $ngDesc = (Get-ADGroup $nestedGroup.SamAccountName -Properties Description).Description
-                $isBB = Test-IsBadderBloodObject -Description $ngDesc
+                $ngObj  = Get-ADGroup $nestedGroup.SamAccountName -Properties Description, msDS-cloudExtensionAttribute3 -ErrorAction SilentlyContinue
+                $ngDesc = $ngObj.Description
+                $isBB = Test-IsBadderBloodADObject -ADObject $ngObj
 
                 $Findings.Add((Write-Finding -Category "Nested Group Membership" `
                     -Severity "HIGH" `

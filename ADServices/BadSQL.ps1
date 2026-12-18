@@ -1417,10 +1417,16 @@ Write-Log "Creating SQL Agent jobs with privileged execution contexts..." "INFO"
 # Ensure SQL Agent is running
 $agentSvcName = if ($SqlInstance -like '*\*') { "SQLAGENT`$$($SqlInstance.Split('\')[1])" } else { "SQLSERVERAGENT" }
 $agentSvc = Get-Service -Name $agentSvcName -ErrorAction SilentlyContinue
-if ($agentSvc) {
+if (-not $agentSvc) {
+    # SQL Server Express ships without SQL Agent, so an "Agent job running as
+    # a privileged account" misconfiguration cannot exist on this instance.
+    # Creating the jobs anyway leaves a finding in the answer key that nobody
+    # can ever find. Simulator Phase 2 already falls back to Windows scheduled
+    # tasks for the same activity.
+    Write-Log "SQL Server Agent is not installed (Express edition) - skipping Agent job misconfigurations. Simulator Phase 2 generates this activity with Windows scheduled tasks instead." "WARNING"
+} else {
     Set-Service -Name $agentSvcName -StartupType Automatic
     Start-Service -Name $agentSvcName -ErrorAction SilentlyContinue
-}
 
 # --- MISCONFIG 12: SQL Agent job running xp_cmdshell as sa ---
 Write-Log "Applying Misconfig: Creating SQL Agent job that runs OS commands as sa" "VULN"
@@ -1479,6 +1485,8 @@ BEGIN
         @server_name = N'(local)'
 END
 "@
+
+}   # end: SQL Agent present
 
 # ==============================================================================
 # 17. CREATE REPORTS DIRECTORY + OUTPUT ARTIFACTS

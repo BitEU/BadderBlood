@@ -26,9 +26,9 @@ function Invoke-AKOUDriftAudit {
     $Findings = [System.Collections.Generic.List[PSObject]]::new()
 
     # Re-fetch users with departmentNumber attribute for drift detection
-    $DriftCheckUsers = Get-ADUser -Filter * -Properties Description, departmentNumber, CanonicalName, DistinguishedName -Server $SetDC |
+    $DriftCheckUsers = Get-ADUser -Filter * -Properties Description, departmentNumber, CanonicalName, DistinguishedName, msDS-cloudExtensionAttribute3 -Server $SetDC |
         Where-Object {
-            Test-IsBadderBloodObject -Description $_.Description
+            Test-IsBadderBloodADObject -ADObject $_
         }
 
     $DepartmentCodes = @('BDE','HRE','FIN','OGC','PRD','WHS','QUA','SAF','ENG','CSV','ESM','SEC','ITS','TST')

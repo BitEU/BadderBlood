@@ -562,9 +562,9 @@ Revision=1
                     # Check if BadderBlood object
                     $isBB = $false
                     try {
-                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description
+                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description, msDS-cloudExtensionAttribute3
                         if ($obj.Description) {
-                            $isBB = Test-IsBadderBloodObject $obj.Description
+                            $isBB = Test-IsBadderBloodADObject -ADObject $obj
                         }
                     } catch {}
 

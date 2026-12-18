@@ -43,7 +43,7 @@ function Invoke-AKPrivilegedGroupAudit {
                 if ($member.objectClass -eq "user") {
                     $userObj = $AllUsers | Where-Object { $_.SamAccountName -eq $member.SamAccountName }
                     if ($userObj) {
-                        $isBadderBlood = Test-IsBadderBloodObject -Description $userObj.Description
+                        $isBadderBlood = Test-IsBadderBloodADObject -ADObject $userObj
                     }
                 }
 

@@ -47,7 +47,9 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
     2. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadIIS.ps1```
     3. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadSQL.ps1```
 12. Run ```Install-WindowsFeature Net-Framework-Core```
-13. Once that is set up, download the file from this link and install the software: https://www.hmailserver.com/download_getfile?performdownload=1&downloadid=271
+13. Once that is set up, install hMailServer. **Do not script this download** - hmailserver.com sits behind a Cloudflare JS challenge, so `Invoke-WebRequest` and `curl` receive an HTML challenge page saved as an `.exe` rather than the installer, which then fails to run with no useful error. Download it in a browser, or pull a release directly from GitHub, which has no challenge:
+    - Browser: https://www.hmailserver.com/download
+    - Scriptable: https://github.com/hmailserver/hmailserver/releases
 14. Once hmailserver is setup, run ```powershell.exe -ExecutionPolicy Bypass -File C:\Simulator\Invoke-ContinuousActivitySimulator.ps1 -HMailAdminPassword "MyP@ssw0rd123!" -LabSubnet "10.0.2.0/24"```
 
 

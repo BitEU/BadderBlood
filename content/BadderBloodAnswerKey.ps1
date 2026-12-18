@@ -122,9 +122,10 @@ $AllUsers = Get-ADUser -Filter * -Properties Description, MemberOf, Enabled, `
     PasswordNeverExpires, PasswordNotRequired, DoesNotRequirePreAuth, `
     TrustedForDelegation, TrustedToAuthForDelegation, AdminCount, `
     SIDHistory, ServicePrincipalName, CanonicalName, WhenCreated, `
-    AllowReversiblePasswordEncryption, AccountNotDelegated
+    AllowReversiblePasswordEncryption, AccountNotDelegated, `
+    msDS-cloudExtensionAttribute3
 
-$AllGroups = Get-ADGroup -Filter * -Properties Description, Members, MemberOf, CanonicalName, WhenCreated, SIDHistory
+$AllGroups = Get-ADGroup -Filter * -Properties Description, Members, MemberOf, CanonicalName, WhenCreated, SIDHistory, msDS-cloudExtensionAttribute3
 
 $identifyResult = Invoke-AKIdentifyObjects -AllUsers $AllUsers -AllGroups $AllGroups
 $BadderBloodUsers  = $identifyResult.BadderBloodUsers
