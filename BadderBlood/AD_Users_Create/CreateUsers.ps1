@@ -428,7 +428,10 @@ function New-ADUserFromRecord {
         "Do not disable - payroll",
         "Transferred from $($Record.Department)"
     )
-    $description = $descPool | Get-Random
+    # Pick by index: piping "" into Get-Random throws a binding error per empty
+    # element and never returns one, so blanks would never be chosen.
+    $description = $descPool[(Get-Random -Maximum $descPool.Count)]
+    if (-not $description) { $description = $null }
 
     # Classic lazy-admin tell, kept on purpose: ~1% of accounts leak the
     # password in the description.
@@ -474,6 +477,7 @@ function New-ADUserFromRecord {
             $splat.Country       = $office.Country
         }
         $splat.OfficePhone = $Record.WorkPhone
+        if (-not $splat.Description) { $splat.Remove('Description') }   # no description at all, not ""
         New-ADUser @splat
     } catch {
         try {
