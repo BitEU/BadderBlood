@@ -1,8 +1,19 @@
 BadderBlood
 ========
-BadderBlood is designed to be an improvement on BadBlood by Secframe. BadBlood randomly fills a Microsoft Active Directory Domain with a structure and thousands of objects. The original tool is very good at what it does, but make an AD with an unrealistically abysmal configuration. While I won't say such a deployment is impossible, certaintly any company that resembles BadBlood deserves to be swept into the dustbin of history.
+BadderBlood is designed to be an improvement on BadBlood by Secframe. BadBlood randomly fills a Microsoft Active Directory Domain with a structure and thousands of objects. The original tool is very good at what it does, but makes an AD with an unrealistically abysmal configuration. While I won't say such a deployment is impossible, certainly any company that resembles BadBlood deserves to be swept into the dustbin of history.
 
-BadderBlood distinguishes itself in another key area: It adds heavily misconfigured GPOs. Nothing fancy, but it rounds out a terrible domain configuration.
+BadderBlood distinguishes itself in another key area: it adds heavily misconfigured GPOs and services all set up in a realistic manner. Nothing fancy, but it rounds out a terrible domain configuration.
+
+## What's in the box
+
+| Folder | Purpose |
+| :--- | :--- |
+| `BadderBlood/` | Core AD build: OUs, users, groups, computers, ACLs, attack vectors, and insecure GPOs. Entry point: `Invoke-BadderBlood.ps1`. `Generate-OrgChart.ps1` exports the org chart to draw.io. |
+| `content/` | Instructor answer key. `BadderBloodAnswerKey.ps1` audits the domain and reports every finding, why it matters, and the expected fix. |
+| `ADServices/` | Vulnerable services built from live AD data: file share (`BadFS`), website (`BadIIS`), and SQL Server (`BadSQL`). |
+| `Simulator/` | Continuous background activity (logons, lockouts, helpdesk tickets, orders, email) for Blue Team exercises. See [Simulator/README.md](Simulator/README.md). |
+
+See [info_on_structure.md](info_on_structure.md) for statistical misconfiguration numbers and `Invoke-BadderBlood.ps1` for syntax (changing user/group/computer counts, drift %, etc.).
 
 
 ## Acknowledgments
@@ -18,22 +29,22 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 4. ```Set-MpPreference -DisableRealtimeMonitoring $true```
 5. ```Install-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools```
 6. ```Install-AdcsCertificationAuthority -CAType EnterpriseRootCA -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" -KeyLength 2048 -HashAlgorithmName SHA256 -Force```
-5. Download this repo, extract it to the C drive with a path of ```C:\BadderBlood```
-6. Run ```Get-ChildItem -Path C:\BadderBlood -Recurse | Unblock-File```
-7. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
-8. Once BadderBlood is complete, run ```powershell.exe -ExecutionPolicy Bypass -File C:\content\BadderBloodAnswerKey.ps1``` to generate the answer key files for what is grossly misconfigured.
-9. Once the core AD/GPO stuff is run, you can move on to the three services. Run, in this order, these commands:
+7. Download this repo and copy its contents to the root of the C drive, so you end up with ```C:\BadderBlood```, ```C:\content```, ```C:\ADServices```, and ```C:\Simulator```
+8. Run ```Get-ChildItem -Path C:\BadderBlood, C:\content, C:\ADServices, C:\Simulator -Recurse | Unblock-File```
+9. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
+10. Once BadderBlood is complete, run ```powershell.exe -ExecutionPolicy Bypass -File C:\content\BadderBloodAnswerKey.ps1``` to generate the answer key files for what is grossly misconfigured.
+11. Once the core AD/GPO stuff is run, you can move on to the three services. Run, in this order, these commands:
     1. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadFS.ps1```
     2. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadIIS.ps1```
     3. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadSQL.ps1```
-10. Run ```Install-WindowsFeature Net-Framework-Core```
-11. Once that is set up, download the file from this link and install the software: https://www.hmailserver.com/download_getfile?performdownload=1&downloadid=271
-12. Once hmailserver is setup, run ```powershell.exe -ExecutionPolicy Bypass -File C:\Simulator\Invoke-ContinuousActivitySimulator.ps1 -HMailAdminPassword "MyP@ssw0rd123!" -LabSubnet "10.0.2.0/24"```
+12. Run ```Install-WindowsFeature Net-Framework-Core```
+13. Once that is set up, download the file from this link and install the software: https://www.hmailserver.com/download_getfile?performdownload=1&downloadid=271
+14. Once hmailserver is setup, run ```powershell.exe -ExecutionPolicy Bypass -File C:\Simulator\Invoke-ContinuousActivitySimulator.ps1 -HMailAdminPassword "MyP@ssw0rd123!" -LabSubnet "10.0.2.0/24"```
 
 
-## Instalation on QEMU
+## Installation on QEMU
 
-1. Download virtio-win.iso rom https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/
+1. Download virtio-win.iso from https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/latest-virtio/
 2. Download and install QEMU from https://qemu.weilnetz.de/w64/
 3. Download the win server eval ISO you want
 4. You can now cd to the QEMU dir and run this, changing the paths to reflect your install: 
@@ -49,8 +60,8 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 If you want to nuke AD:
 1. Run ```Uninstall-ADDSDomainController -LastDomainControllerInDomain -RemoveApplicationPartitions -IgnoreLastDnsServerForZone -LocalAdministratorPassword $LocalAdminPass -Force```
 2. ```Restart-Computer -Force```
-3. ```Install-ADDSForest -DomainName "contoso.com" -Force```
-3. Start from Step 7
+3. ```Install-ADDSForest -DomainName "spboxfactory.com" -Force```
+4. Start from Step 9
 
 
 ## User Account Number Math
@@ -68,7 +79,7 @@ If you want to nuke AD:
 
 
 ## License
-This project is licensed under the gplv3 License - see the LICENSE.md file for details
+This project is licensed under the gplv3 License - see the [LICENSE](LICENSE) file for details
 
 
 ## Disclaimer
