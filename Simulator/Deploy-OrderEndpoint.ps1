@@ -24,6 +24,14 @@
 
     6. web.config deployed with Windows Auth and connection string settings.
 
+    There are no fallbacks: AD (unless -DomainNB is given), SQL, BoxArchive2019, the SQL
+    grants, the IIS app pool/application/auth configuration and the /apps/ index (created
+    by BadSQL.ps1) are all required. Any failure logs an ERROR naming what failed and exits 1.
+
+.PARAMETER DomainNB
+    Domain NetBIOS name. Resolved from AD (Get-ADDomain) when blank; if AD cannot be
+    queried the script fails (pass -DomainNB explicitly to skip the AD lookup).
+
 .NOTES
     Run AFTER:
         - Invoke-BadderBlood.ps1
@@ -94,17 +102,20 @@ Write-Log "Resolving domain..." "STEP"
 if (-not $DomainNB) {
     try {
         Import-Module ActiveDirectory -ErrorAction Stop
-        $Domain    = Get-ADDomain
-        $DomainNB  = $Domain.NetBIOSName
-        $DomainDNS = $Domain.DNSRoot
-        Write-Log "Domain: $DomainDNS | NetBIOS: $DomainNB" "SUCCESS"
+        $Domain    = Get-ADDomain -ErrorAction Stop
     } catch {
-        Write-Log "Cannot reach AD - using environment fallback for domain name." "WARNING"
-        $DomainNB  = $env:USERDOMAIN
-        $DomainDNS = "$($env:USERDOMAIN).local"
+        Write-Log "Cannot query Active Directory (Import-Module ActiveDirectory / Get-ADDomain) to resolve the domain NetBIOS name: $($_.Exception.Message). Fix AD connectivity or pass -DomainNB explicitly." "ERROR"
+        exit 1
     }
+    $DomainNB  = $Domain.NetBIOSName
+    $DomainDNS = $Domain.DNSRoot
+    if (-not $DomainNB) {
+        Write-Log "Get-ADDomain returned an empty NetBIOSName. Pass -DomainNB explicitly." "ERROR"
+        exit 1
+    }
+    Write-Log "Domain: $DomainDNS | NetBIOS: $DomainNB" "SUCCESS"
 } else {
-    $DomainDNS = "$DomainNB.local"
+    Write-Log "Domain NetBIOS (from -DomainNB): $DomainNB" "SUCCESS"
 }
 
 $WebBotLogin   = "$DomainNB\BlackTeam_WebBot"
@@ -115,8 +126,10 @@ $SharedPasswordPlain = ConvertFrom-SecureStringPlain $SharedPassword
 # 2. SQL HELPER
 # ==============================================================================
 
+# Any SQL failure is fatal: logs ERROR (instance, DB, auth mode, step, SQL message) and exits 1.
 function Invoke-Sql {
-    param([string]$Query, [string]$Database = "master", [switch]$ReturnReader)
+    param([string]$Query, [string]$Database = "master", [switch]$ReturnReader, [string]$StepName = "SQL query")
+    $authMode = if ($SqlSaPassword) { "SQL auth (sa)" } else { "Windows auth (SSPI)" }
     try {
         $conn = New-Object System.Data.SqlClient.SqlConnection
         if ($SqlSaPassword) {
@@ -141,8 +154,8 @@ function Invoke-Sql {
             return $true
         }
     } catch {
-        Write-Log "SQL Error (DB=$Database): $_" "WARNING"
-        return $false
+        Write-Log "SQL step '$StepName' failed on '$SqlInstance' (DB=$Database, $authMode): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
 }
 
@@ -153,27 +166,16 @@ function Invoke-Sql {
 Write-Log "Verifying prerequisites..." "STEP"
 
 # SQL connectivity
-$ping = Invoke-Sql -Query "SELECT 1" -ReturnReader
-if (-not $ping) {
-    Write-Log "Cannot connect to $SqlInstance. Check the instance is running." "ERROR"
-    exit 1
-}
+$null = Invoke-Sql -Query "SELECT 1" -ReturnReader -StepName "connectivity check (is the instance running? are the credentials right?)"
 Write-Log "SQL connectivity confirmed." "SUCCESS"
 
-# BoxArchive2019 exists
-$dbCheck = Invoke-Sql -ReturnReader -Query "SELECT COUNT(*) AS n FROM sys.databases WHERE name = 'BoxArchive2019'"
-$boxDbExists = ($dbCheck -is [System.Data.DataTable] -and $dbCheck.Rows.Count -gt 0 -and $dbCheck.Rows[0].n -gt 0)
-if (-not $boxDbExists) {
-    # Fallback: try connecting directly (sys.databases may be hidden due to permissions)
-    $directCheck = Invoke-Sql -Query "SELECT DB_NAME() AS CurrentDB" -Database "BoxArchive2019" -ReturnReader
-    if (-not $directCheck -or $directCheck -isnot [System.Data.DataTable] -or $directCheck.Rows.Count -eq 0) {
-        Write-Log "BoxArchive2019 database not found on $SqlInstance. Run BadSQL.ps1 first." "ERROR"
-        exit 1
-    }
-    Write-Log "BoxArchive2019 confirmed (via direct connection)." "SUCCESS"
-} else {
-    Write-Log "BoxArchive2019 confirmed." "SUCCESS"
+# BoxArchive2019 exists (single check against sys.databases; query errors are fatal)
+$dbCheck = Invoke-Sql -ReturnReader -Query "SELECT COUNT(*) AS n FROM sys.databases WHERE name = 'BoxArchive2019'" -StepName "check whether BoxArchive2019 exists"
+if ($dbCheck.Rows[0].n -eq 0) {
+    Write-Log "BoxArchive2019 database not found in sys.databases on $SqlInstance. Run BadSQL.ps1 first." "ERROR"
+    exit 1
 }
+Write-Log "BoxArchive2019 confirmed." "SUCCESS"
 
 # IIS site path
 if (-not (Test-Path $IisBasePath)) {
@@ -193,9 +195,8 @@ $loginSql = @"
 IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$WebBotLogin')
     CREATE LOGIN [$WebBotLogin] FROM WINDOWS WITH DEFAULT_DATABASE=[BoxArchive2019];
 "@
-if (Invoke-Sql -Query $loginSql -Database "master") {
-    Write-Log "Windows login confirmed/created: $WebBotLogin" "SUCCESS"
-}
+$null = Invoke-Sql -Query $loginSql -Database "master" -StepName "create login $WebBotLogin (does the AD account exist? run Phase 1)"
+Write-Log "Windows login confirmed/created: $WebBotLogin" "SUCCESS"
 
 # Database user + roles on BoxArchive2019
 $dbGrantSql = @"
@@ -204,11 +205,8 @@ IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$WebBotLogin
 ALTER ROLE db_datareader ADD MEMBER [$WebBotLogin];
 ALTER ROLE db_datawriter ADD MEMBER [$WebBotLogin];
 "@
-if (Invoke-Sql -Query $dbGrantSql -Database "BoxArchive2019") {
-    Write-Log "db_datareader / db_datawriter granted on BoxArchive2019." "SUCCESS"
-} else {
-    Write-Log "Failed to grant SQL permissions on BoxArchive2019 - continuing (may already be granted)." "WARNING"
-}
+$null = Invoke-Sql -Query $dbGrantSql -Database "BoxArchive2019" -StepName "grant db_datareader/db_datawriter to $WebBotLogin"
+Write-Log "db_datareader / db_datawriter granted on BoxArchive2019." "SUCCESS"
 
 # ==============================================================================
 # 5. CREATE DIRECTORY STRUCTURE
@@ -633,6 +631,30 @@ Write-Log "Deployed: $ordersApi\web.config" "SUCCESS"
 
 Write-Log "Configuring IIS application pool and application for /apps/orders/api..." "STEP"
 
+# Runs appcmd.exe and fails the script (ERROR + exit 1) on a non-zero exit code, logging
+# appcmd's own output. EAP is relaxed only around the native call so stderr text does not
+# become a terminating NativeCommandError before the exit code can be checked.
+function Invoke-AppCmd {
+    param([string]$Description, [string[]]$Arguments)
+    $appcmdExe = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
+    if (-not (Test-Path -LiteralPath $appcmdExe -PathType Leaf)) {
+        Write-Log "appcmd.exe not found at '$appcmdExe' (IIS management tools missing) - cannot $Description." "ERROR"
+        exit 1
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $appcmdExe @Arguments 2>&1 | ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        Write-Log "appcmd failed to $Description (exit code $code). Command: appcmd $($Arguments -join ' '). Output: $($out -join ' | ')" "ERROR"
+        exit 1
+    }
+}
+
 try {
     Import-Module WebAdministration -ErrorAction Stop
 
@@ -641,31 +663,31 @@ try {
     if (Test-Path "IIS:\AppPools\$poolName") {
         if ($Force) {
             Write-Log "-Force specified. Removing existing $poolName for recreation." "WARNING"
-            Remove-WebAppPool -Name $poolName -ErrorAction SilentlyContinue
+            Remove-WebAppPool -Name $poolName -ErrorAction Stop
         } else {
             Write-Log "App pool '$poolName' already exists - updating identity settings." "INFO"
         }
     }
 
     if (-not (Test-Path "IIS:\AppPools\$poolName")) {
-        New-WebAppPool -Name $poolName | Out-Null
+        New-WebAppPool -Name $poolName -ErrorAction Stop | Out-Null
         Write-Log "Created app pool: $poolName" "SUCCESS"
     }
 
     # .NET CLR version
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedRuntimeVersion" -Value "v4.0"
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedRuntimeVersion" -Value "v4.0" -ErrorAction Stop
     # Integrated pipeline
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedPipelineMode"   -Value 0   # 0 = Integrated
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedPipelineMode"   -Value 0 -ErrorAction Stop   # 0 = Integrated
     # AlwaysRunning
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "startMode"             -Value "AlwaysRunning"
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "autoStart"             -Value $true
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "startMode"             -Value "AlwaysRunning" -ErrorAction Stop
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "autoStart"             -Value $true -ErrorAction Stop
 
     # Process model - run as BlackTeam_WebBot (SpecificUser = 3)
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name "processModel" -Value @{
         userName     = "$DomainNB\BlackTeam_WebBot"
         password     = $SharedPasswordPlain
         identityType = 3    # SpecificUser
-    }
+    } -ErrorAction Stop
 
     Write-Log "App pool '$poolName' configured (identity: $DomainNB\BlackTeam_WebBot)." "SUCCESS"
 
@@ -673,50 +695,49 @@ try {
     $siteName   = "SpringfieldBoxFactory"
     $appVirtPath = "apps/orders/api"
 
-    $existing = Get-WebApplication -Site $siteName -Name $appVirtPath -ErrorAction SilentlyContinue
+    # Get-WebApplication returns nothing when the application does not exist
+    $existing = Get-WebApplication -Site $siteName -Name $appVirtPath -ErrorAction Stop
     if ($existing) {
         if ($Force) {
             Write-Log "-Force: removing existing IIS application /$appVirtPath." "WARNING"
-            Remove-WebApplication -Site $siteName -Name $appVirtPath -ErrorAction SilentlyContinue
+            Remove-WebApplication -Site $siteName -Name $appVirtPath -ErrorAction Stop
             $existing = $null
         } else {
             Write-Log "IIS application /$appVirtPath already exists - updating app pool assignment." "WARNING"
-            Set-ItemProperty "IIS:\Sites\$siteName\$appVirtPath" -Name "applicationPool" -Value $poolName
+            Set-ItemProperty "IIS:\Sites\$siteName\$appVirtPath" -Name "applicationPool" -Value $poolName -ErrorAction Stop
         }
     }
 
     if (-not $existing) {
         New-WebApplication -Site $siteName -Name $appVirtPath `
-            -PhysicalPath $ordersApi -ApplicationPool $poolName | Out-Null
+            -PhysicalPath $ordersApi -ApplicationPool $poolName -ErrorAction Stop | Out-Null
         Write-Log "Registered IIS application: $siteName/$appVirtPath -> $ordersApi" "SUCCESS"
     }
 
     # ---- 8C. Authentication - Windows Auth on, Anonymous off ----
     # First, unlock the authentication sections at the server level so they can be overridden per-app
-    try {
-        $appcmd = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
-        & $appcmd unlock config -section:system.webServer/security/authentication/windowsAuthentication 2>$null
-        & $appcmd unlock config -section:system.webServer/security/authentication/anonymousAuthentication 2>$null
-    } catch {
-        Write-Log "Could not unlock IIS auth sections via appcmd (non-fatal): $_" "WARNING"
-    }
+    Invoke-AppCmd -Description "unlock the windowsAuthentication config section" `
+        -Arguments @('unlock', 'config', '-section:system.webServer/security/authentication/windowsAuthentication')
+    Invoke-AppCmd -Description "unlock the anonymousAuthentication config section" `
+        -Arguments @('unlock', 'config', '-section:system.webServer/security/authentication/anonymousAuthentication')
 
     $iisPath = "IIS:\Sites\$siteName\$appVirtPath"
 
     Set-WebConfigurationProperty `
         -Filter "system.webServer/security/authentication/windowsAuthentication" `
         -Name   "enabled" -Value $true `
-        -PSPath $iisPath -ErrorAction SilentlyContinue
+        -PSPath $iisPath -ErrorAction Stop
 
     Set-WebConfigurationProperty `
         -Filter "system.webServer/security/authentication/anonymousAuthentication" `
         -Name   "enabled" -Value $false `
-        -PSPath $iisPath -ErrorAction SilentlyContinue
+        -PSPath $iisPath -ErrorAction Stop
 
     Write-Log "Windows Auth enabled, Anonymous Auth disabled on /$appVirtPath." "SUCCESS"
 
 } catch {
-    Write-Log "IIS configuration step failed: $_ - ASPX files are deployed but you may need to register the app pool/application manually." "WARNING"
+    Write-Log "IIS configuration of OrdersAppPool / SpringfieldBoxFactory/apps/orders/api failed: $($_.Exception.Message). The order API will not work until this is fixed." "ERROR"
+    exit 1
 }
 
 # ==============================================================================
@@ -726,17 +747,39 @@ try {
 Write-Log "Checking /apps/ index for orders link..." "STEP"
 
 $appsIndexPath = "$IisBasePath\apps\index.html"
-if (Test-Path $appsIndexPath) {
-    $content = Get-Content $appsIndexPath -Raw
-    if ($content -notmatch 'orders') {
-        $content = $content -replace '(</ul>)', '<li><a href="/apps/orders/">Order Archive</a></li>$1'
-        $content | Out-File -FilePath $appsIndexPath -Encoding UTF8 -Force
-        Write-Log "Injected Order Archive link into existing apps index." "SUCCESS"
-    } else {
-        Write-Log "Order Archive link already present in apps index." "INFO"
-    }
+if (-not (Test-Path -LiteralPath $appsIndexPath -PathType Leaf)) {
+    Write-Log "Apps index not found at '$appsIndexPath'. BadSQL.ps1 creates it (section 18C) only when the IIS base path already exists - run BadIIS.ps1, then BadSQL.ps1, then this phase." "ERROR"
+    exit 1
+}
+try {
+    $content = Get-Content $appsIndexPath -Raw -ErrorAction Stop
+} catch {
+    Write-Log "Failed to read '$appsIndexPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if ($content -match '/apps/orders/') {
+    Write-Log "Order Archive link already present in apps index." "INFO"
 } else {
-    Write-Log "Apps index not found at $appsIndexPath - skipping link injection (run Deploy-HelpdeskSystem.ps1 first to create it)." "WARNING"
+    # BadSQL's index is a list of <div class="app-card"> blocks inside <div class="container">,
+    # followed by <footer>. Insert a card just before the container's closing </div>.
+    $ordersCard = "    <div class=`"app-card`">`r`n" +
+                  "        <h3>Box Order Archive</h3>`r`n" +
+                  "        <p>Customer orders from <strong>BoxArchive2019</strong>.</p>`r`n" +
+                  "        <p><a href=`"/apps/orders/`">Open Order Archive &rarr;</a></p>`r`n" +
+                  "    </div>`r`n"
+    $insertPoint = [regex]'</div>(\s*)<footer'
+    if (-not $insertPoint.IsMatch($content)) {
+        Write-Log "Could not find the insertion point ('</div>' followed by '<footer') in '$appsIndexPath' - the file does not have the layout BadSQL.ps1 writes. Order Archive link NOT added." "ERROR"
+        exit 1
+    }
+    $content = $insertPoint.Replace($content, ($ordersCard + '</div>$1<footer'), 1)
+    try {
+        $content | Out-File -FilePath $appsIndexPath -Encoding UTF8 -Force -ErrorAction Stop
+    } catch {
+        Write-Log "Failed to write '$appsIndexPath': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    Write-Log "Injected Order Archive link into existing apps index." "SUCCESS"
 }
 
 # ==============================================================================

@@ -51,7 +51,9 @@ function New-AKOrgChart {
         SamAccountName, DisplayName, Title, Department, departmentNumber,
         Manager, DistinguishedName, GivenName and Surname.
     .OUTPUTS
-        The path of the file written, or $null if nothing could be rendered.
+        The path of the file written. Throws if the chart cannot be built
+        (no users, no root user, empty department, missing jobtitles.csv,
+        titles missing from jobtitles.csv, dangling manager references).
     #>
     param(
         [Parameter(Mandatory)]
@@ -68,8 +70,7 @@ function New-AKOrgChart {
     )
 
     if (-not $Users -or $Users.Count -eq 0) {
-        Write-Host "[!] No users supplied - nothing to chart." -ForegroundColor Yellow
-        return $null
+        throw "New-AKOrgChart: no users were supplied (-Users is empty), so no chart can be written to '$OutputFile'. Check the Get-ADUser query that produced the user list."
     }
 
     # The ported body refers to $allUsers throughout.
@@ -83,7 +84,10 @@ function New-AKOrgChart {
 
     # Determine the display set (filtered by dept if requested)
     if ($Department) {
-        $displayUsers = $allUsers | Where-Object { $_.departmentNumber -eq $Department }
+        $displayUsers = @($allUsers | Where-Object { $_.departmentNumber -eq $Department })
+        if ($displayUsers.Count -eq 0) {
+            throw "New-AKOrgChart: no users have departmentNumber '$Department' (searched $($allUsers.Count) users). Check the -Department code against AD_Departments.csv and the departmentNumber attribute set by CreateUsers.ps1."
+        }
         Write-Host "[*] Filtered to $($displayUsers.Count) users in department '$Department'." -ForegroundColor Cyan
     } else {
         $displayUsers = $allUsers
@@ -94,9 +98,23 @@ function New-AKOrgChart {
     # -----------------------------------------------------------------------
     $childMap = @{}   # managerDN -> [childDN, ...]
 
+    # A Manager DN that is not among the supplied users would silently cut that
+    # person (and everyone under them) out of the chart. Collect and fail.
+    $danglingManagers = [System.Collections.Generic.List[string]]::new()
     foreach ($u in $allUsers) {
         if ([string]::IsNullOrEmpty($u.Manager)) { continue }
-        if (-not $dnMap.ContainsKey($u.Manager)) { continue }
+        if (-not $dnMap.ContainsKey($u.Manager)) {
+            $danglingManagers.Add("$($u.SamAccountName) -> $($u.Manager)")
+        }
+    }
+    if ($danglingManagers.Count -gt 0) {
+        throw ("New-AKOrgChart: $($danglingManagers.Count) user(s) have a Manager DN that is not in the supplied user set, so their reporting chain cannot be drawn. " +
+            "Either the manager object is missing/disabled or the user list was filtered too narrowly. First entries: " +
+            (($danglingManagers | Select-Object -First 10) -join '; '))
+    }
+
+    foreach ($u in $allUsers) {
+        if ([string]::IsNullOrEmpty($u.Manager)) { continue }
         if (-not $childMap.ContainsKey($u.Manager)) { $childMap[$u.Manager] = [System.Collections.Generic.List[string]]::new() }
         $childMap[$u.Manager].Add($u.DistinguishedName)
     }
@@ -107,23 +125,20 @@ function New-AKOrgChart {
     # 4. Find the root user
     # -----------------------------------------------------------------------
     # Search by RootTitle across all users (not just filtered set)
-    $rootUser = $allUsers | Where-Object { $_.Title -eq $RootTitle } | Select-Object -First 1
+    $rootCandidates = @($allUsers | Where-Object { $_.Title -eq $RootTitle })
 
-    if (-not $rootUser) {
-        Write-Warning "No user found with title '$RootTitle'."
-        # Fall back: find the user with no manager who has the most reports
-        $rootUser = $allUsers |
-            Where-Object { [string]::IsNullOrEmpty($_.Manager) -and $childMap.ContainsKey($_.DistinguishedName) } |
-            Sort-Object { $childMap[$_.DistinguishedName].Count } -Descending |
-            Select-Object -First 1
-        if ($rootUser) {
-            Write-Host "[*] Using '$($rootUser.DisplayName)' ($($rootUser.Title)) as root (most reports, no manager)." -ForegroundColor Yellow
-        }
+    if ($rootCandidates.Count -eq 0) {
+        throw ("New-AKOrgChart: no user has Title '$RootTitle' (searched $($allUsers.Count) users). The chart needs exactly one root. " +
+            "Check that CreateUsers.ps1 created the '$RootTitle' account and that its Title attribute is set, or pass -RootTitle with the correct title.")
     }
-
-    if (-not $rootUser) {
-        Write-Warning "No suitable root user found. Manager relationships may not be properly set."
-        Write-Host "[!] Try running Fix-ManagerRelationships.ps1 first to fix manager assignments." -ForegroundColor Yellow
+    if ($rootCandidates.Count -gt 1) {
+        throw ("New-AKOrgChart: $($rootCandidates.Count) users have Title '$RootTitle' ($((($rootCandidates | ForEach-Object { $_.SamAccountName }) -join ', '))). " +
+            "The chart needs exactly one root - fix the duplicate titles in AD.")
+    }
+    $rootUser = $rootCandidates[0]
+    if (-not $childMap.ContainsKey($rootUser.DistinguishedName)) {
+        throw ("New-AKOrgChart: root user '$($rootUser.SamAccountName)' ($RootTitle) has no direct reports, so the chart would be a single node. " +
+            "Manager relationships are not set - check Fix-ManagerRelationships.ps1 output.")
     }
 
     # -----------------------------------------------------------------------
@@ -168,6 +183,12 @@ function New-AKOrgChart {
         # people stay connected to the root instead of floating.
         if ($Department) {
             $keep = [System.Collections.Generic.HashSet[string]]::new()
+            $reachableMembers = @($displayDNs | Where-Object { $nodesToRender.Contains($_) })
+            if ($reachableMembers.Count -eq 0) {
+                throw ("New-AKOrgChart: none of the $($displayDNs.Count) users in department '$Department' are reachable from root '$($rootUser.SamAccountName)' through Manager links" +
+                    $(if ($MaxDepth -gt 0) { " within -MaxDepth $MaxDepth" } else { "" }) +
+                    ". The department chart would contain only the root. Check the Manager attribute on that department's users (Fix-ManagerRelationships.ps1).")
+            }
             foreach ($dn in $displayDNs) {
                 if (-not $nodesToRender.Contains($dn)) { continue }
                 $cursor = $dn
@@ -194,18 +215,6 @@ function New-AKOrgChart {
 
             Write-Host "[*] Department '$Department': kept $($nodesToRender.Count) nodes (members plus their management chain)." -ForegroundColor Cyan
         }
-    } else {
-        # Absolute fallback: render all display users with their edges
-        Write-Warning "No root found. Rendering all $($displayUsers.Count) users as a flat list."
-        foreach ($u in $displayUsers) {
-            $nodesToRender.Add($u.DistinguishedName) | Out-Null
-            $levelMap[$u.DistinguishedName] = 0
-        }
-        foreach ($u in $displayUsers) {
-            if (-not [string]::IsNullOrEmpty($u.Manager) -and $displayDNs.Contains($u.Manager)) {
-                $edgesToRender.Add([PSCustomObject]@{ From = $u.Manager; To = $u.DistinguishedName })
-            }
-        }
     }
 
     # Optionally drop orphan ICs (no manager, no reports) to reduce noise
@@ -227,15 +236,30 @@ function New-AKOrgChart {
     $titleLevelMap = @{}
     # This module lives in content\AnswerKey_Sections, so AD_Data is two levels
     # up and across. That resolves to the repo copy in development and to
-    # C:\BadderBlood\AD_Data on a deployed box.
-    $jtPath = Join-Path $PSScriptRoot "..\..\BadderBlood\AD_Data\jobtitles.csv"
-    if (-not (Test-Path $jtPath)) { $jtPath = "C:\BadderBlood\AD_Data\jobtitles.csv" }
-    if (Test-Path $jtPath) {
-        Import-Csv $jtPath | ForEach-Object { $titleLevelMap[$_.Title] = [int]$_.Level }
-        Write-Host "[*] Loaded $($titleLevelMap.Count) job title levels from jobtitles.csv" -ForegroundColor Cyan
-    } else {
-        # Level 8 is the individual-contributor tier. There is no level 6.
-        Write-Warning "jobtitles.csv not found at $jtPath - every user will be positioned at level 8"
+    # C:\BadderBlood\AD_Data on a deployed box (C:\content\AnswerKey_Sections\..\..).
+    $jtPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\BadderBlood\AD_Data\jobtitles.csv"))
+    if (-not (Test-Path -LiteralPath $jtPath -PathType Leaf)) {
+        throw "New-AKOrgChart: jobtitles.csv not found at '$jtPath' (resolved from $PSScriptRoot). The chart colours nodes by title level from that file. Copy BadderBlood\AD_Data next to the content folder."
+    }
+    Import-Csv -LiteralPath $jtPath -ErrorAction Stop | ForEach-Object {
+        if ([string]::IsNullOrWhiteSpace($_.Title) -or $_.Level -notmatch '^\d+$') {
+            throw "New-AKOrgChart: bad row in '$jtPath': Title='$($_.Title)' Level='$($_.Level)'. Every row needs a Title and an integer Level."
+        }
+        $titleLevelMap[$_.Title] = [int]$_.Level
+    }
+    if ($titleLevelMap.Count -eq 0) {
+        throw "New-AKOrgChart: '$jtPath' contains no job title rows."
+    }
+    Write-Host "[*] Loaded $($titleLevelMap.Count) job title levels from jobtitles.csv" -ForegroundColor Cyan
+
+    # Every rendered node must have a title that jobtitles.csv knows; otherwise
+    # its colour would be guessed.
+    $unknownTitles = @($nodesToRender | ForEach-Object { $dnMap[$_] } |
+        Where-Object { -not $titleLevelMap.ContainsKey([string]$_.Title) } |
+        ForEach-Object { "$($_.SamAccountName) (Title='$($_.Title)')" })
+    if ($unknownTitles.Count -gt 0) {
+        throw ("New-AKOrgChart: $($unknownTitles.Count) user(s) in the chart have a Title not listed in '$jtPath'. First entries: " +
+            (($unknownTitles | Select-Object -First 10) -join '; '))
     }
 
     # -----------------------------------------------------------------------
@@ -366,7 +390,7 @@ function New-AKOrgChart {
         )
 
         $user = $dnMap[$dn]
-        if (-not $user) { return }
+        if (-not $user) { throw "New-AKOrgChart layout: DN '$dn' is in the render tree but not in the user map." }
 
         $subtreeW = Get-SubtreeWidth -dn $dn
 
@@ -429,29 +453,19 @@ function New-AKOrgChart {
         }
     }
 
-    # Start layout from root
-    if ($rootUser) {
-        Get-SubtreeWidth -dn $rootUser.DistinguishedName | Out-Null
-        Get-SubtreeHeight -dn $rootUser.DistinguishedName | Out-Null
-        Set-SubtreePositions -dn $rootUser.DistinguishedName -leftX 0 -y 0
-    } else {
-        Write-Warning "No root found, using fallback grid layout"
-        $x = 0; $y = 0; $maxX = 2000
-        foreach ($dn in $nodesToRender) {
-            $posMap[$dn] = [PSCustomObject]@{ X = $x; Y = $y }
-            $idMap[$dn] = "node_$cellId"
-            $cellId++
-            $x += $nodeW + $hGap
-            if ($x -gt $maxX) { $x = 0; $y += $nodeH + $vGap }
-        }
-    }
+    # Start layout from root (a root is guaranteed - section 4 throws without one)
+    Get-SubtreeWidth -dn $rootUser.DistinguishedName | Out-Null
+    Get-SubtreeHeight -dn $rootUser.DistinguishedName | Out-Null
+    Set-SubtreePositions -dn $rootUser.DistinguishedName -leftX 0 -y 0
 
     # -----------------------------------------------------------------------
     # 8. Color scheme by title level
     # -----------------------------------------------------------------------
     function Get-NodeColor {
         param([string]$Title)
-        $lv = if ($titleLevelMap.ContainsKey($Title)) { $titleLevelMap[$Title] } else { 8 }
+        # Every rendered title was validated against jobtitles.csv above.
+        if (-not $titleLevelMap.ContainsKey($Title)) { throw "New-AKOrgChart: title '$Title' has no level in jobtitles.csv." }
+        $lv = $titleLevelMap[$Title]
         switch ($lv) {
             1 { return @{ Fill = '#1a237e'; Font = '#ffffff'; Stroke = '#0d1657' } }
             2 { return @{ Fill = '#283593'; Font = '#ffffff'; Stroke = '#1a237e' } }
@@ -485,13 +499,16 @@ function New-AKOrgChart {
     # Nodes
     foreach ($dn in $nodesToRender) {
         $u = $dnMap[$dn]
-        if (-not $u) { continue }
+        if (-not $u) { throw "New-AKOrgChart: DN '$dn' is in the render set but not in the user map." }
 
         $id  = $idMap[$dn]
         $pos = $posMap[$dn]
-        if (-not $pos) { continue }
+        if (-not $pos -or -not $id) { throw "New-AKOrgChart: node '$dn' was never positioned by the tree layout (it is not under root '$($rootUser.SamAccountName)')." }
 
-        $displayName = if ($u.DisplayName) { $u.DisplayName } else { $u.SamAccountName }
+        if ([string]::IsNullOrWhiteSpace($u.DisplayName)) {
+            throw "New-AKOrgChart: user '$($u.SamAccountName)' ($dn) has no DisplayName. Check that the caller fetched -Properties DisplayName and that CreateUsers.ps1 set it."
+        }
+        $displayName = $u.DisplayName
         $titleText   = if ($u.Title)       { $u.Title }       else { "" }
         $deptText    = if ($u.Department)  { $u.Department }  else { "" }
         $phoneText   = if ($u.OfficePhone) { $u.OfficePhone } else { "" }
@@ -521,7 +538,7 @@ function New-AKOrgChart {
     foreach ($edge in $edgesToRender) {
         $fromId = $idMap[$edge.From]
         $toId   = $idMap[$edge.To]
-        if (-not $fromId -or -not $toId) { continue }
+        if (-not $fromId -or -not $toId) { throw "New-AKOrgChart: edge '$($edge.From)' -> '$($edge.To)' references a node that was never positioned." }
 
         $style = "edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;strokeColor=#666666;"
         [void]$sb.AppendLine("    <mxCell id=""edge_$edgeId"" style=""$style"" edge=""1"" source=""$fromId"" target=""$toId"" parent=""1"">")
@@ -556,6 +573,8 @@ function New-AKOrgChart {
 
 if ($MyInvocation.InvocationName -ne '.') {
 
+    $ErrorActionPreference = 'Stop'
+
     if (-not $OutputFile) {
         $suffix = if ($Department) { "_$Department" } else { "_Company" }
         $OutputFile = ".\OrgChart${suffix}_$(Get-Date -Format 'yyyyMMdd_HHmmss').drawio"
@@ -565,19 +584,22 @@ if ($MyInvocation.InvocationName -ne '.') {
         $domain = Get-ADDomain -ErrorAction Stop
         $setDC  = $domain.PDCEmulator
     } catch {
-        Write-Error "Cannot connect to AD. Run this on a domain-joined machine with RSAT installed."
+        Write-Host "[!] Get-ADDomain failed: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host "[!] Cannot connect to AD. Run this on a domain-joined machine with RSAT installed." -ForegroundColor Red
         exit 1
     }
 
     Write-Host "[*] Querying AD users from $setDC ..." -ForegroundColor Cyan
 
-    # Always pull ALL enabled users, even when filtering by department, so the
-    # management chain above a filtered person never dangles.
+    # Always pull ALL users (enabled and disabled), even when filtering by
+    # department, so the management chain above a filtered person never
+    # dangles. New-AKOrgChart throws on a Manager DN outside the supplied set,
+    # and this matches what BadderBloodAnswerKey.ps1 passes in.
     $adProps = @('SamAccountName','DisplayName','Title','Department','departmentNumber',
                  'Manager','DistinguishedName','GivenName','Surname','Enabled','OfficePhone','Office')
 
-    $allADUsers = @(Get-ADUser -Filter { Enabled -eq $true } -Properties $adProps -Server $setDC)
-    Write-Host "[*] Found $($allADUsers.Count) total enabled users." -ForegroundColor Cyan
+    $allADUsers = @(Get-ADUser -Filter * -Properties $adProps -Server $setDC -ErrorAction Stop)
+    Write-Host "[*] Found $($allADUsers.Count) total users." -ForegroundColor Cyan
 
     New-AKOrgChart -Users $allADUsers -OutputFile $OutputFile -Department $Department `
         -RootTitle $RootTitle -MaxDepth $MaxDepth -CompanyName $CompanyName -SkipOrphans:$SkipOrphans

@@ -17,9 +17,25 @@
 
     After account creation the script:
         - Grants BlackTeam_SQLBot db_datareader/db_datawriter on NailInventoryDB and TimesheetLegacy
-        - Grants BlackTeam_FileBot Read/Write on the CorpData SMB share (if running on the file server)
-        - Writes the initial credentials.json to C:\Simulator\
-        - Writes Rules_of_Engagement.txt to C:\CorpShares\Public_Company_Data\ (if present)
+          (fails the phase on any SQL error; use -SkipSqlGrants to opt out explicitly)
+        - Grants BlackTeam_FileBot Modify on the CorpData folder ($CorpSharePath)
+          (fails the phase if the folder is missing; use -SkipShareGrants on a host without the share)
+        - Writes the initial credentials.json to C:\Simulator\ (including a "hosts" block with
+          this DC's FQDN and IPv4 address; fails if the IPv4 address cannot be determined)
+        - Writes Rules_of_Engagement.txt to C:\Simulator\ and to
+          $CorpSharePath\Public_Company_Data\ (the latter is skipped only with -SkipShareGrants)
+
+    There are no fallbacks: OU=Admin must already exist (created by Invoke-BadderBlood.ps1),
+    and every failure stops the script with an ERROR line and exit code 1.
+
+.PARAMETER DcIpAddress
+    IPv4 address of this DC to write into the credentials.json "hosts" block. Optional when
+    the DC has exactly one non-loopback, non-APIPA IPv4 address; REQUIRED when it has more
+    than one (the script will not guess). Must be an address assigned to this host.
+
+.PARAMETER SkipShareGrants
+    Skip the CorpData ACL grant AND the Public_Company_Data copy of the RoE. Use this when
+    the CorpData share is not on this host.
 
 .NOTES
     Run AFTER Invoke-BadderBlood.ps1 and BadSQL.ps1.
@@ -37,6 +53,7 @@ param(
     [SecureString]$SqlSaPassword   = $null,  # If blank, Windows Auth is used for SQL grant step
     [string]$CorpSharePath         = "C:\CorpShares",
     [string]$SimulatorPath         = "C:\Simulator",
+    [string]$DcIpAddress           = "",   # Required only if the DC has more than one IPv4 address
     [switch]$SkipSqlGrants,
     [switch]$SkipShareGrants,
     [switch]$NonInteractive
@@ -110,24 +127,29 @@ $AdminOU      = "OU=Admin,$DomainDN"
 $BlackTeamOU  = "OU=BlackTeam,OU=Admin,$DomainDN"
 
 # Verify OU=Admin exists
-$adminOUObj = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $AdminOU } -ErrorAction SilentlyContinue
+# Verify OU=Admin exists (a -Filter query returns nothing when absent; real errors throw)
+try {
+    $adminOUObj = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $AdminOU } -ErrorAction Stop
+} catch {
+    Write-Log "Failed to query AD for '$AdminOU': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 if (-not $adminOUObj) {
-    Write-Log "OU=Admin,$DomainDN not found. Attempting to create it..." "WARNING"
-    try {
-        New-ADOrganizationalUnit -Name "Admin" -Path $DomainDN -ProtectedFromAccidentalDeletion $true
-        Write-Log "Created OU=Admin" "SUCCESS"
-    } catch {
-        Write-Log "Could not create OU=Admin: $_" "ERROR"
-        exit 1
-    }
+    Write-Log "Required OU '$AdminOU' does not exist. It is created by Invoke-BadderBlood.ps1 (AD_OU_CreateStructure) - run that first. Phase 1 will not create it as a substitute." "ERROR"
+    exit 1
 }
 
-$blackTeamOUObj = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $BlackTeamOU } -ErrorAction SilentlyContinue
-if ($blackTeamOUObj) {
-    Write-Log "BlackTeam OU already exists - skipping creation." "WARNING"
-} else {
-    New-ADOrganizationalUnit -Name "BlackTeam" -Path $AdminOU -ProtectedFromAccidentalDeletion $true
-    Write-Log "Created OU=BlackTeam,OU=Admin" "SUCCESS"
+try {
+    $blackTeamOUObj = Get-ADOrganizationalUnit -Filter { DistinguishedName -eq $BlackTeamOU } -ErrorAction Stop
+    if ($blackTeamOUObj) {
+        Write-Log "BlackTeam OU already exists - skipping creation." "WARNING"
+    } else {
+        New-ADOrganizationalUnit -Name "BlackTeam" -Path $AdminOU -ProtectedFromAccidentalDeletion $true -ErrorAction Stop
+        Write-Log "Created OU=BlackTeam,OU=Admin" "SUCCESS"
+    }
+} catch {
+    Write-Log "Failed to query/create '$BlackTeamOU': $($_.Exception.Message)" "ERROR"
+    exit 1
 }
 
 # ==============================================================================
@@ -174,24 +196,39 @@ Write-Log "Provisioning Black Team service accounts..." "STEP"
 foreach ($acct in $Accounts) {
     $acctName = $acct.Name
     $acctDesc = $acct.Description
-    $existing = Get-ADUser -Filter "SamAccountName -eq '$acctName'" -ErrorAction SilentlyContinue
+    try {
+        $existing = Get-ADUser -Filter "SamAccountName -eq '$acctName'" -ErrorAction Stop
+    } catch {
+        Write-Log "Failed to query AD for user '$acctName': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
     if ($existing) {
         Write-Log "$acctName already exists - ensuring enabled and password reset." "WARNING"
-        Set-ADUser -Identity $acctName -Enabled $true -Description $acctDesc `
-            -PasswordNeverExpires $true -CannotChangePassword $true -ErrorAction SilentlyContinue
-        Set-ADAccountPassword -Identity $acctName -NewPassword $SecurePass -Reset -ErrorAction SilentlyContinue
+        try {
+            Set-ADUser -Identity $acctName -Enabled $true -Description $acctDesc `
+                -PasswordNeverExpires $true -CannotChangePassword $true -ErrorAction Stop
+            Set-ADAccountPassword -Identity $acctName -NewPassword $SecurePass -Reset -ErrorAction Stop
+        } catch {
+            Write-Log "Failed to enable/reset existing account '$acctName' ($($existing.DistinguishedName)): $($_.Exception.Message). credentials.json would not match AD - aborting." "ERROR"
+            exit 1
+        }
     } else {
-        New-ADUser `
-            -Name              $acctName `
-            -SamAccountName    $acctName `
-            -UserPrincipalName "$acctName@$($Domain.DNSRoot)" `
-            -Path              $BlackTeamOU `
-            -Description       $acctDesc `
-            -AccountPassword   $SecurePass `
-            -Enabled           $true `
-            -PasswordNeverExpires $true `
-            -CannotChangePassword $true `
-            -ErrorAction       Stop
+        try {
+            New-ADUser `
+                -Name              $acctName `
+                -SamAccountName    $acctName `
+                -UserPrincipalName "$acctName@$($Domain.DNSRoot)" `
+                -Path              $BlackTeamOU `
+                -Description       $acctDesc `
+                -AccountPassword   $SecurePass `
+                -Enabled           $true `
+                -PasswordNeverExpires $true `
+                -CannotChangePassword $true `
+                -ErrorAction       Stop
+        } catch {
+            Write-Log "Failed to create account '$acctName' in '$BlackTeamOU': $($_.Exception.Message) (check the domain password policy against -SharedPassword)" "ERROR"
+            exit 1
+        }
         Write-Log "Created: $acctName" "SUCCESS"
     }
 }
@@ -203,10 +240,12 @@ foreach ($acct in $Accounts) {
 if (-not $SkipSqlGrants) {
     Write-Log "Granting SQL permissions to BlackTeam_SQLBot..." "STEP"
 
+    # Runs a non-query batch. Any SQL failure is fatal: logs ERROR and exits 1.
     function Invoke-SqlCmd2 {
-        param([string]$Query, [string]$Database = "master")
+        param([string]$Query, [string]$Database = "master", [string]$StepName = "SQL batch")
+        $authMode = if ($SqlSaPassword) { "SQL auth (sa)" } else { "Windows auth (SSPI)" }
+        $conn = New-Object System.Data.SqlClient.SqlConnection
         try {
-            $conn = New-Object System.Data.SqlClient.SqlConnection
             if ($SqlSaPassword) {
                 $saPlain = ConvertFrom-SecureStringPlain $SqlSaPassword
                 $conn.ConnectionString = "Server=$SqlInstance;Database=$Database;User Id=sa;Password=$saPlain;"
@@ -218,11 +257,11 @@ if (-not $SkipSqlGrants) {
             $cmd.CommandText = $Query
             $cmd.CommandTimeout = 30
             $null = $cmd.ExecuteNonQuery()
-            $conn.Close()
-            return $true
         } catch {
-            Write-Log "SQL Error: $_" "WARNING"
-            return $false
+            Write-Log "SQL step '$StepName' failed on $SqlInstance (DB=$Database, $authMode): $($_.Exception.Message). Confirm BadSQL.ps1 created the database, the instance is running, and this account has sysadmin; or re-run with -SkipSqlGrants to opt out." "ERROR"
+            exit 1
+        } finally {
+            $conn.Close()
         }
     }
 
@@ -246,15 +285,12 @@ ALTER ROLE db_datareader ADD MEMBER [$sqlBotLogin];
 ALTER ROLE db_datawriter ADD MEMBER [$sqlBotLogin];
 "@
 
-    if (Invoke-SqlCmd2 -Query $masterBlock -Database "master") {
-        Write-Log "Created Windows login for $sqlBotLogin" "SUCCESS"
-    }
-    if (Invoke-SqlCmd2 -Query $invBlock -Database "NailInventoryDB") {
-        Write-Log "Granted db_datareader/db_datawriter on NailInventoryDB" "SUCCESS"
-    }
-    if (Invoke-SqlCmd2 -Query $tsBlock -Database "TimesheetLegacy") {
-        Write-Log "Granted db_datareader/db_datawriter on TimesheetLegacy" "SUCCESS"
-    }
+    Invoke-SqlCmd2 -Query $masterBlock -Database "master" -StepName "create login $sqlBotLogin"
+    Write-Log "Created Windows login for $sqlBotLogin" "SUCCESS"
+    Invoke-SqlCmd2 -Query $invBlock -Database "NailInventoryDB" -StepName "grant roles on NailInventoryDB"
+    Write-Log "Granted db_datareader/db_datawriter on NailInventoryDB" "SUCCESS"
+    Invoke-SqlCmd2 -Query $tsBlock -Database "TimesheetLegacy" -StepName "grant roles on TimesheetLegacy"
+    Write-Log "Granted db_datareader/db_datawriter on TimesheetLegacy" "SUCCESS"
 } else {
     Write-Log "Skipping SQL grants (-SkipSqlGrants specified)." "WARNING"
 }
@@ -268,26 +304,27 @@ if (-not $SkipShareGrants) {
 
     # BadFS.ps1 shares $CorpSharePath directly as "CorpData" (no subfolder).
     $corpDataPath = $CorpSharePath
-    if (Test-Path $corpDataPath) {
-        try {
-            $fileBotAccount = "$DomainNB\BlackTeam_FileBot"
-            $acl = Get-Acl $corpDataPath
-            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-                $fileBotAccount,
-                [System.Security.AccessControl.FileSystemRights]::Modify,
-                [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit",
-                [System.Security.AccessControl.PropagationFlags]::None,
-                [System.Security.AccessControl.AccessControlType]::Allow
-            )
-            $acl.AddAccessRule($rule)
-            Set-Acl -Path $corpDataPath -AclObject $acl
-            Write-Log "Granted Modify on $corpDataPath to $fileBotAccount" "SUCCESS"
-        } catch {
-            Write-Log "Could not set ACL on CorpData: $_ (non-fatal, share may not be on this host)" "WARNING"
-        }
-    } else {
-        Write-Log "CorpData path not found at $corpDataPath - skipping share grant (run BadFS.ps1 first or run this on the file server)." "WARNING"
+    if (-not (Test-Path -LiteralPath $corpDataPath -PathType Container)) {
+        Write-Log "CorpData folder not found at '$corpDataPath' (-CorpSharePath). Run BadFS.ps1 first, pass the correct -CorpSharePath, or pass -SkipShareGrants if the share is not on this host." "ERROR"
+        exit 1
     }
+    $fileBotAccount = "$DomainNB\BlackTeam_FileBot"
+    try {
+        $acl = Get-Acl $corpDataPath -ErrorAction Stop
+        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+            $fileBotAccount,
+            [System.Security.AccessControl.FileSystemRights]::Modify,
+            [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit",
+            [System.Security.AccessControl.PropagationFlags]::None,
+            [System.Security.AccessControl.AccessControlType]::Allow
+        )
+        $acl.AddAccessRule($rule)
+        Set-Acl -Path $corpDataPath -AclObject $acl -ErrorAction Stop
+    } catch {
+        Write-Log "Failed to grant Modify on '$corpDataPath' to '$fileBotAccount': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    Write-Log "Granted Modify on $corpDataPath to $fileBotAccount" "SUCCESS"
 } else {
     Write-Log "Skipping share grants (-SkipShareGrants specified)." "WARNING"
 }
@@ -299,7 +336,12 @@ if (-not $SkipShareGrants) {
 Write-Log "Writing credentials.json to $SimulatorPath..." "STEP"
 
 if (-not (Test-Path $SimulatorPath)) {
-    New-Item -ItemType Directory -Path $SimulatorPath -Force | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $SimulatorPath -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Log "Failed to create simulator directory '$SimulatorPath': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
     Write-Log "Created directory: $SimulatorPath" "SUCCESS"
 }
 
@@ -307,9 +349,29 @@ if (-not (Test-Path $SimulatorPath)) {
 # domain DNS suffix, so they read hosts from here instead of discovering them. In the
 # reference lab every service lives on this DC; edit the block if you split services out.
 $dcFqdn = "$env:COMPUTERNAME.$($Domain.DNSRoot)".ToLower()
-$dcIp   = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-           Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
-           Select-Object -First 1).IPAddress
+try {
+    $ipCandidates = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
+        Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+        Select-Object -ExpandProperty IPAddress)
+} catch {
+    Write-Log "Failed to enumerate this host's IPv4 addresses (Get-NetIPAddress): $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if ($DcIpAddress) {
+    if ($ipCandidates -notcontains $DcIpAddress) {
+        Write-Log "-DcIpAddress '$DcIpAddress' is not assigned to this host. Non-loopback, non-APIPA IPv4 addresses found: $($ipCandidates -join ', ')" "ERROR"
+        exit 1
+    }
+    $dcIp = $DcIpAddress
+} elseif ($ipCandidates.Count -eq 1) {
+    $dcIp = $ipCandidates[0]
+} elseif ($ipCandidates.Count -eq 0) {
+    Write-Log "Cannot determine this DC's IPv4 address for the credentials.json 'hosts' block: Get-NetIPAddress returned no non-loopback (127.*), non-APIPA (169.254.*) IPv4 address. Fix the network configuration (or pass -DcIpAddress); refusing to write an empty ip." "ERROR"
+    exit 1
+} else {
+    Write-Log "Cannot determine this DC's IPv4 address for the credentials.json 'hosts' block: multiple candidates found ($($ipCandidates -join ', ')). Pass -DcIpAddress <the address the simulator VM reaches this DC on>; refusing to guess." "ERROR"
+    exit 1
+}
 $sqlInstanceName = if ($SqlInstance -like '*\*') { $SqlInstance.Split('\')[1] } else { '' }
 Write-Log "Simulator hosts: $dcFqdn ($dcIp)" "INFO"
 
@@ -318,7 +380,7 @@ $credJson = @"
   "_comment": "Simulator credential store. Update passwords here within 5 minutes of any AD rotation.",
   "_roe": "These accounts are off-limits per the Rules of Engagement. Do not disable, delete, or change passwords without updating this file.",
   "hosts": {
-    "_comment": "Read by the runtime simulators. FQDN is tried first, IP if the FQDN does not resolve. -DCHostname/-IisHost/-SmtpHost/-CorpShareHost override.",
+    "_comment": "Read by the runtime simulators: they connect to each role's ip unless -DCHostname/-IisHost/-SmtpHost/-CorpShareHost is passed. fqdn is informational.",
     "domain": "$($Domain.DNSRoot)",
     "dc":   { "fqdn": "$dcFqdn", "ip": "$dcIp" },
     "iis":  { "fqdn": "$dcFqdn", "ip": "$dcIp" },
@@ -360,7 +422,12 @@ $credJson = @"
 "@
 
 $credPath = Join-Path $SimulatorPath "credentials.json"
-$credJson | Out-File -FilePath $credPath -Encoding UTF8 -Force
+try {
+    $credJson | Out-File -FilePath $credPath -Encoding UTF8 -Force -ErrorAction Stop
+} catch {
+    Write-Log "Failed to write '$credPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 Write-Log "credentials.json written to $credPath" "SUCCESS"
 
 # ==============================================================================
@@ -467,17 +534,32 @@ The simulator VM is NOT domain-joined and you do not have credentials for it.
 
 # Write to simulator path
 $roeSimPath = Join-Path $SimulatorPath "Rules_of_Engagement.txt"
-$roeContent | Out-File -FilePath $roeSimPath -Encoding UTF8 -Force
+try {
+    $roeContent | Out-File -FilePath $roeSimPath -Encoding UTF8 -Force -ErrorAction Stop
+} catch {
+    Write-Log "Failed to write '$roeSimPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 Write-Log "Rules_of_Engagement.txt written to $roeSimPath" "SUCCESS"
 
-# Also write to Public_Company_Data share if it exists
+# Also publish to the Public_Company_Data share (required unless -SkipShareGrants says the
+# share is not on this host)
 $publicShareROE = Join-Path $CorpSharePath "Public_Company_Data\Rules_of_Engagement.txt"
 $publicShareDir = Split-Path $publicShareROE
-if (Test-Path $publicShareDir) {
-    $roeContent | Out-File -FilePath $publicShareROE -Encoding UTF8 -Force
-    Write-Log "Rules_of_Engagement.txt also written to $publicShareROE" "SUCCESS"
+if ($SkipShareGrants) {
+    Write-Log "Not writing RoE to '$publicShareDir' (-SkipShareGrants specified)." "WARNING"
 } else {
-    Write-Log "Public_Company_Data share not found - RoE only written to $roeSimPath" "WARNING"
+    if (-not (Test-Path -LiteralPath $publicShareDir -PathType Container)) {
+        Write-Log "Public_Company_Data folder not found at '$publicShareDir'. It is created by BadFS.ps1 - run that first, fix -CorpSharePath, or pass -SkipShareGrants if the share is not on this host." "ERROR"
+        exit 1
+    }
+    try {
+        $roeContent | Out-File -FilePath $publicShareROE -Encoding UTF8 -Force -ErrorAction Stop
+    } catch {
+        Write-Log "Failed to write '$publicShareROE': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    Write-Log "Rules_of_Engagement.txt also written to $publicShareROE" "SUCCESS"
 }
 
 # ==============================================================================

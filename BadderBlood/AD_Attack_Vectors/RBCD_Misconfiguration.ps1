@@ -39,8 +39,7 @@ function Set-RBCDMisconfiguration {
     $regularUsers = @($allUsers | Where-Object { $_.SamAccountName -notlike "*SA" -and $_.SamAccountName -notlike "svc_*" -and $_.SamAccountName -notlike "svc-*" })
 
     if ($allComputers.Count -lt 2) {
-        Write-Host "    [X] Not enough computers for RBCD misconfiguration" -ForegroundColor Red
-        return
+        throw "RBCD misconfiguration requires at least 2 computer objects but found $($allComputers.Count). Ensure computer accounts were created before running this vector."
     }
 
     $configured = 0
@@ -70,7 +69,9 @@ function Set-RBCDMisconfiguration {
                 Set-ADComputer $targetComputer -PrincipalsAllowedToDelegateToAccount $sourcePrincipal -Server $setDC -ErrorAction Stop
                 Write-Host "    [!] RBCD: '$($sourceComputer.Name)' can delegate to '$($targetComputer.Name)' (migration leftover)" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "RBCD: failed to allow computer '$($sourceComputer.Name)' to delegate to '$($targetComputer.Name)': $($_.Exception.Message)"
+            }
 
         } elseif ($scenarioRoll -le 70 -and $serviceAccounts.Count -gt 0) {
             # Scenario B (30%): A service account can delegate to a server
@@ -82,7 +83,9 @@ function Set-RBCDMisconfiguration {
                 Set-ADComputer $targetComputer -PrincipalsAllowedToDelegateToAccount $svcPrincipal -Server $setDC -ErrorAction Stop
                 Write-Host "    [!] RBCD: Service account '$($svcAccount.SamAccountName)' can delegate to '$($targetComputer.Name)'" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "RBCD: failed to allow service account '$($svcAccount.SamAccountName)' to delegate to '$($targetComputer.Name)': $($_.Exception.Message)"
+            }
 
         } else {
             # Scenario C (30%): A regular user can delegate to a server
@@ -95,7 +98,9 @@ function Set-RBCDMisconfiguration {
                 Set-ADComputer $targetComputer -PrincipalsAllowedToDelegateToAccount $userPrincipal -Server $setDC -ErrorAction Stop
                 Write-Host "    [!] RBCD: Regular user '$($regularUser.SamAccountName)' can delegate to '$($targetComputer.Name)' (testing leftover)" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "RBCD: failed to allow user '$($regularUser.SamAccountName)' to delegate to '$($targetComputer.Name)': $($_.Exception.Message)"
+            }
         }
     }
 

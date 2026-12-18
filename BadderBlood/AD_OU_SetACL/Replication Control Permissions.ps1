@@ -18,6 +18,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Manage Replication Topology on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Manage Replication Topology on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -46,6 +47,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -74,6 +76,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes (All) on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes (All) on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -102,6 +105,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes (In Filtered Set) on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Replicate Directory Changes (In Filtered Set) on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -130,6 +134,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Replication Synchronization on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Replication Synchronization on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

@@ -16,6 +16,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Computer Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Computer Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -43,6 +44,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Computer Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Computer Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -67,6 +69,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Computer Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Computer Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -90,6 +93,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Disable Computer Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Disable Computer Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -113,6 +117,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Enable Disabled Computer Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Enable Disabled Computer Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -135,6 +140,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify Computer Properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify Computer Properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -160,6 +166,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Reset Computer Passwords on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Reset Computer Passwords on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -184,6 +191,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the computer group membership on OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the computer group membership on OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -213,6 +221,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Set Computer SPN on OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Set Computer SPN on OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -239,6 +248,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to read BitLocker and TPM Information on OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to read BitLocker and TPM Information on OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -266,6 +276,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to read local administrator password on OU" + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to read local administrator password on OU" + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -291,6 +302,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to reset local administrator password on OU" + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to reset local administrator password on OU" + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -321,6 +333,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to join computers to the domain in OU" + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to join computers to the domain in OU" + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

@@ -39,12 +39,26 @@ function Invoke-AKGPOAudit {
     try {
         Import-Module GroupPolicy -ErrorAction Stop
     } catch {
-        Write-Warning "GroupPolicy module not available. Skipping GPO analysis."
-        return $Findings
+        throw "GPO analysis requested but the GroupPolicy module could not be loaded: $($_.Exception.Message). Install the Group Policy Management RSAT feature, or run the answer key with -IncludeGPOAnalysis `$false."
     }
 
-    $AllGPOs = Get-GPO -All
+    $AllGPOs = @(Get-GPO -All -ErrorAction Stop)
+    if ($AllGPOs.Count -eq 0) {
+        throw "Get-GPO -All returned 0 GPOs for $DomainDNS - a domain always has at least the Default Domain Policy, so the GPO query is broken."
+    }
     Write-Status "Found $($AllGPOs.Count) GPOs in domain"
+
+    # SYSVOL must be reachable; per-file Test-Path checks below are only
+    # meaningful once the Policies folder itself is known to be readable.
+    $SYSVOLPath = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies"
+    if (-not (Test-Path -LiteralPath $SYSVOLPath -PathType Container)) {
+        throw "SYSVOL Policies folder '$SYSVOLPath' is not reachable. GPO SYSVOL checks (password policy, GPP passwords, scheduled tasks) cannot run."
+    }
+    $missingGpoFolders = @($AllGPOs | Where-Object { -not (Test-Path -LiteralPath "$SYSVOLPath\{$($_.Id)}" -PathType Container) } |
+        ForEach-Object { "$($_.DisplayName) {$($_.Id)}" })
+    if ($missingGpoFolders.Count -gt 0) {
+        throw "GPO(s) exist in AD but have no folder under '$SYSVOLPath' (broken GPO or SYSVOL replication): $($missingGpoFolders -join '; ')"
+    }
 
     # ================================================================
     # 7a: GPO Registry-based settings audit
@@ -57,8 +71,8 @@ function Invoke-AKGPOAudit {
 
         # --- Windows Firewall Disabled ---
         try {
-            $fwVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall\DomainProfile" -ValueName "EnableFirewall" -ErrorAction Stop
-            if ($fwVal.Value -eq 0) {
+            $fwVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall\DomainProfile" -ValueName "EnableFirewall"
+            if ($fwVal -and $fwVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["FirewallDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "Windows Firewall DISABLED via GPO '$gpoName'" `
@@ -67,12 +81,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- UAC Disabled ---
         try {
-            $uacVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -ValueName "EnableLUA" -ErrorAction Stop
-            if ($uacVal.Value -eq 0) {
+            $uacVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" -ValueName "EnableLUA"
+            if ($uacVal -and $uacVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["UACDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "UAC DISABLED via GPO '$gpoName'" `
@@ -81,12 +95,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- WDigest Enabled ---
         try {
-            $wdVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest" -ValueName "UseLogonCredential" -ErrorAction Stop
-            if ($wdVal.Value -eq 1) {
+            $wdVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\SecurityProviders\WDigest" -ValueName "UseLogonCredential"
+            if ($wdVal -and $wdVal.Value -eq 1) {
                 $risk = $GPORiskDatabase["WDigestEnabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "WDigest authentication ENABLED via GPO '$gpoName'" `
@@ -95,12 +109,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- SMB Signing Disabled ---
         try {
-            $smbVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" -ValueName "RequireSecuritySignature" -ErrorAction Stop
-            if ($smbVal.Value -eq 0) {
+            $smbVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters" -ValueName "RequireSecuritySignature"
+            if ($smbVal -and $smbVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["SMBSigningDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "SMB Signing NOT REQUIRED via GPO '$gpoName'" `
@@ -109,12 +123,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- LLMNR Enabled ---
         try {
-            $llVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -ValueName "EnableMulticast" -ErrorAction Stop
-            if ($llVal.Value -eq 1) {
+            $llVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient" -ValueName "EnableMulticast"
+            if ($llVal -and $llVal.Value -eq 1) {
                 $risk = $GPORiskDatabase["LLMNREnabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "LLMNR explicitly ENABLED via GPO '$gpoName'" `
@@ -123,12 +137,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- NTLMv1 Allowed ---
         try {
-            $ntVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "LmCompatibilityLevel" -ErrorAction Stop
-            if ($ntVal.Value -lt 3) {
+            $ntVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "LmCompatibilityLevel"
+            if ($ntVal -and $ntVal.Value -lt 3) {
                 $levelText = switch ($ntVal.Value) { 0 { "Send LM & NTLM (worst)" }; 1 { "Send LM & NTLM - use NTLMv2 if negotiated" }; 2 { "Send NTLM only" } }
                 $risk = $GPORiskDatabase["NTLMv1Allowed"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
@@ -138,12 +152,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- Defender Disabled ---
         try {
-            $defVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" -ValueName "DisableAntiSpyware" -ErrorAction Stop
-            if ($defVal.Value -eq 1) {
+            $defVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows Defender" -ValueName "DisableAntiSpyware"
+            if ($defVal -and $defVal.Value -eq 1) {
                 $risk = $GPORiskDatabase["DefenderDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "Windows Defender DISABLED via GPO '$gpoName'" `
@@ -152,12 +166,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- PowerShell Logging Disabled ---
         try {
-            $psVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -ValueName "EnableScriptBlockLogging" -ErrorAction Stop
-            if ($psVal.Value -eq 0) {
+            $psVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\PowerShell\ScriptBlockLogging" -ValueName "EnableScriptBlockLogging"
+            if ($psVal -and $psVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["PSLoggingDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "PowerShell Script Block Logging DISABLED via GPO '$gpoName'" `
@@ -166,12 +180,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- Excessive Cached Credentials ---
         try {
-            $ccVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" -ValueName "CachedLogonsCount" -ErrorAction Stop
-            if ([int]$ccVal.Value -gt 10) {
+            $ccVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" -ValueName "CachedLogonsCount"
+            if ($ccVal -and [int]$ccVal.Value -gt 10) {
                 $risk = $GPORiskDatabase["ExcessiveCachedCreds"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "Excessive cached credentials via GPO '$gpoName'" `
@@ -180,12 +194,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- RDP without NLA ---
         try {
-            $nlaVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -ValueName "UserAuthentication" -ErrorAction Stop
-            if ($nlaVal.Value -eq 0) {
+            $nlaVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp" -ValueName "UserAuthentication"
+            if ($nlaVal -and $nlaVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["RDPNoNLA"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "RDP enabled WITHOUT Network Level Authentication via GPO '$gpoName'" `
@@ -194,12 +208,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- AutoRun Enabled ---
         try {
-            $arVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ValueName "NoDriveTypeAutoRun" -ErrorAction Stop
-            if ($arVal.Value -eq 0) {
+            $arVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer" -ValueName "NoDriveTypeAutoRun"
+            if ($arVal -and $arVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["AutoRunEnabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "AutoRun/AutoPlay ENABLED for all drives via GPO '$gpoName'" `
@@ -208,12 +222,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- Credential Guard / LSA Protection Disabled ---
         try {
-            $rplVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "RunAsPPL" -ErrorAction Stop
-            if ($rplVal.Value -eq 0) {
+            $rplVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "RunAsPPL"
+            if ($rplVal -and $rplVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["LSAProtectionDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "LSA Protection (RunAsPPL) DISABLED via GPO '$gpoName'" `
@@ -222,12 +236,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- Anonymous Enumeration ---
         try {
-            $anVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "RestrictAnonymousSAM" -ErrorAction Stop
-            if ($anVal.Value -eq 0) {
+            $anVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Control\Lsa" -ValueName "RestrictAnonymousSAM"
+            if ($anVal -and $anVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["AnonymousEnumeration"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "Anonymous SAM enumeration ALLOWED via GPO '$gpoName'" `
@@ -236,12 +250,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- WinRM Insecure ---
         try {
-            $wrmVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service" -ValueName "AllowUnencryptedTraffic" -ErrorAction Stop
-            if ($wrmVal.Value -eq 1) {
+            $wrmVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\WinRM\Service" -ValueName "AllowUnencryptedTraffic"
+            if ($wrmVal -and $wrmVal.Value -eq 1) {
                 $risk = $GPORiskDatabase["WinRMInsecure"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "WinRM allows UNENCRYPTED traffic and Basic auth via GPO '$gpoName'" `
@@ -250,12 +264,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- Event Log Size Crippled ---
         try {
-            $evtVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security" -ValueName "MaxSize" -ErrorAction Stop
-            if ([int]$evtVal.Value -lt 1024) {
+            $evtVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft\Windows\EventLog\Security" -ValueName "MaxSize"
+            if ($evtVal -and [int]$evtVal.Value -lt 1024) {
                 $risk = $GPORiskDatabase["TinyEventLogs"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "Security Event Log crippled to $($evtVal.Value) KB via GPO '$gpoName'" `
@@ -264,12 +278,12 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
 
         # --- LDAP Signing Disabled ---
         try {
-            $ldVal = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" -ValueName "LDAPServerIntegrity" -ErrorAction Stop
-            if ($ldVal.Value -eq 0) {
+            $ldVal = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SYSTEM\CurrentControlSet\Services\NTDS\Parameters" -ValueName "LDAPServerIntegrity"
+            if ($ldVal -and $ldVal.Value -eq 0) {
                 $risk = $GPORiskDatabase["LDAPSigningDisabled"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
                     -Finding "LDAP signing NOT REQUIRED via GPO '$gpoName'" `
@@ -278,7 +292,7 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpoGuid))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
     }
 
     # ================================================================
@@ -287,9 +301,9 @@ function Invoke-AKGPOAudit {
     Write-Status "  Auditing password policies in SYSVOL security templates..."
 
     foreach ($gpo in $AllGPOs) {
-        $infPath = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo.Id)}\Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
-        if (Test-Path $infPath) {
-            $content = Get-Content $infPath -Raw
+        $infPath = "$SYSVOLPath\{$($gpo.Id)}\Machine\Microsoft\Windows NT\SecEdit\GptTmpl.inf"
+        if (Test-Path -LiteralPath $infPath -PathType Leaf) {
+            $content = Get-Content -LiteralPath $infPath -Raw -ErrorAction Stop
 
             if ($content -match "MinimumPasswordLength\s*=\s*(\d+)" -and [int]$Matches[1] -lt 8) {
                 $risk = $GPORiskDatabase["WeakMinLength"]
@@ -339,7 +353,6 @@ function Invoke-AKGPOAudit {
     # ================================================================
     Write-Status "  Scanning SYSVOL for GPP password files (MS14-025)..."
 
-    $SYSVOLPath = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies"
     $GPPFiles = @("Groups.xml", "Services.xml", "Scheduledtasks.xml", "DataSources.xml", "Printers.xml", "Drives.xml")
 
     foreach ($gpo in $AllGPOs) {
@@ -354,8 +367,8 @@ function Invoke-AKGPOAudit {
                     "$SYSVOLPath\{$($gpo.Id)}\$scope\Preferences\Drives\$gppFile"
                 )
                 foreach ($path in $searchPaths) {
-                    if (Test-Path $path) {
-                        $xml = Get-Content $path -Raw
+                    if (Test-Path -LiteralPath $path -PathType Leaf) {
+                        $xml = Get-Content -LiteralPath $path -Raw -ErrorAction Stop
                         if ($xml -match "cpassword") {
                             $risk = $GPORiskDatabase["GPPPassword"]
                             $Findings.Add((Write-Finding -Category $risk.Category -Severity $risk.Severity `
@@ -387,13 +400,14 @@ function Invoke-AKGPOAudit {
                 if ($trustee -eq "Administrator") { continue }
 
                 if ($permLevel -in @("GpoEdit", "GpoEditDeleteModifySecurity", "GpoCustom")) {
-                    $isBadderBlood = $false
+                    # A trustee with no matching SamAccountName (e.g. a well-known
+                    # principal) is simply not a BadderBlood object; a query error is fatal.
                     try {
-                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description, msDS-cloudExtensionAttribute3
-                        if ($obj.Description) {
-                            $isBadderBlood = Test-IsBadderBloodADObject -ADObject $obj
-                        }
-                    } catch {}
+                        $obj = Get-ADObject -Filter "SamAccountName -eq '$trustee'" -Properties Description, msDS-cloudExtensionAttribute3, adminDescription -ErrorAction Stop
+                    } catch {
+                        throw "GPO permission audit: Get-ADObject lookup of trustee '$trustee' (GPO '$($gpo.DisplayName)') failed: $($_.Exception.Message)"
+                    }
+                    $isBadderBlood = Test-IsBadderBloodADObject -ADObject $obj
 
                     $bbTag = if ($isBadderBlood) { " [BADDERBLOOD]" } else { "" }
                     $risk = $GPORiskDatabase["GPODelegation"]
@@ -406,7 +420,9 @@ function Invoke-AKGPOAudit {
                         -GPOName $gpo.DisplayName -GPOGUID $gpo.Id))
                 }
             }
-        } catch {}
+        } catch {
+            throw "GPO permission audit failed for GPO '$($gpo.DisplayName)' {$($gpo.Id)}: $($_.Exception.Message)"
+        }
     }
 
     # ================================================================
@@ -414,7 +430,7 @@ function Invoke-AKGPOAudit {
     # ================================================================
     Write-Status "  Auditing LAPS deployment and OU permissions..."
 
-    $AllOUsForLAPS = Get-ADOrganizationalUnit -Filter * -Properties DistinguishedName
+    $AllOUsForLAPS = Get-ADOrganizationalUnit -Filter * -Properties DistinguishedName -ErrorAction Stop
     foreach ($ou in $AllOUsForLAPS) {
         try {
             $acl = Get-Acl "AD:\$($ou.DistinguishedName)" -ErrorAction Stop
@@ -435,7 +451,9 @@ function Invoke-AKGPOAudit {
                         -GPOName "OU ACL (not GPO-specific)" -GPOGUID "N/A"))
                 }
             }
-        } catch {}
+        } catch {
+            throw "LAPS OU permission audit: failed to read ACL on 'AD:\$($ou.DistinguishedName)': $($_.Exception.Message)"
+        }
     }
 
     # Check LAPS GPO settings for weak configuration
@@ -443,11 +461,11 @@ function Invoke-AKGPOAudit {
         $gpoName = $gpo.DisplayName
         # Legacy LAPS
         try {
-            $lapsEnabled = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "AdmPwdEnabled" -ErrorAction Stop
-            if ($lapsEnabled.Value -eq 1) {
+            $lapsEnabled = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "AdmPwdEnabled"
+            if ($lapsEnabled -and $lapsEnabled.Value -eq 1) {
                 try {
-                    $lapsLen = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "PasswordLength" -ErrorAction Stop
-                    if ([int]$lapsLen.Value -lt 14) {
+                    $lapsLen = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "PasswordLength"
+                    if ($lapsLen -and [int]$lapsLen.Value -lt 14) {
                         $risk = $GPORiskDatabase["LAPSGPOMisconfigured"]
                         $Findings.Add((Write-Finding -Category $risk.Category -Severity "MEDIUM" `
                             -Finding "LAPS password length only $($lapsLen.Value) chars via GPO '$gpoName'" `
@@ -455,10 +473,10 @@ function Invoke-AKGPOAudit {
                             -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                             -GPOName $gpoName -GPOGUID $gpo.Id))
                     }
-                } catch {}
+                } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
                 try {
-                    $lapsAge = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "PasswordAgeDays" -ErrorAction Stop
-                    if ([int]$lapsAge.Value -gt 90) {
+                    $lapsAge = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" -ValueName "PasswordAgeDays"
+                    if ($lapsAge -and [int]$lapsAge.Value -gt 90) {
                         $risk = $GPORiskDatabase["LAPSGPOMisconfigured"]
                         $Findings.Add((Write-Finding -Category $risk.Category -Severity "MEDIUM" `
                             -Finding "LAPS password age set to $($lapsAge.Value) days via GPO '$gpoName'" `
@@ -466,13 +484,13 @@ function Invoke-AKGPOAudit {
                             -WhyBad "Long rotation means compromised passwords remain valid for extended periods." `
                             -Principle $risk.Principle -GPOName $gpoName -GPOGUID $gpo.Id))
                     }
-                } catch {}
+                } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
         # Windows LAPS
         try {
-            $winLapsLen = Get-GPRegistryValue -Name $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config" -ValueName "PasswordLength" -ErrorAction Stop
-            if ([int]$winLapsLen.Value -lt 14) {
+            $winLapsLen = Get-AKGPRegistryValueIfSet -GpoName $gpoName -Key "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\LAPS\Config" -ValueName "PasswordLength"
+            if ($winLapsLen -and [int]$winLapsLen.Value -lt 14) {
                 $risk = $GPORiskDatabase["LAPSGPOMisconfigured"]
                 $Findings.Add((Write-Finding -Category $risk.Category -Severity "MEDIUM" `
                     -Finding "Windows LAPS password length only $($winLapsLen.Value) chars via GPO '$gpoName'" `
@@ -480,7 +498,7 @@ function Invoke-AKGPOAudit {
                     -WhyBad $risk.Why -AttackScenario $risk.Attack -Principle $risk.Principle `
                     -GPOName $gpoName -GPOGUID $gpo.Id))
             }
-        } catch {}
+        } catch { throw "GPO registry audit failed for GPO '$gpoName': $($_.Exception.Message)" }
     }
 
     # ================================================================
@@ -491,20 +509,28 @@ function Invoke-AKGPOAudit {
     foreach ($gpo in $AllGPOs) {
         foreach ($scope in @("Machine", "User")) {
             $taskFile = "$SYSVOLPath\{$($gpo.Id)}\$scope\Preferences\ScheduledTasks\ScheduledTasks.xml"
-            if (Test-Path $taskFile) {
+            if (Test-Path -LiteralPath $taskFile -PathType Leaf) {
                 try {
-                    [xml]$taskXml = Get-Content $taskFile -Raw
+                    [xml]$taskXml = Get-Content -LiteralPath $taskFile -Raw -ErrorAction Stop
+                    # GPP TaskV2 is what Invoke-BadderBloodGPO.ps1 writes; legacy Task
+                    # elements are the older schema. Anything else is not understood.
                     $tasks = $taskXml.SelectNodes("//TaskV2")
-                    if (-not $tasks -or $tasks.Count -eq 0) { $tasks = $taskXml.SelectNodes("//Task") }
+                    if ($tasks.Count -eq 0) { $tasks = $taskXml.SelectNodes("//Task") }
+                    if ($tasks.Count -eq 0) {
+                        throw "no <TaskV2> or <Task> elements found - this parser does not understand the file's schema"
+                    }
 
                     foreach ($task in $tasks) {
                         $taskName = $task.name
-                        if (-not $taskName) { $taskName = $task.Properties.name }
+                        if (-not $taskName) { throw "a task element has no 'name' attribute" }
+                        # runAs lives on <Properties runAs=...> (GPP) or in
+                        # <Principal><UserId> (task XML); both are the same setting.
                         $runAs = $task.Properties.runAs
                         if (-not $runAs) {
                             $principal = $task.SelectSingleNode(".//Principal/UserId")
                             if ($principal) { $runAs = $principal.InnerText }
                         }
+                        if (-not $runAs) { throw "task '$taskName' has neither Properties/@runAs nor Principal/UserId" }
                         $execNode = $task.SelectSingleNode(".//Exec")
                         $command = ""; $arguments = ""
                         if ($execNode) { $command = $execNode.Command; $arguments = $execNode.Arguments }
@@ -529,13 +555,27 @@ function Invoke-AKGPOAudit {
                                     $shareParts = $uncPath -split '\\'
                                     if ($shareParts.Count -ge 4) {
                                         $shareRoot = "\\$($shareParts[2])\$($shareParts[3])"
+                                        # Writability probe: access denied = not writable (a
+                                        # result). Any other failure (share missing, network
+                                        # error, cleanup failure) is fatal.
                                         $isWritable = $false
+                                        $testFile = "$shareRoot\__ak_test_$(Get-Random).tmp"
                                         try {
-                                            $testFile = "$shareRoot\__ak_test_$(Get-Random).tmp"
                                             [System.IO.File]::WriteAllText($testFile, "test")
-                                            Remove-Item $testFile -Force -ErrorAction SilentlyContinue
                                             $isWritable = $true
-                                        } catch {}
+                                        } catch [System.UnauthorizedAccessException] {
+                                            $isWritable = $false
+                                        } catch {
+                                            throw "Writability probe of share '$shareRoot' (referenced by task '$taskName') failed: $($_.Exception.Message)"
+                                        }
+                                        if ($isWritable) {
+                                            # File.Delete rather than the cmdlet: throws on failure.
+                                            try {
+                                                [System.IO.File]::Delete($testFile)
+                                            } catch {
+                                                throw "Wrote probe file '$testFile' but could not delete it - remove it by hand: $($_.Exception.Message)"
+                                            }
+                                        }
                                         if ($isWritable) {
                                             $Findings.Add((Write-Finding -Category "Persistence" -Severity "CRITICAL" `
                                                 -Finding "Script share '$shareRoot' referenced by SYSTEM task is WRITABLE by current user" `
@@ -550,7 +590,7 @@ function Invoke-AKGPOAudit {
                         }
                     }
                 } catch {
-                    Write-Warning "  Could not parse ScheduledTasks.xml in '$($gpo.DisplayName)': $_"
+                    throw "Scheduled task audit failed for '$taskFile' (GPO '$($gpo.DisplayName)'): $($_.Exception.Message)"
                 }
             }
         }
@@ -571,7 +611,9 @@ function Invoke-AKGPOAudit {
                     -ExpectedState "Delete if unused. If staging, document in GPO comment" `
                     -GPOName $gpo.DisplayName -GPOGUID $gpo.Id))
             }
-        } catch {}
+        } catch {
+            throw "Unlinked-GPO check: Get-GPOReport failed for GPO '$($gpo.DisplayName)' {$($gpo.Id)}: $($_.Exception.Message)"
+        }
     }
 
     $Findings

@@ -16,18 +16,26 @@
       - Reads the current domain lockout policy so it always trips the
         threshold regardless of what Blue Team sets it to.
       - Uses DirectoryEntry (not Test-ADAuthentication) to get 4625 events.
-      - POSTs a JSON ticket to the helpdesk API using UseDefaultCredentials
-        so it survives Basic->Windows Auth transitions.
+      - POSTs a JSON ticket to the helpdesk API authenticating as the scorebot
+        account (-Credential), since a workgroup VM has no domain identity.
       - Reads credentials from C:\Simulator\credentials.json (scorebot account).
-      - Retries on transient failures; logs permanently failed users.
+        The scorebot credential is REQUIRED; the script exits 1 without it.
       - Skips privileged accounts (Domain Admins, etc.) to avoid catastrophic lockouts.
 
+    No fallbacks: hosts are never discovered or guessed. Startup validates that
+    the DC (LDAP 389) and the helpdesk host (HTTP) accept TCP connections and
+    exits 1 if not. An LDAP failure (user list, lockout policy, unexpected bind
+    error) exits 1. A failed helpdesk POST is logged as ERROR; after
+    -MaxConsecutiveFailures failed POSTs in a row the script exits 1.
+
 .PARAMETER DCHostname
-    FQDN or IP of the domain controller. Auto-detected from DNS if blank.
+    IP or FQDN of the domain controller. If blank, hosts.dc.ip from
+    credentials.json is used. If neither is present the script exits 1.
 
 .PARAMETER HelpdeskUrl
     Full URL to the helpdesk submit endpoint.
-    Default: http://<DC>/apps/helpdesk/api/submit.aspx
+    Default: http://<hosts.iis.ip from credentials.json>/apps/helpdesk/api/submit.aspx
+    (exits 1 if blank and credentials.json has no hosts.iis.ip).
 
 .PARAMETER CredentialFile
     Path to credentials.json on the simulator VM.
@@ -37,6 +45,13 @@
 
 .PARAMETER MaxTargetsPerWave
     Max users to lock out per wave. Default 3 (matches plan spec).
+
+.PARAMETER MaxConsecutiveFailures
+    Number of consecutive failed helpdesk ticket POSTs after which the script
+    exits 1. Default 3.
+
+.PARAMETER ConnectTimeoutMs
+    Timeout for the startup TCP reachability checks. Default 5000.
 
 .NOTES
     Runs on the simulator VM (WORKGROUP - NOT domain-joined).
@@ -52,10 +67,12 @@ param(
     [int]$MinIntervalSec     = 300,
     [int]$MaxIntervalSec     = 600,
     [int]$MaxTargetsPerWave  = 3,
+    [int]$MaxConsecutiveFailures = 3,
+    [int]$ConnectTimeoutMs   = 5000,
     [switch]$DryRun           # Simulate without actually sending bad passwords
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
 
 # ==============================================================================
 # LOGGING
@@ -89,64 +106,100 @@ Write-Log "=================================================================" "I
 # LOAD CREDENTIALS
 # ==============================================================================
 
-function Get-SimCredential {
-    param([string]$Key)
+# credentials.json is required: it holds the scorebot credential and the "hosts"
+# block written by Phase 1 (Deploy-BlackTeamAccounts.ps1).
+function Read-CredentialFile {
+    if (-not (Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
+        Write-Log "credentials.json not found at '$CredentialFile'. Run Phase 1 (Deploy-BlackTeamAccounts.ps1) on the DC and copy the Simulator folder to this VM, or pass -CredentialFile." "ERROR"
+        exit 1
+    }
     try {
-        $json = Get-Content $CredentialFile -Raw -ErrorAction Stop | ConvertFrom-Json
-        $entry = $json.$Key
-        if (-not $entry) { return $null }
-        $secPass = ConvertTo-SecureString $entry.password -AsPlainText -Force
-        return [PSCredential]::new("$($entry.domain)\$($entry.username)", $secPass)
+        return (Get-Content -LiteralPath $CredentialFile -Raw -ErrorAction Stop | ConvertFrom-Json)
     } catch {
-        Write-Log "Could not load credential '$Key' from $CredentialFile : $_" "ERROR"
-        return $null
+        Write-Log "Failed to read/parse '$CredentialFile' as JSON: $($_.Exception.Message)" "ERROR"
+        exit 1
     }
 }
 
-# Host for a role from the credentials.json "hosts" block (written by Phase 1).
-# FQDN if it resolves from this machine, otherwise the IP.
-function Get-SimHost {
-    param([string]$Role)
-    try { $h = (Get-Content $CredentialFile -Raw | ConvertFrom-Json).hosts.$Role } catch { return $null }
-    if (-not $h) { return $null }
-    if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); return $h.fqdn } catch {} }
-    return $h.ip
+function Get-SimCredential {
+    param([string]$Key)
+    $json  = Read-CredentialFile
+    $entry = $json.$Key
+    if (-not $entry) {
+        Write-Log "credentials.json ('$CredentialFile') has no '$Key' entry. Re-run Phase 1 (Deploy-BlackTeamAccounts.ps1)." "ERROR"
+        exit 1
+    }
+    foreach ($field in 'username','domain','password') {
+        if (-not $entry.$field) {
+            Write-Log "credentials.json ('$CredentialFile') entry '$Key' has no '$field' value. Re-run Phase 1 (Deploy-BlackTeamAccounts.ps1)." "ERROR"
+            exit 1
+        }
+    }
+    $secPass = ConvertTo-SecureString $entry.password -AsPlainText -Force
+    return [PSCredential]::new("$($entry.domain)\$($entry.username)", $secPass)
 }
 
-# ==============================================================================
-# RESOLVE DC HOSTNAME
-# ==============================================================================
+# Address for a role: the explicit parameter if given, otherwise hosts.<role>.ip from
+# credentials.json (an IP is what a workgroup VM can always reach). Nothing else.
+function Get-SimHostAddress {
+    param([string]$Explicit, [string]$Role, [string]$ParamName)
+    if ($Explicit) { return $Explicit }
+    $h = (Read-CredentialFile).hosts
+    if (-not $h -or -not $h.$Role -or -not $h.$Role.ip) {
+        Write-Log "No $Role host: -$ParamName was not given and '$CredentialFile' has no hosts.$Role.ip. Re-run Phase 1 (Deploy-BlackTeamAccounts.ps1) so credentials.json has a 'hosts' block, or pass -$ParamName." "ERROR"
+        exit 1
+    }
+    return [string]$h.$Role.ip
+}
 
-if (-not $DCHostname) { $DCHostname = Get-SimHost -Role "dc" }
-if (-not $DCHostname -and $env:USERDNSDOMAIN) {
-    # Fallback for a domain-joined machine: SRV lookup
+# Startup reachability check - fail now rather than discovering it mid-loop.
+function Assert-TcpReachable {
+    param([string]$Address, [int]$Port, [string]$What)
+    $tcp = New-Object System.Net.Sockets.TcpClient
     try {
-        $DCHostname = (Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
-                       Select-Object -First 1).NameTarget
-    } catch {}
+        $ar = $tcp.BeginConnect($Address, $Port, $null, $null)
+        if (-not $ar.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) {
+            throw "no TCP connection within $ConnectTimeoutMs ms"
+        }
+        $tcp.EndConnect($ar)
+    } catch {
+        Write-Log "Cannot reach $What at ${Address}:$Port - $($_.Exception.Message). Check the address, that the service is running, and the firewall between this VM and the host." "ERROR"
+        exit 1
+    } finally {
+        $tcp.Close()
+    }
+    Write-Log "Reachable: $What at ${Address}:$Port" "SUCCESS"
 }
-if (-not $DCHostname) {
-    Write-Log "Cannot determine the DC. Re-run Phase 1 so credentials.json has a 'hosts' block, or pass -DCHostname." "ERROR"
-    exit 1
-}
+
+# ==============================================================================
+# RESOLVE DC + HELPDESK URL (explicit parameter, else credentials.json hosts.<role>.ip)
+# ==============================================================================
+
+$DCHostname = Get-SimHostAddress -Explicit $DCHostname -Role "dc" -ParamName "DCHostname"
 
 if (-not $HelpdeskUrl) {
-    $iisHost = Get-SimHost -Role "iis"
-    if (-not $iisHost) { $iisHost = $DCHostname }
+    $iisHost = Get-SimHostAddress -Explicit "" -Role "iis" -ParamName "HelpdeskUrl"
     $HelpdeskUrl = "http://$iisHost/apps/helpdesk/api/submit.aspx"
+}
+try {
+    $helpdeskUri = [Uri]$HelpdeskUrl
+} catch {
+    Write-Log "-HelpdeskUrl '$HelpdeskUrl' is not a valid URL: $($_.Exception.Message)" "ERROR"
+    exit 1
 }
 
 Write-Log "DC: $DCHostname" "INFO"
 Write-Log "Helpdesk API: $HelpdeskUrl" "INFO"
 
+Assert-TcpReachable -Address $DCHostname -Port 389 -What "DC LDAP"
+Assert-TcpReachable -Address $helpdeskUri.Host -Port $helpdeskUri.Port -What "helpdesk API (IIS)"
+
 # ==============================================================================
-# LOAD SCOREBOT CREDENTIALS (for AD queries from non-domain-joined VM)
+# LOAD SCOREBOT CREDENTIALS (required - AD queries and helpdesk auth from a workgroup VM)
 # ==============================================================================
 
 $scorebotCred = Get-SimCredential -Key "scorebot"
-if (-not $scorebotCred) {
-    Write-Log "No scorebot credential found in $CredentialFile. AD user queries will use current session." "WARNING"
-}
+Write-Log "Scorebot credential loaded: $($scorebotCred.UserName)" "INFO"
 
 # ==============================================================================
 # FETCH AD USERS (done once at startup, refreshed every hour)
@@ -156,14 +209,9 @@ function Get-SimUsers {
     Write-Log "Fetching AD user list from $DCHostname..." "INFO"
     try {
         $ldapPath = "LDAP://$DCHostname"
-        $searcher = if ($scorebotCred) {
-            $de = New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
-                $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
-            New-Object System.DirectoryServices.DirectorySearcher($de)
-        } else {
-            New-Object System.DirectoryServices.DirectorySearcher(
-                (New-Object System.DirectoryServices.DirectoryEntry($ldapPath)))
-        }
+        $de = New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
+            $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
+        $searcher = New-Object System.DirectoryServices.DirectorySearcher($de)
 
         $searcher.Filter   = "(&(objectCategory=person)(objectClass=user)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))"
         $searcher.PageSize = 1000
@@ -176,18 +224,18 @@ function Get-SimUsers {
         $privGroups = @("Domain Admins","Enterprise Admins","Schema Admins","Administrators","Protected Users")
         $privDNs    = @()
         foreach ($grpName in $privGroups) {
-            $gSearcher = if ($scorebotCred) {
-                $gde = New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
-                    $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
-                New-Object System.DirectoryServices.DirectorySearcher($gde)
-            } else {
-                New-Object System.DirectoryServices.DirectorySearcher(
-                    (New-Object System.DirectoryServices.DirectoryEntry($ldapPath)))
-            }
+            $gde = New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
+                $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
+            $gSearcher = New-Object System.DirectoryServices.DirectorySearcher($gde)
             $gSearcher.Filter = "(&(objectClass=group)(name=$grpName))"
             $gSearcher.PropertiesToLoad.Add("distinguishedName") | Out-Null
             $gResult = $gSearcher.FindOne()
-            if ($gResult) { $privDNs += $gResult.Properties["distinguishedname"][0] }
+            # A missing privileged group means the exclusion list would be incomplete and
+            # privileged accounts could be locked out - refuse rather than carry on.
+            if (-not $gResult) {
+                throw "privileged group '$grpName' was not found via $ldapPath, so its members cannot be excluded from lockouts"
+            }
+            $privDNs += $gResult.Properties["distinguishedname"][0]
         }
 
         foreach ($result in $results) {
@@ -211,12 +259,16 @@ function Get-SimUsers {
         }
 
         $results.Dispose()
-        Write-Log "Loaded $($users.Count) eligible users for lockout simulation." "SUCCESS"
-        return $users
     } catch {
-        Write-Log "Failed to fetch AD users: $_" "ERROR"
-        return @()
+        Write-Log "Failed to fetch AD users from LDAP://$DCHostname as $($scorebotCred.UserName): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
+    if ($users.Count -eq 0) {
+        Write-Log "LDAP://$DCHostname returned no eligible users (enabled, non-privileged, non-service, non-BlackTeam). Nothing to lock out - check the domain has been populated by Invoke-BadderBlood.ps1." "ERROR"
+        exit 1
+    }
+    Write-Log "Loaded $($users.Count) eligible users for lockout simulation." "SUCCESS"
+    return $users
 }
 
 # ==============================================================================
@@ -226,22 +278,23 @@ function Get-SimUsers {
 function Get-LockoutThreshold {
     try {
         $ldapPath = "LDAP://$DCHostname"
-        $de = if ($scorebotCred) {
-            New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
-                $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
-        } else {
-            New-Object System.DirectoryServices.DirectoryEntry($ldapPath)
-        }
+        $de = New-Object System.DirectoryServices.DirectoryEntry($ldapPath,
+            $scorebotCred.UserName, $scorebotCred.GetNetworkCredential().Password)
 
         # lockoutThreshold is an attribute of the domain root
-        $threshold = [int]$de.Properties["lockoutThreshold"].Value
+        $raw = $de.Properties["lockoutThreshold"].Value
         $de.Dispose()
-        Write-Log "Current domain lockout threshold: $threshold" "INFO"
-        return $threshold
     } catch {
-        Write-Log "Could not read lockout threshold - defaulting to 5." "WARNING"
-        return 5
+        Write-Log "Could not read lockoutThreshold from the domain root at LDAP://$DCHostname as $($scorebotCred.UserName): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
+    if ($null -eq $raw) {
+        Write-Log "LDAP://$DCHostname returned no lockoutThreshold attribute on the domain root - cannot size the lockout wave." "ERROR"
+        exit 1
+    }
+    $threshold = [int]$raw
+    Write-Log "Current domain lockout threshold: $threshold" "INFO"
+    return $threshold
 }
 
 # ==============================================================================
@@ -276,18 +329,31 @@ function Invoke-BadAuthAttempts {
             $null = $entry.NativeObject
             $entry.Dispose()
         } catch {
-            # Expected: "The user name or password is incorrect" = 4625 generated
-            # "The referenced account is currently locked out" = 4740 already fired
-            if ($_.Exception.Message -match "locked out" -or
-                $_.Exception.InnerException.Message -match "locked out") {
+            # The bind is MEANT to fail. Only two failures are expected:
+            #   0x8007052E "The user name or password is incorrect"         = 4625 generated
+            #   0x80070775 "The referenced account is currently locked out" = 4740 already fired
+            # Anything else (server not operational, timeout, ...) means no auth event reached
+            # the DC, so it is an error, not noise.
+            $ex = $_.Exception
+            while ($ex.InnerException) { $ex = $ex.InnerException }
+            if ($ex.HResult -eq -2147023243 -or $ex.Message -match "locked out") {
                 $locked = $true
                 break
+            }
+            if (-not ($ex.HResult -eq -2147023570 -or $ex.Message -match "user name or password is incorrect")) {
+                Write-Log "Bad-auth attempt $i/$Count for $Sam against $ldapPath failed unexpectedly (HResult 0x$('{0:X8}' -f $ex.HResult)): $($ex.Message). Expected only 'user name or password is incorrect' or 'locked out'." "ERROR"
+                exit 1
             }
         }
         Start-Sleep -Milliseconds (Get-Random -Minimum 200 -Maximum 800)
     }
 
-    return $true
+    if ($locked) {
+        Write-Log "DC reported $Sam as locked out." "INFO"
+    } else {
+        Write-Log "DC did not report $Sam as locked out after $Count bad attempts (lockout policy may be disabled or higher than read)." "WARNING"
+    }
+    return $locked
 }
 
 # ==============================================================================
@@ -322,7 +388,6 @@ function Submit-HelpdeskTicket {
     # A workgroup simulator VM has no domain identity of its own, so authenticate to the
     # Windows-auth helpdesk API as the scorebot account. -UseBasicParsing: PS 5.1 otherwise
     # needs the IE engine, which isn't there on Server Core or under SYSTEM.
-    $auth = if ($scorebotCred) { @{ Credential = $scorebotCred } } else { @{ UseDefaultCredentials = $true } }
     try {
         $response = Invoke-WebRequest -Uri $HelpdeskUrl `
             -Method POST `
@@ -330,17 +395,29 @@ function Submit-HelpdeskTicket {
             -ContentType "application/json" `
             -UseBasicParsing `
             -TimeoutSec 15 `
-            -ErrorAction Stop @auth
-
-        if ($response.StatusCode -eq 200) {
-            $json = $response.Content | ConvertFrom-Json
-            Write-Log "Ticket submitted for $UserSam - $($json.ticketNumber)" "SUCCESS"
-            return $json.ticketNumber
-        }
+            -Credential $scorebotCred `
+            -ErrorAction Stop
     } catch {
-        Write-Log "Helpdesk POST failed for $UserSam : $($_.Exception.Message)" "WARNING"
+        Write-Log "Helpdesk POST to $HelpdeskUrl failed for $UserSam (as $($scorebotCred.UserName)): $($_.Exception.Message)" "ERROR"
+        return $null
     }
-    return $null
+
+    if ($response.StatusCode -ne 200) {
+        Write-Log "Helpdesk POST to $HelpdeskUrl for $UserSam returned HTTP $($response.StatusCode) (expected 200). Body: $($response.Content)" "ERROR"
+        return $null
+    }
+    try {
+        $json = $response.Content | ConvertFrom-Json
+    } catch {
+        Write-Log "Helpdesk POST to $HelpdeskUrl for $UserSam returned a non-JSON body: $($response.Content)" "ERROR"
+        return $null
+    }
+    if (-not $json.ticketNumber) {
+        Write-Log "Helpdesk POST to $HelpdeskUrl for $UserSam returned no ticketNumber. Body: $($response.Content)" "ERROR"
+        return $null
+    }
+    Write-Log "Ticket submitted for $UserSam - $($json.ticketNumber)" "SUCCESS"
+    return $json.ticketNumber
 }
 
 # ==============================================================================
@@ -350,20 +427,16 @@ function Submit-HelpdeskTicket {
 $simUsers       = @()
 $lastUserRefresh = [datetime]::MinValue
 $waveCount      = 0
+$consecutiveTicketFailures = 0
 
 Write-Log "Starting lockout simulation loop..." "INFO"
 Write-Log "Interval: $MinIntervalSec-$MaxIntervalSec seconds | Max targets/wave: $MaxTargetsPerWave" "INFO"
 
 while ($true) {
-    # Refresh user list every 60 minutes
+    # Refresh user list every 60 minutes (Get-SimUsers exits 1 on failure or an empty list)
     if (([datetime]::Now - $lastUserRefresh).TotalMinutes -gt 60 -or $simUsers.Count -eq 0) {
         $simUsers        = Get-SimUsers
         $lastUserRefresh = [datetime]::Now
-        if ($simUsers.Count -eq 0) {
-            Write-Log "No users available - sleeping 60s before retry..." "WARNING"
-            Start-Sleep -Seconds 60
-            continue
-        }
     }
 
     # Get current lockout threshold (re-read every wave so hardening is respected)
@@ -397,8 +470,14 @@ while ($true) {
 
         if ($ticketNum) {
             Write-Log "Lockout wave for $sam complete. Ticket: $ticketNum" "SUCCESS"
+            $consecutiveTicketFailures = 0
         } else {
-            Write-Log "Lockout wave for $sam complete. Ticket submission failed (endpoint may be down)." "WARNING"
+            $consecutiveTicketFailures++
+            Write-Log "Lockout wave for $sam complete but ticket submission FAILED (consecutive failures: $consecutiveTicketFailures/$MaxConsecutiveFailures)." "ERROR"
+            if ($consecutiveTicketFailures -ge $MaxConsecutiveFailures) {
+                Write-Log "$consecutiveTicketFailures consecutive helpdesk ticket POSTs to $HelpdeskUrl failed - exiting. See the ERROR lines above for each failure; check the helpdesk app (Phase 3, Deploy-HelpdeskSystem.ps1) on the IIS host and the scorebot account's access." "ERROR"
+                exit 1
+            }
         }
 
         # Small delay between targets in the same wave

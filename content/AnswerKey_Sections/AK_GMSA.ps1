@@ -32,11 +32,13 @@ function Invoke-AKGMSAAudit {
                     $principalName = $pObj.SamAccountName
 
                     if ($pObj.objectClass -eq 'group') {
-                        $groupMembers = Get-ADGroupMember $pObj.SamAccountName -ErrorAction SilentlyContinue
+                        $groupMembers = @(Get-ADGroupMember $pObj.SamAccountName -ErrorAction Stop)
                         if ($groupMembers.Count -gt 10) { $isBroadGroup = $true }
                         if ($principalName -in @('Domain Computers','Domain Users','Authenticated Users')) { $isBroadGroup = $true }
                     }
-                } catch {}
+                } catch {
+                    throw "gMSA audit: resolving principal '$principalDN' on gMSA '$($gmsa.Name)' failed: $($_.Exception.Message)"
+                }
 
                 $sev = if ($isBroadGroup) { "CRITICAL" } else { "MEDIUM" }
                 $ri = $NewAttackVectorExplanations["GMSA"]
@@ -50,7 +52,7 @@ function Invoke-AKGMSAAudit {
             }
         }
     } catch {
-        Write-Status "  gMSA query failed (may require specific permissions or Server 2012+). Skipping." "Gray"
+        throw "gMSA audit failed (Get-ADServiceAccount -Filter * / principal resolution): $($_.Exception.Message)"
     }
 
     $Findings

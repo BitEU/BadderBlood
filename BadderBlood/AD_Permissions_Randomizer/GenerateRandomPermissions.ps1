@@ -46,11 +46,12 @@ if (-not $script:_bbGuidMapCached) {
 $guidmap = $script:_bbGuidMap
 $extendedrightsmap = $script:_bbExtendedRightsMap
 
-# Object queries - these change per run so always refresh, but use ResultSetSize for safety
+# Object queries - always refresh, and never cap: a -ResultSetSize limit would silently
+# drop every object past it once the domain grows.
 $AllOUs = Get-ADOrganizationalUnit -Filter * -Server $setDC -ResultSetSize $null
-$allUsers = Get-ADUser -Filter * -ResultSetSize 1500 -Server $setDC
-$allGroups = Get-ADGroup -Filter * -ResultSetSize 1500 -Server $setDC
-$allComputers = Get-ADComputer -Filter * -ResultSetSize 1500 -Server $setDC
+$allUsers = Get-ADUser -Filter * -ResultSetSize $null -Server $setDC
+$allGroups = Get-ADGroup -Filter * -ResultSetSize $null -Server $setDC
+$allComputers = Get-ADComputer -Filter * -ResultSetSize $null -Server $setDC
 
 # Non-critical groups - build in single pass instead of pipeline filter
 $nonCritGroups = [System.Collections.Generic.List[object]]::new()
@@ -65,22 +66,22 @@ foreach ($g in $allSecGlobalGroups) {
 # =========================================================================
 Write-Host "  [*] Scenario 1: Overly broad helpdesk delegation..." -ForegroundColor Cyan
 
-$helpdeskGroups = $allGroups | Where-Object { $_.Name -like "*Helpdesk*" -or $_.Name -like "*Service-Desk*" -or $_.Name -like "*PasswordReset*" }
-if ($helpdeskGroups) {
-    $helpdeskGroup = $helpdeskGroups | Get-Random
-    # Grant password reset on People OU (intended) - this is fine
-    $peopleOU = $AllOUs | Where-Object { $_.DistinguishedName -eq "OU=People,$dn" }
-    if ($peopleOU) {
-        try { ResetUserPasswords -objGroup $helpdeskGroup -objOU $peopleOU -inheritanceType 'Descendents' } catch {}
-        try { UnlockUserAccount -objGroup $helpdeskGroup -objOU $peopleOU -inheritanceType 'Descendents' } catch {}
-    }
-    # MISCONFIGURATION: Also grant on Tier 1 OU (covers admin accounts!)
-    $tier1OU = $AllOUs | Where-Object { $_.DistinguishedName -eq "OU=Tier 1,$dn" }
-    if ($tier1OU) {
-        try { ResetUserPasswords -objGroup $helpdeskGroup -objOU $tier1OU -inheritanceType 'Descendents' } catch {}
-        Write-Host "    [!] Helpdesk '$($helpdeskGroup.Name)' has password reset on Tier 1 OU" -ForegroundColor Yellow
-    }
+$helpdeskGroups = @($allGroups | Where-Object { $_.Name -like "*Helpdesk*" -or $_.Name -like "*Service-Desk*" -or $_.Name -like "*PasswordReset*" })
+if ($helpdeskGroups.Count -eq 0) {
+    throw "Scenario 1: no group named *Helpdesk*, *Service-Desk* or *PasswordReset* among $($allGroups.Count) groups. Invoke-BadderBlood always creates ROLE-Helpdesk-PasswordReset - check the group-creation phase."
 }
+$peopleOU = $AllOUs | Where-Object { $_.DistinguishedName -eq "OU=People,$dn" }
+if (-not $peopleOU) { throw "Scenario 1: OU 'OU=People,$dn' does not exist - check CreateOUStructure." }
+$tier1OU = $AllOUs | Where-Object { $_.DistinguishedName -eq "OU=Tier 1,$dn" }
+if (-not $tier1OU) { throw "Scenario 1: OU 'OU=Tier 1,$dn' does not exist - check CreateOUStructure." }
+
+$helpdeskGroup = $helpdeskGroups | Get-Random
+# Grant password reset on People OU (intended) - this is fine
+try { ResetUserPasswords -objGroup $helpdeskGroup -objOU $peopleOU -inheritanceType 'Descendents' } catch { throw }
+try { UnlockUserAccount -objGroup $helpdeskGroup -objOU $peopleOU -inheritanceType 'Descendents' } catch { throw }
+# MISCONFIGURATION: Also grant on Tier 1 OU (covers admin accounts!)
+try { ResetUserPasswords -objGroup $helpdeskGroup -objOU $tier1OU -inheritanceType 'Descendents' } catch { throw }
+Write-Host "    [!] Helpdesk '$($helpdeskGroup.Name)' has password reset on Tier 1 OU" -ForegroundColor Yellow
 
 # =========================================================================
 # SCENARIO 2: IT group with FullControl on specific department OUs
@@ -88,19 +89,21 @@ if ($helpdeskGroups) {
 # =========================================================================
 Write-Host "  [*] Scenario 2: IT group with excessive OU permissions..." -ForegroundColor Cyan
 
-$itGroups = $allGroups | Where-Object { $_.Name -like "*Server-Admin*" -or $_.Name -like "*ADM-*" -or $_.Name -like "*Workstation-Admin*" }
-if ($itGroups) {
-    # Pick 2-3 IT groups and give them FullControl on department OUs
-    $selectedITGroups = $itGroups | Get-Random -Count ([Math]::Min(3, $itGroups.Count))
-    foreach ($itGroup in $selectedITGroups) {
-        $targetOU = $AllOUs | Where-Object { $_.DistinguishedName -like "OU=*,OU=Tier 2,$dn" } | Get-Random
-        if ($targetOU) {
-            try {
-                FullControl -objGroup $itGroup -objOU $targetOU -inheritanceType 'Descendents'
-                Write-Host "    [!] '$($itGroup.Name)' has FullControl on '$($targetOU.Name)'" -ForegroundColor Yellow
-            } catch {}
-        }
-    }
+$itGroups = @($allGroups | Where-Object { $_.Name -like "*Server-Admin*" -or $_.Name -like "*ADM-*" -or $_.Name -like "*Workstation-Admin*" })
+if ($itGroups.Count -eq 0) {
+    throw "Scenario 2: no group named *Server-Admin*, *ADM-* or *Workstation-Admin* among $($allGroups.Count) groups - check the group-creation phase."
+}
+$tier2DeptOUs = @($AllOUs | Where-Object { $_.DistinguishedName -like "OU=*,OU=Tier 2,$dn" })
+if ($tier2DeptOUs.Count -eq 0) { throw "Scenario 2: no OUs under 'OU=Tier 2,$dn' - check CreateOUStructure." }
+
+# Pick up to 3 IT groups and give them FullControl on department OUs
+$selectedITGroups = $itGroups | Get-Random -Count ([Math]::Min(3, $itGroups.Count))
+foreach ($itGroup in $selectedITGroups) {
+    $targetOU = $tier2DeptOUs | Get-Random
+    try {
+        FullControl -objGroup $itGroup -objOU $targetOU -inheritanceType 'Descendents'
+        Write-Host "    [!] '$($itGroup.Name)' has FullControl on '$($targetOU.Name)'" -ForegroundColor Yellow
+    } catch { throw }
 }
 
 # =========================================================================
@@ -115,15 +118,15 @@ foreach ($user in $directPermUsers) {
     $permType = Get-Random -Minimum 1 -Maximum 101
 
     if ($permType -le 30) {
-        try { ModifyUserProperties -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch {}
+        try { ModifyUserProperties -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch { throw }
     } elseif ($permType -le 50) {
-        try { ModifyComputerProperties -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch {}
+        try { ModifyComputerProperties -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch { throw }
     } elseif ($permType -le 70) {
-        try { ModifyGroupMembership -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch {}
+        try { ModifyGroupMembership -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch { throw }
     } elseif ($permType -le 85) {
-        try { ResetUserPasswords -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch {}
+        try { ResetUserPasswords -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch { throw }
     } else {
-        try { ForcePasswordChangeAtLogon -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch {}
+        try { ForcePasswordChangeAtLogon -objGroup $user -objOU $targetOU -inheritanceType 'Descendents' } catch { throw }
     }
 }
 
@@ -136,26 +139,29 @@ Write-Host "  [*] Scenario 4: Leftover migration permissions on domain root..." 
 $rootPermRoll = Get-Random -Minimum 1 -Maximum 101
 if ($rootPermRoll -le 60) {
     # One group with GenericAll on root (the "migration team" leftover)
-    $migrationGroup = $nonCritGroups | Where-Object { $_.Name -like "PRJ-*" } | Get-Random
-    if ($migrationGroup) {
-        try {
-            FullControl -objGroup $migrationGroup -objOU $dn -inheritanceType 'Descendents'
-            Write-Host "    [!] '$($migrationGroup.Name)' has FullControl on domain root (migration leftover)" -ForegroundColor Yellow
-        } catch {}
+    $prjGroups = @($nonCritGroups | Where-Object { $_.Name -like "PRJ-*" })
+    if ($prjGroups.Count -eq 0) {
+        throw "Scenario 4: no non-critical global security group named PRJ-* (out of $($nonCritGroups.Count)) to act as the migration-team leftover - check the group-creation phase."
     }
+    $migrationGroup = $prjGroups | Get-Random
+    try {
+        FullControl -objGroup $migrationGroup -objOU $dn -inheritanceType 'Descendents'
+        Write-Host "    [!] '$($migrationGroup.Name)' has FullControl on domain root (migration leftover)" -ForegroundColor Yellow
+    } catch { throw }
 }
 
 # One user (service account) with GenericAll on root
-$svcAccounts = $allUsers | Where-Object { $_.SamAccountName -like "*SA" }
-if ($svcAccounts -and $svcAccounts.Count -gt 0) {
-    $svcAccount = $svcAccounts | Get-Random
-    $svcRoll = Get-Random -Minimum 1 -Maximum 101
-    if ($svcRoll -le 40) {
-        try {
-            FullControl -objGroup $svcAccount -objOU $dn -inheritanceType 'Descendents'
-            Write-Host "    [!] Service account '$($svcAccount.SamAccountName)' has FullControl on domain root" -ForegroundColor Yellow
-        } catch {}
-    }
+$svcAccounts = @($allUsers | Where-Object { $_.SamAccountName -like "*SA" })
+if ($svcAccounts.Count -eq 0) {
+    throw "Scenario 4: no service accounts (SamAccountName *SA) among $($allUsers.Count) users - CreateUsers should have created them."
+}
+$svcAccount = $svcAccounts | Get-Random
+$svcRoll = Get-Random -Minimum 1 -Maximum 101
+if ($svcRoll -le 40) {
+    try {
+        FullControl -objGroup $svcAccount -objOU $dn -inheritanceType 'Descendents'
+        Write-Host "    [!] Service account '$($svcAccount.SamAccountName)' has FullControl on domain root" -ForegroundColor Yellow
+    } catch { throw }
 }
 
 # =========================================================================
@@ -164,18 +170,19 @@ if ($svcAccounts -and $svcAccounts.Count -gt 0) {
 # =========================================================================
 Write-Host "  [*] Scenario 5: WriteDACL escalation paths..." -ForegroundColor Cyan
 
-$writeDaclGroups = $nonCritGroups | Get-Random -Count ([Math]::Min(2, $nonCritGroups.Count))
+$critOUs = @($AllOUs | Where-Object { $_.DistinguishedName -like "OU=Tier 0*" -or $_.DistinguishedName -like "OU=Admin*" })
+if ($critOUs.Count -eq 0) { throw "Scenario 5: no OU=Tier 0* or OU=Admin* OUs exist - check CreateOUStructure." }
+if ($nonCritGroups.Count -lt 2) { throw "Scenario 5: need 2 non-critical global security groups, found $($nonCritGroups.Count)." }
+$writeDaclGroups = $nonCritGroups | Get-Random -Count 2
 foreach ($wdGroup in $writeDaclGroups) {
-    $critOU = $AllOUs | Where-Object { $_.DistinguishedName -like "OU=Tier 0*" -or $_.DistinguishedName -like "OU=Admin*" } | Get-Random
-    if ($critOU) {
-        try {
-            $groupSID = New-Object System.Security.Principal.SecurityIdentifier $wdGroup.SID
-            $objAcl = Get-Acl $critOU
-            $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $groupSID, "WriteDacl", "Allow", "Descendents"))
-            Set-Acl -AclObject $objAcl -Path $critOU
-            Write-Host "    [!] '$($wdGroup.Name)' has WriteDACL on '$($critOU.Name)'" -ForegroundColor Yellow
-        } catch {}
-    }
+    $critOU = $critOUs | Get-Random
+    try {
+        $groupSID = New-Object System.Security.Principal.SecurityIdentifier $wdGroup.SID
+        $objAcl = Get-Acl $critOU
+        $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $groupSID, "WriteDacl", "Allow", "Descendents"))
+        Set-Acl -AclObject $objAcl -Path $critOU
+        Write-Host "    [!] '$($wdGroup.Name)' has WriteDACL on '$($critOU.Name)'" -ForegroundColor Yellow
+    } catch { throw }
 }
 
 # =========================================================================
@@ -185,17 +192,16 @@ foreach ($wdGroup in $writeDaclGroups) {
 Write-Host "  [*] Scenario 6: Group-to-group permission chains..." -ForegroundColor Cyan
 
 # Pick a few non-critical groups and give them WriteProperty on member attribute of other groups
-$chainSourceGroups = $nonCritGroups | Get-Random -Count ([Math]::Min(3, $nonCritGroups.Count))
+if ($nonCritGroups.Count -lt 3) { throw "Scenario 6: need 3 non-critical global security groups, found $($nonCritGroups.Count)." }
+$chainSourceGroups = $nonCritGroups | Get-Random -Count 3
 foreach ($srcGroup in $chainSourceGroups) {
     $targetGroup = $allGroups | Where-Object { $_.DistinguishedName -ne $srcGroup.DistinguishedName } | Get-Random
-    if ($targetGroup) {
-        try {
-            $groupSID = New-Object System.Security.Principal.SecurityIdentifier $srcGroup.SID
-            $objAcl = Get-Acl "AD:\$($targetGroup.DistinguishedName)"
-            $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $groupSID, "WriteProperty", "Allow", $guidmap["member"], "None"))
-            Set-Acl -AclObject $objAcl -Path "AD:\$($targetGroup.DistinguishedName)"
-        } catch {}
-    }
+    try {
+        $groupSID = New-Object System.Security.Principal.SecurityIdentifier $srcGroup.SID
+        $objAcl = Get-Acl "AD:\$($targetGroup.DistinguishedName)"
+        $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $groupSID, "WriteProperty", "Allow", $guidmap["member"], "None"))
+        Set-Acl -AclObject $objAcl -Path "AD:\$($targetGroup.DistinguishedName)"
+    } catch { throw }
 }
 
 Write-Host "  [+] Realistic ACL misconfiguration complete." -ForegroundColor Green

@@ -18,6 +18,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create OUs on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create OUs on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -43,6 +44,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete OUs on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete OUs on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -67,6 +69,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename OUs on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename OUs on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -89,6 +92,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename OUs on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename OUs on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 
 If(!$error)

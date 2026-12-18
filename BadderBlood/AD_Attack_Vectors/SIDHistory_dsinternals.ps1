@@ -34,3 +34,6 @@ if (Get-Module -ListAvailable -Name dsinternals) {
     }
     start-service ntds
 }
+else {
+    throw "SIDHistory attack requires the DSInternals module (for Add-ADDBSidHistory), which is not installed. Install it with: Install-Module DSInternals -Force"
+}

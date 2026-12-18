@@ -13,12 +13,15 @@ param(
     [switch]$WhatIf
 )
 
+$ErrorActionPreference = 'Stop'
+
+# throw, not exit: Invoke-BadderBlood runs this script with '&', and 'exit 1'
+# there only sets $LASTEXITCODE and lets the build carry on.
 try {
     $domain = Get-ADDomain -ErrorAction Stop
     $setDC  = $domain.PDCEmulator
 } catch {
-    Write-Error "Cannot connect to AD. Run this on a domain-joined machine with RSAT installed."
-    exit 1
+    throw "Fix-ManagerRelationships: Get-ADDomain failed - cannot connect to AD. Run this on a domain-joined machine with RSAT installed. Error: $($_.Exception.Message)"
 }
 
 # Load job titles (contains ReportsTo hierarchy column)
@@ -29,20 +32,14 @@ if (-not $JobTitlesPath) {
 }
 
 if (-not (Test-Path $JobTitlesPath)) {
-    Write-Error "Job titles file not found: $JobTitlesPath"
-    exit 1
+    throw "Fix-ManagerRelationships: job titles file not found: $JobTitlesPath"
 }
 
-$orgHierarchy = Import-Csv $JobTitlesPath
+$orgHierarchy = @(Import-Csv $JobTitlesPath)
+if ($orgHierarchy.Count -eq 0) {
+    throw "Fix-ManagerRelationships: job titles file '$JobTitlesPath' has no rows."
+}
 Write-Host "[*] Loaded job titles (with hierarchy) - $($orgHierarchy.Count) titles" -ForegroundColor Cyan
-
-# Build hierarchy map: title -> ReportsTo (for ancestor walking)
-$hierarchyMap = @{}
-foreach ($entry in $orgHierarchy) {
-    if (-not [string]::IsNullOrEmpty($entry.ReportsTo)) {
-        $hierarchyMap[$entry.Title] = $entry.ReportsTo
-    }
-}
 
 # Get all enabled users
 Write-Host "[*] Querying all enabled users from $setDC ..." -ForegroundColor Cyan
@@ -63,6 +60,7 @@ foreach ($u in $allUsers) {
 $fixed = 0
 $skipped = 0
 $errors = 0
+$failures = [System.Collections.Generic.List[string]]::new()
 
 Write-Host "[*] Processing manager relationships..." -ForegroundColor Cyan
 
@@ -75,62 +73,43 @@ foreach ($entry in $orgHierarchy) {
     
     # Find all users with this title
     if (-not $usersByTitle.ContainsKey($title)) {
-        # No users with this title exist
-        continue
-    }
-    
-    # Find potential managers - walk up the hierarchy if direct manager title has no users
-    $resolvedManagerTitle = $reportsTo
-    $potentialManagers = $null
-    $ancestorDepth = 0
-    $maxAncestors = 5
-
-    while ($ancestorDepth -lt $maxAncestors) {
-        if ($usersByTitle.ContainsKey($resolvedManagerTitle)) {
-            $potentialManagers = $usersByTitle[$resolvedManagerTitle]
-            break
-        }
-        # Walk up: check if this title itself has a parent
-        if ($hierarchyMap.ContainsKey($resolvedManagerTitle)) {
-            $nextUp = $hierarchyMap[$resolvedManagerTitle]
-            if ([string]::IsNullOrEmpty($nextUp)) { break }
-            Write-Warning "No users with title '$resolvedManagerTitle' for '$title' - trying '$nextUp'"
-            $resolvedManagerTitle = $nextUp
-            $ancestorDepth++
-        } else {
-            break
-        }
-    }
-
-    if (-not $potentialManagers -or $potentialManagers.Count -eq 0) {
-        Write-Warning "No manager found for title '$title' (exhausted hierarchy from '$reportsTo')"
+        # No users with this title exist - nothing to fix
         continue
     }
 
-    $usersToFix = $usersByTitle[$title]
-    
+    $usersToFix = @($usersByTitle[$title] | Where-Object { [string]::IsNullOrEmpty($_.Manager) })
+    $skipped += ($usersByTitle[$title].Count - $usersToFix.Count)
+    if ($usersToFix.Count -eq 0) { continue }
+
+    # The manager must hold EXACTLY the ReportsTo title. Re-parenting to an
+    # ancestor title's holder when nobody holds it silently produced a wrong
+    # org chart, so a vacant manager title is an error, named below.
+    if (-not $usersByTitle.ContainsKey($reportsTo) -or $usersByTitle[$reportsTo].Count -eq 0) {
+        $names = ($usersToFix | ForEach-Object { $_.SamAccountName }) -join ', '
+        $msg = "No enabled user holds title '$reportsTo', which '$title' reports to (JobTitles.csv ReportsTo). $($usersToFix.Count) user(s) with title '$title' have no manager: $names"
+        Write-Host "  [X] $msg" -ForegroundColor Red
+        $failures.Add($msg)
+        $errors += $usersToFix.Count
+        continue
+    }
+    $potentialManagers = $usersByTitle[$reportsTo]
+
     foreach ($user in $usersToFix) {
-        # If user already has a manager set, skip
-        if (-not [string]::IsNullOrEmpty($user.Manager)) {
-            $skipped++
-            continue
-        }
-        
         # Assign a random manager from the pool with the correct title
         $manager = $potentialManagers | Get-Random
-        
-        $fallbackNote = if ($resolvedManagerTitle -ne $reportsTo) { " [fallback from '$reportsTo']" } else { "" }
 
         if ($WhatIf) {
-            Write-Host "  [WHATIF] Would set manager for $($user.DisplayName) ($title) -> $($manager.DisplayName) ($resolvedManagerTitle)$fallbackNote" -ForegroundColor Yellow
+            Write-Host "  [WHATIF] Would set manager for $($user.DisplayName) ($title) -> $($manager.DisplayName) ($reportsTo)" -ForegroundColor Yellow
             $fixed++
         } else {
             try {
                 Set-ADUser -Identity $user.DistinguishedName -Manager $manager.DistinguishedName -Server $setDC -ErrorAction Stop
-                Write-Host "  [+] Set manager: $($user.DisplayName) ($title) -> $($manager.DisplayName) ($resolvedManagerTitle)$fallbackNote" -ForegroundColor Green
+                Write-Host "  [+] Set manager: $($user.DisplayName) ($title) -> $($manager.DisplayName) ($reportsTo)" -ForegroundColor Green
                 $fixed++
             } catch {
-                Write-Warning "Failed to set manager for $($user.DisplayName): $_"
+                $msg = "Set-ADUser -Manager failed for '$($user.DistinguishedName)' -> manager '$($manager.DistinguishedName)' on ${setDC}: $($_.Exception.Message)"
+                Write-Host "  [X] $msg" -ForegroundColor Red
+                $failures.Add($msg)
                 $errors++
             }
         }
@@ -142,3 +121,8 @@ Write-Host "[*] Manager relationship fix complete:" -ForegroundColor Cyan
 Write-Host "    Fixed:   $fixed" -ForegroundColor Green
 Write-Host "    Skipped: $skipped (already had manager)" -ForegroundColor Gray
 Write-Host "    Errors:  $errors" -ForegroundColor $(if ($errors -gt 0) { 'Red' } else { 'Gray' })
+
+# Every problem was listed above as it was found; now stop the build.
+if ($failures.Count -gt 0) {
+    throw ("Fix-ManagerRelationships: $($failures.Count) problem(s), $errors user(s) left without a correct manager:`n  - " + ($failures -join "`n  - "))
+}

@@ -27,8 +27,16 @@ Param(
     [Parameter(Mandatory=$false)][ValidateRange(1,64)][int]$MaxParallelFileWrites = 8
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
 Write-Verbose "Starting Advanced Corporate File Share Generation..."
+
+# Every failure in this script is fatal. Nothing is guessed, substituted or
+# skipped: say what was being done, what was missing, and where to look.
+function Stop-BadFS {
+    param([Parameter(Mandatory=$true)][string]$Message)
+    Write-Host "[!] BadFS FATAL: $Message" -ForegroundColor Red
+    throw "BadFS: $Message"
+}
 
 # ==============================================================================
 # SECTION 0: BADDERBLOOD INTEGRATION (REAL AD DATA)
@@ -36,19 +44,28 @@ Write-Verbose "Starting Advanced Corporate File Share Generation..."
 # ==============================================================================
 $global:AllADUsers = @()
 $global:AllADGroups = @()
-if (-not $ForceLocalMode) {
+$global:ADUsersRaw  = @()
+if ($ForceLocalMode) {
+    Write-Host "[*] -ForceLocalMode: Active Directory will not be queried or modified. People come from employee_master.csv." -ForegroundColor Yellow
+} else {
     try {
         # Note: Grabbing the Manager property to build realistic Performance Reviews based on the Org Chart
-        $global:AllADUsers = Get-ADUser -Filter * -Properties Title, Department, EmailAddress, Manager, DistinguishedName -ErrorAction Stop | 
-            Where-Object { $_.SamAccountName -notmatch "Administrator|Guest|krbtgt" }
-        Write-Verbose "Successfully fetched $($global:AllADUsers.Count) real users from Active Directory."
-        
+        $global:ADUsersRaw = @(Get-ADUser -Filter * -Properties Title, Department, EmailAddress, Manager, DistinguishedName -ErrorAction Stop |
+            Where-Object { $_.SamAccountName -notmatch "Administrator|Guest|krbtgt" })
+        Write-Verbose "Successfully fetched $($global:ADUsersRaw.Count) real users from Active Directory."
+
         # Fetch AD Groups for Project Folder Generation
-        $global:AllADGroups = Get-ADGroup -Filter * -Properties Description, ManagedBy, Members -ErrorAction Stop | 
-            Where-Object { $_.Name -notmatch "^(Domain|Enterprise|Schema|Administrators|Users|Guests|Computers|Controllers)" }
+        $global:AllADGroups = @(Get-ADGroup -Filter * -Properties Description, ManagedBy, Members -ErrorAction Stop |
+            Where-Object { $_.Name -notmatch "^(Domain|Enterprise|Schema|Administrators|Users|Guests|Computers|Controllers)" })
         Write-Verbose "Successfully fetched $($global:AllADGroups.Count) real groups from Active Directory."
     } catch {
-        Write-Warning "Active Directory not reachable during initialization. Will fallback to list generation."
+        Stop-BadFS "Active Directory query failed (Get-ADUser -Filter * / Get-ADGroup -Filter *): $($_.Exception.Message). Run this on a domain controller with the ActiveDirectory module after Invoke-BadderBlood.ps1, or pass -ForceLocalMode explicitly to run without AD."
+    }
+    if ($global:ADUsersRaw.Count -eq 0) {
+        Stop-BadFS "Get-ADUser -Filter * returned 0 users (excluding Administrator/Guest/krbtgt). Active Directory has not been populated - run C:\BadderBlood\Invoke-BadderBlood.ps1 first, or pass -ForceLocalMode explicitly."
+    }
+    if ($global:AllADGroups.Count -eq 0) {
+        Stop-BadFS "Get-ADGroup -Filter * returned 0 non-builtin groups. Active Directory has not been populated with BadderBlood groups - run C:\BadderBlood\Invoke-BadderBlood.ps1 first."
     }
 }
 
@@ -57,47 +74,41 @@ if (-not $ForceLocalMode) {
 # Reads the OG BadderBlood CSVs to construct dynamic themes, jargon, and locations.
 # ==============================================================================
 
-# 1A. Load BadderBlood Names Lists
-$NamesDir = Join-Path $PSScriptRoot "..\AD_Users_Create\Names"
-if (Test-Path (Join-Path $NamesDir "femalenames-usa-top1000.txt")) {
-    $global:FirstNames = Get-Content (Join-Path $NamesDir "femalenames-usa-top1000.txt")
-    $global:FirstNames += Get-Content (Join-Path $NamesDir "malenames-usa-top1000.txt")
-} else {
-    $global:FirstNames = @("James", "Mary", "Robert", "Patricia", "John", "Jennifer", "Michael", "Linda", "David", "Elizabeth")
+# Loads a required data file. Missing or empty is fatal - there is no
+# built-in substitute list.
+function Import-RequiredCsv {
+    param([string]$Path, [string]$What)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        Stop-BadFS "Required $What not found at '$([System.IO.Path]::GetFullPath($Path))'. The repo must be deployed as C:\BadderBlood, C:\content, C:\ADServices (see README step 7)."
+    }
+    $rows = @(Import-Csv -LiteralPath $Path)
+    if ($rows.Count -eq 0) { Stop-BadFS "Required $What at '$([System.IO.Path]::GetFullPath($Path))' contains no rows." }
+    return $rows
 }
 
-if (Test-Path (Join-Path $NamesDir "familynames-usa-top1000.txt")) {
-    $global:LastNames = Get-Content (Join-Path $NamesDir "familynames-usa-top1000.txt")
-} else {
-    $global:LastNames = @("Smith", "Johnson", "Williams", "Brown", "Jones", "Garcia", "Miller", "Davis", "Rodriguez", "Martinez")
-}
+# 1A. (The random first/last-name lists are no longer loaded: every person in
+# every document is a real AD user or master-record row - see Get-FakeUser.)
 
-# 1B. Load BadderBlood Organizational Data CSVs
+# 1B. Load BadderBlood Organizational Data CSVs (all required)
 $DeptsCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\AD_Departments.csv"
 $JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
 $OfficesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\offices.csv"
 
-# Try to load CSVs if available (fallback method)
-$csvDepts = @()
-if (Test-Path $DeptsCSVPath) { $csvDepts = Import-Csv $DeptsCSVPath }
+$csvDepts        = @(Import-RequiredCsv -Path $DeptsCSVPath     -What "department list (AD_Departments.csv)")
+$csvJobs         = @(Import-RequiredCsv -Path $JobTitlesCSVPath -What "job title list (jobtitles.csv)")
+$global:Offices  = @(Import-RequiredCsv -Path $OfficesCSVPath   -What "office list (offices.csv)")
 
-$csvJobs = @()
-if (Test-Path $JobTitlesCSVPath) { $csvJobs = Import-Csv $JobTitlesCSVPath }
+# Department full name (what AD stores in 'department') -> acronym.
+$global:DeptAcronymByName = @{}
+foreach ($d in $csvDepts) { $global:DeptAcronymByName[$d.'Department Name'] = $d.Acronym }
 
-$global:Offices = @()
-if (Test-Path $OfficesCSVPath) { 
-    $global:Offices = Import-Csv $OfficesCSVPath 
-} else {
-    # Fallback office data if CSV not available. Two locations only, and they
-    # must match AD_Data\offices.csv - a fallback that disagrees with the real
-    # file is worse than no fallback, because it fails silently.
-    $global:Offices = @(
-        @{Office="Springfield-Plant";       City="Springfield"; State="IL"}
-        @{Office="Springfield-HQ";          City="Springfield"; State="IL"}
-        @{Office="Springfield-Shipping";    City="Springfield"; State="IL"}
-        @{Office="Springfield-Maintenance"; City="Springfield"; State="IL"}
-        @{Office="Chicago-Plant";           City="Chicago";     State="IL"}
-    )
+function Get-DeptAcronymForName {
+    param([string]$DeptName, [string]$Context)
+    if (-not $DeptName) { Stop-BadFS "Empty department name ($Context)." }
+    if (-not $global:DeptAcronymByName.ContainsKey($DeptName)) {
+        Stop-BadFS "Department '$DeptName' ($Context) is not listed in '$DeptsCSVPath'. AD and AD_Departments.csv disagree."
+    }
+    return $global:DeptAcronymByName[$DeptName]
 }
 
 # 1B2. Build title-to-level lookup and level-based salary/bonus helper
@@ -111,14 +122,39 @@ foreach ($j in $csvJobs) { $global:TitleLevelMap[$j.Title] = [int]$j.Level }
 # resume claims, so nothing here has to invent a number of its own.
 $global:EmployeeMaster   = @()
 $global:EmployeeBySam    = @{}
+# Required in every mode: it is the only source of salary, hire date and
+# resume facts. Written by CreateUsers.ps1 (New-EmployeeMasterSet) during
+# Invoke-BadderBlood.ps1 to C:\content\employee_master.csv.
 $MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
-if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
-if (Test-Path $MasterCsvPath) {
-    $global:EmployeeMaster = @(Import-Csv $MasterCsvPath)
-    foreach ($emp in $global:EmployeeMaster) { $global:EmployeeBySam[$emp.SamAccountName] = $emp }
-    Write-Host "[+] Loaded employee master record: $($global:EmployeeMaster.Count) people" -ForegroundColor Green
-} else {
-    Write-Warning "employee_master.csv not found - salaries and hire dates will not be consistent with AD."
+$global:EmployeeMaster = @(Import-RequiredCsv -Path $MasterCsvPath -What "employee master record (employee_master.csv, written by Invoke-BadderBlood.ps1 / CreateUsers.ps1 New-EmployeeMasterSet)")
+foreach ($emp in $global:EmployeeMaster) { $global:EmployeeBySam[$emp.SamAccountName] = $emp }
+Write-Host "[+] Loaded employee master record: $($global:EmployeeMaster.Count) people from $MasterCsvPath" -ForegroundColor Green
+
+# Documents are written about PEOPLE, and every person has a master record.
+# AD also holds service accounts, BlackTeam accounts and built-ins
+# (DefaultAccount, ...) that have no title, salary or hire date; those are
+# excluded from the people pool explicitly - never given an invented title.
+if (-not $ForceLocalMode) {
+    $global:ADUsersByDN = @{}
+    foreach ($u in $global:ADUsersRaw) { $global:ADUsersByDN[$u.DistinguishedName] = $u }
+
+    $global:AllADUsers = @($global:ADUsersRaw | Where-Object { $global:EmployeeBySam.ContainsKey($_.SamAccountName) })
+    $excluded = @($global:ADUsersRaw | Where-Object { -not $global:EmployeeBySam.ContainsKey($_.SamAccountName) })
+    Write-Host "[*] People pool: $($global:AllADUsers.Count) AD users with a master record; $($excluded.Count) AD accounts without one (service/BlackTeam/built-in) are not used as document subjects." -ForegroundColor Cyan
+    if ($excluded.Count -gt 0) {
+        Write-Verbose ("Excluded (no master record): " + (($excluded | Select-Object -First 50 | ForEach-Object { $_.SamAccountName }) -join ', '))
+    }
+    if ($global:AllADUsers.Count -eq 0) {
+        Stop-BadFS "None of the $($global:ADUsersRaw.Count) AD users has a row in '$MasterCsvPath'. The master record and AD are from different builds - re-run Invoke-BadderBlood.ps1."
+    }
+    foreach ($u in $global:AllADUsers) {
+        if (-not $u.Title)      { Stop-BadFS "AD user '$($u.SamAccountName)' ($($u.DistinguishedName)) has a master record but no Title in AD. CreateUsers.ps1 New-ADUserFromRecord should have set it." }
+        if (-not $u.Department) { Stop-BadFS "AD user '$($u.SamAccountName)' ($($u.DistinguishedName)) has a master record but no Department in AD. CreateUsers.ps1 New-ADUserFromRecord should have set it." }
+        $null = Get-DeptAcronymForName -DeptName $u.Department -Context "AD user $($u.SamAccountName)"
+        if (-not $global:EmployeeBySam[$u.SamAccountName].WorkEmail) {
+            Stop-BadFS "Master record for '$($u.SamAccountName)' in '$MasterCsvPath' has no WorkEmail."
+        }
+    }
 }
 
 # Real titles per department, so nothing ever has to invent one. Weighted to
@@ -134,14 +170,10 @@ foreach ($j in $csvJobs) {
 
 function Get-TitleForDept {
     param([string]$DeptAcronym)
-    if ($global:TitlesByDept.ContainsKey($DeptAcronym)) {
-        return ($global:TitlesByDept[$DeptAcronym] | Get-Random)
+    if (-not $global:TitlesByDept.ContainsKey($DeptAcronym)) {
+        Stop-BadFS "Get-TitleForDept: department acronym '$DeptAcronym' has no titles in '$JobTitlesCSVPath'."
     }
-    if ($global:TitlesByDept.Count -gt 0) {
-        $anyDept = $global:TitlesByDept.Keys | Get-Random
-        return ($global:TitlesByDept[$anyDept] | Get-Random)
-    }
-    return "Production Associate"
+    return ($global:TitlesByDept[$DeptAcronym] | Get-Random)
 }
 
 function Get-LevelCompensation {
@@ -165,7 +197,8 @@ function Get-LevelCompensation {
         7 = @{ Min = 72000;  Max = 110000; BonusMin = 3;  BonusMax = 10; StockMin = 100;   StockMax = 1500  }
         8 = @{ Min = 50000;  Max = 80000;  BonusMin = 0;  BonusMax = 8;  StockMin = 0;     StockMax = 500   }
     }
-    $band = if ($bands.ContainsKey($Level)) { $bands[$Level] } else { $bands[8] }
+    if (-not $bands.ContainsKey($Level)) { Stop-BadFS "Get-LevelCompensation: no salary band for level '$Level' (valid levels 1-8)." }
+    $band = $bands[$Level]
     $salary = Get-Random -Minimum $band.Min -Maximum ($band.Max + 1)
     $bonus  = Get-Random -Minimum $band.BonusMin -Maximum ($band.BonusMax + 1)
     $stock  = Get-Random -Minimum $band.StockMin -Maximum ($band.StockMax + 1)
@@ -174,16 +207,10 @@ function Get-LevelCompensation {
 
 function Get-TitleLevel {
     param([string]$Title)
-    if ($global:TitleLevelMap.ContainsKey($Title)) { return $global:TitleLevelMap[$Title] }
-    # Heuristic fallback for titles not in CSV
-    # Levels are 1=CEO .. 8=individual contributor. There is no level 6:
-    # "Senior" is a title, not a layer, so Senior ICs are level 8.
-    if ($Title -match '^Chief |^General Counsel$') { return 2 }
-    if ($Title -match '^VP |^Vice President')      { return 3 }
-    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
-    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
-    if ($Title -match 'Supervisor')                { return 7 }
-    return 8
+    if (-not $global:TitleLevelMap.ContainsKey($Title)) {
+        Stop-BadFS "Get-TitleLevel: title '$Title' is not listed in '$JobTitlesCSVPath'."
+    }
+    return $global:TitleLevelMap[$Title]
 }
 
 # 1C. Build Dynamic Department Contexts - PREFER AD DATA OVER CSVs
@@ -205,91 +232,85 @@ $AcronymJargonMap = @{
     "CSV" = @("Order Entry", "Lead Time", "Quote", "Backorder", "Ship Date", "Customer Spec")
     "ESM" = @("Intune", "SCCM", "Patch Management", "Endpoint Protection", "MDM")
     "CORP" = @("Synergy", "Market Share", "Shareholder Value", "C-Suite", "Board of Directors")
+    "TST" = @("Test Case", "Regression", "UAT", "Defect", "Test Plan")
 }
 
-# BUILD FROM AD FIRST - Extract unique departments and titles from real AD users
-if ($global:AllADUsers.Count -gt 0) {
+# Contexts are keyed by department ACRONYM (PRD, WHS, ...) everywhere, because
+# that is what DeptDocPools, DeptProjectPools, the jargon map and the
+# cross-department projects are keyed by. AD stores the full department name,
+# which is mapped through AD_Departments.csv (unknown name = fatal).
+function New-DeptContext {
+    param([string]$Acronym, [string]$FullName, [string]$Role, [string[]]$Themes, [string[]]$Titles)
+    if (-not $AcronymJargonMap.ContainsKey($Acronym)) {
+        Stop-BadFS "No jargon defined for department '$Acronym' in `$AcronymJargonMap (BadFS.ps1 section 1C). Add an entry for it."
+    }
+    $jargon = @($AcronymJargonMap[$Acronym])
+    $themes = @($Themes) + @($AcronymJargonMap[$Acronym] | ForEach-Object { "$_ Optimization" })
+    foreach ($title in $Titles) {
+        $jargon += $title
+        $themes += "Hiring: $title"
+        $themes += "$title Sync/Standup"
+    }
+    return @{
+        FullName = $FullName
+        Role     = $Role
+        Themes   = $themes | Select-Object -Unique
+        Jargon   = $jargon | Select-Object -Unique
+    }
+}
+
+$csvDeptByAcronym = @{}
+foreach ($d in $csvDepts) { $csvDeptByAcronym[$d.Acronym] = $d }
+
+if (-not $ForceLocalMode) {
+    # Departments and titles come from real AD users.
     Write-Verbose "Building department contexts from Active Directory data..."
-    
-    # Get unique departments from AD
-    $adDepartments = $global:AllADUsers | Where-Object { $_.Department } | 
-        Select-Object -ExpandProperty Department -Unique | Sort-Object
-    
+
+    $adDepartments = $global:AllADUsers | Select-Object -ExpandProperty Department -Unique | Sort-Object
+
     foreach ($deptName in $adDepartments) {
-        # Use department name as both acronym and full name (we'll clean it up)
-        $acronym = $deptName
-        $fullName = $deptName
-        
-        # Get all users in this department
-        $deptUsers = $global:AllADUsers | Where-Object { $_.Department -eq $deptName }
-        
-        # Extract unique job titles for this department
-        $deptTitles = $deptUsers | Where-Object { $_.Title } | 
-            Select-Object -ExpandProperty Title -Unique
-        
-        $themes = @("$fullName Strategy Review", "Q3 $fullName Objectives", "Strategic Planning")
-        $jargon = @()
-        
-        # Use predefined jargon if the acronym matches
-        if ($AcronymJargonMap.ContainsKey($acronym)) {
-            $jargon += $AcronymJargonMap[$acronym]
-            $themes += $AcronymJargonMap[$acronym] | ForEach-Object { "$_ Optimization" }
-        } else {
-            $jargon += @("Deliverables", "Optimization", "Workflow", "Cross-functional Collaboration")
-        }
-        
-        # Add job titles to jargon and themes
-        foreach ($title in $deptTitles) {
-            $jargon += $title
-            $themes += "Hiring: $title"
-            $themes += "$title Sync/Standup"
-        }
-        
-        $global:DepartmentContexts[$acronym] = @{
-            FullName = $fullName
-            Role = "Department Operations"
-            Themes = $themes | Select-Object -Unique
-            Jargon = $jargon | Select-Object -Unique
-        }
+        $acronym  = Get-DeptAcronymForName -DeptName $deptName -Context "department context build"
+        $deptTitles = @($global:AllADUsers | Where-Object { $_.Department -eq $deptName } |
+            Select-Object -ExpandProperty Title -Unique)
+
+        $global:DepartmentContexts[$acronym] = New-DeptContext -Acronym $acronym -FullName $deptName `
+            -Role $csvDeptByAcronym[$acronym].'Department Role' `
+            -Themes @("$deptName Strategy Review", "Q3 $deptName Objectives", "Strategic Planning") `
+            -Titles $deptTitles
     }
-    
+
     Write-Verbose "Built $($global:DepartmentContexts.Count) department contexts from AD."
+} else {
+    # -ForceLocalMode: no AD, so departments and titles come from the CSVs.
+    Write-Host "[*] -ForceLocalMode: building department contexts from '$DeptsCSVPath'." -ForegroundColor Yellow
+    foreach ($dept in $csvDepts) {
+        $acronym  = $dept.Acronym
+        $fullName = $dept.'Department Name'
+        $role     = $dept.'Department Role'
+        $deptTitles = @($csvJobs | Where-Object { $_.Acronym -eq $acronym } | ForEach-Object { $_.Title })
+        $global:DepartmentContexts[$acronym] = New-DeptContext -Acronym $acronym -FullName $fullName -Role $role `
+            -Themes @("$fullName Strategy Review", "Q3 $fullName Objectives", "Strategic Execution: $role") `
+            -Titles $deptTitles
+    }
 }
 
-# FALLBACK: If no AD data, use CSVs if available
-if ($global:DepartmentContexts.Count -eq 0 -and $csvDepts.Count -gt 0) {
-    Write-Verbose "No AD departments found, falling back to CSV data..."
-    
-    foreach ($dept in $csvDepts) {
-        $acronym = $dept.Acronym
-        $fullName = $dept.'Department Name'
-        $role = $dept.'Department Role'
-        
-        $themes = @("$fullName Strategy Review", "Q3 $fullName Objectives", "Strategic Execution: $role")
-        $jargon = @()
-        
-        if ($AcronymJargonMap.ContainsKey($acronym)) {
-            $jargon += $AcronymJargonMap[$acronym]
-            $themes += $AcronymJargonMap[$acronym] | ForEach-Object { "$_ Optimization" }
-        } else {
-            $jargon += @("Deliverables", "Optimization", "Workflow")
-        }
+if ($global:DepartmentContexts.Count -eq 0) {
+    Stop-BadFS "No department contexts were built (AD departments / '$DeptsCSVPath')."
+}
 
-        # Inject actual BadderBlood job titles into the jargon and themes
-        $deptJobs = $csvJobs | Where-Object { $_.Acronym -eq $acronym }
-        foreach ($job in $deptJobs) {
-            $jargon += $job.Title
-            $themes += "Hiring: $($job.Title)"
-            $themes += "$($job.Title) Sync/Standup"
-        }
-        
-        $global:DepartmentContexts[$acronym] = @{
-            FullName = $fullName
-            Role = $role
-            Themes = $themes | Select-Object -Unique
-            Jargon = $jargon | Select-Object -Unique
-        }
+# CORP is the company-wide pseudo-department used for the public share. It is
+# not a department in AD_Departments.csv, so it is defined explicitly here.
+$global:DepartmentContexts['CORP'] = New-DeptContext -Acronym 'CORP' -FullName 'Corporate' -Role 'Company-wide' `
+    -Themes @("Corporate Strategy Review", "Q3 Corporate Objectives", "Strategic Planning") -Titles @()
+
+# Every caller goes through this: an unknown department is a bug, not a cue
+# to invent generic text.
+function Get-DeptContext {
+    param([string]$DeptAcronym)
+    if (-not $DeptAcronym -or -not $global:DepartmentContexts.ContainsKey($DeptAcronym)) {
+        Stop-BadFS "Unknown department '$DeptAcronym'. Known: $(($global:DepartmentContexts.Keys | Sort-Object) -join ', ')."
     }
+    return $global:DepartmentContexts[$DeptAcronym]
 }
 
 # 1D. Static Background Data (Universities, Soft Skills, Companies)
@@ -465,7 +486,10 @@ function Resolve-ProjectName {
 
 function Get-DeptProjectNames {
     param([string]$DeptAcronym, [int]$Count = 3)
-    $pool = if ($global:DeptProjectPools.ContainsKey($DeptAcronym)) { $global:DeptProjectPools[$DeptAcronym] } else { @("General Project") }
+    if (-not $global:DeptProjectPools.ContainsKey($DeptAcronym)) {
+        Stop-BadFS "Get-DeptProjectNames: no project pool for department '$DeptAcronym' in `$global:DeptProjectPools (BadFS.ps1)."
+    }
+    $pool = $global:DeptProjectPools[$DeptAcronym]
     $picked = @($pool | Get-Random -Count ([Math]::Min($Count, $pool.Count)))
     return @($picked | ForEach-Object { Resolve-ProjectName $_ })
 }
@@ -714,51 +738,52 @@ function Get-CorporateIpsum {
     return $paragraph -join " "
 }
 
-function Get-FakeUser {
-    # Returns a hashtable with user properties. Leverages REAL AD Users if available!
-    if ($global:AllADUsers.Count -gt 0) {
-        $RealUser = $global:AllADUsers | Get-Random
+function ConvertTo-PersonObj {
+    <#
+      One shape for a person, whatever the source. AD users are only ever
+      people with a master record (enforced in section 0), so Title and
+      Department are guaranteed present and the e-mail comes from the master
+      record's WorkEmail (CreateUsers.ps1 does not set 'mail' in AD).
+    #>
+    param($ADUser = $null, $MasterRow = $null)
+    if ($ADUser) {
+        $emp = $global:EmployeeBySam[$ADUser.SamAccountName]
+        if (-not $emp) { Stop-BadFS "ConvertTo-PersonObj: AD user '$($ADUser.SamAccountName)' has no row in '$MasterCsvPath'." }
         return @{
-            GivenName = $RealUser.GivenName
-            Surname = $RealUser.Surname
-            Name = $RealUser.Name
-            SamAccountName = $RealUser.SamAccountName
-            Department = if ($RealUser.Department) { $RealUser.Department } else { $global:DepartmentContexts.Keys | Get-Random }
-            Title = if ($RealUser.Title) { $RealUser.Title } else { Get-TitleForDept -DeptAcronym $RealUser.Department }
-            EmailAddress = if ($RealUser.EmailAddress) { $RealUser.EmailAddress } else { "$($RealUser.SamAccountName)@corp.local" }
-            Manager = $RealUser.Manager
+            GivenName      = $ADUser.GivenName
+            Surname        = $ADUser.Surname
+            Name           = $ADUser.Name
+            SamAccountName = $ADUser.SamAccountName
+            Department     = $ADUser.Department
+            DeptCode       = (Get-DeptAcronymForName -DeptName $ADUser.Department -Context "AD user $($ADUser.SamAccountName)")
+            Title          = $ADUser.Title
+            EmailAddress   = $emp.WorkEmail
+            Manager        = $ADUser.Manager
         }
     }
-
-    # No AD, but the master record still knows who works here.
-    if ($global:EmployeeMaster.Count -gt 0) {
-        $emp = $global:EmployeeMaster | Get-Random
+    if ($MasterRow) {
         return @{
-            GivenName      = $emp.FirstName
-            Surname        = $emp.LastName
-            Name           = $emp.DisplayName
-            SamAccountName = $emp.SamAccountName
-            Department     = $emp.DeptCode
-            Title          = $emp.Title
-            EmailAddress   = $emp.WorkEmail
+            GivenName      = $MasterRow.FirstName
+            Surname        = $MasterRow.LastName
+            Name           = $MasterRow.DisplayName
+            SamAccountName = $MasterRow.SamAccountName
+            Department     = $MasterRow.Department
+            DeptCode       = $MasterRow.DeptCode
+            Title          = $MasterRow.Title
+            EmailAddress   = $MasterRow.WorkEmail
             Manager        = $null
         }
     }
+    Stop-BadFS "ConvertTo-PersonObj called with neither an AD user nor a master row."
+}
 
-    # Fallback to pure generation
-    $first = $global:FirstNames | Get-Random
-    $last = $global:LastNames | Get-Random
-    $dept = $global:DepartmentContexts.Keys | Get-Random
-    return @{
-        GivenName = $first
-        Surname = $last
-        Name = "$first $last"
-        SamAccountName = ($first.Substring(0,1) + $last).ToLower()
-        Department = $dept
-        Title = (Get-TitleForDept -DeptAcronym $dept)
-        EmailAddress = "$first.$last@corp.local".ToLower()
-        Manager = $null
+function Get-FakeUser {
+    # Returns a hashtable for a random REAL person: an AD user with a master
+    # record, or (only under -ForceLocalMode) a master-record row.
+    if ($ForceLocalMode) {
+        return (ConvertTo-PersonObj -MasterRow ($global:EmployeeMaster | Get-Random))
     }
+    return (ConvertTo-PersonObj -ADUser ($global:AllADUsers | Get-Random))
 }
 
 # ==============================================================================
@@ -776,43 +801,27 @@ function New-ResumeContent {
     $emp  = Resolve-EmployeeRecord -User $User
     $soft = ($global:SoftSkills | Get-Random -Count (Get-Random -Min 3 -Max 5)) -join ", "
 
-    if ($emp) {
-        $uni        = $emp.University
-        $deg        = $emp.Degree
-        $major      = $emp.Major
-        $gradYear   = $emp.GradYear
-        $gpa        = $emp.GPA
-        $objective  = $emp.CareerObjective
-        $certs      = $emp.Certifications
-        $email      = $emp.WorkEmail
-        $cell       = $emp.PersonalCell
-        $hireYear   = ([datetime]$emp.HireDate).Year
-        $priors     = @($emp.PriorEmployers -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-        $refName    = $emp.ReferenceName
-        $vet        = ($emp.MilitaryVeteran -eq 'Yes')
-        $branch     = $emp.MilitaryBranch
-        $milYears   = $emp.MilitaryYears
-    } else {
-        $uni        = $global:Universities | Get-Random
-        $deg        = $global:Degrees | Get-Random
-        $major      = "General Studies"
-        $gradYear   = Get-Random -Minimum 1985 -Maximum 2020
-        $gpa        = "3.$(Get-Random -Min 0 -Max 9)"
-        $objective  = "Seeking a steady role close to home."
-        $certs      = ($global:TechSkills | Get-Random -Count 3) -join "; "
-        $email      = $User.EmailAddress
-        $cell       = "555-$(Get-Random -Min 1000 -Max 9999)"
-        $hireYear   = Get-Random -Minimum 2005 -Maximum 2025
-        $priors     = @($global:Companies | Get-Random -Count 2)
-        $refName    = ""
-        $vet        = $false
-        $branch     = ""
-        $milYears   = 0
-    }
+    # Resolve-EmployeeRecord throws if there is no master row - nothing below
+    # is ever invented.
+    $uni        = $emp.University
+    $deg        = $emp.Degree
+    $major      = $emp.Major
+    $gradYear   = $emp.GradYear
+    $gpa        = $emp.GPA
+    $objective  = $emp.CareerObjective
+    $certs      = $emp.Certifications
+    $email      = $emp.WorkEmail
+    $cell       = $emp.PersonalCell
+    $hireYear   = ([datetime]$emp.HireDate).Year
+    $priors     = @($emp.PriorEmployers -split ';' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $refName    = $emp.ReferenceName
+    $vet        = ($emp.MilitaryVeteran -eq 'Yes')
+    $branch     = $emp.MilitaryBranch
+    $milYears   = $emp.MilitaryYears
 
     # An HR coordinator did not run the corrugator. Bullets have to match the
     # work the person actually does.
-    $deptCode = if ($emp) { $emp.DeptCode } else { "" }
+    $deptCode = $emp.DeptCode
     $Verbs = @("Ran", "Set up", "Rebuilt", "Took over", "Streamlined", "Led")
 
     $WorkByDept = @{
@@ -846,13 +855,11 @@ function New-ResumeContent {
                    Impacts = @("catching three release blockers before go live.","halving the regression run.","clearing the defect backlog.") }
     }
 
-    if ($WorkByDept.ContainsKey($deptCode)) {
-        $Tasks   = $WorkByDept[$deptCode].Tasks
-        $Impacts = $WorkByDept[$deptCode].Impacts
-    } else {
-        $Tasks   = @("day to day operations","the weekly reporting pack","process documentation","team scheduling")
-        $Impacts = @("completing it ahead of schedule.","with no escalations.","under budget.")
+    if (-not $WorkByDept.ContainsKey($deptCode)) {
+        Stop-BadFS "New-ResumeContent: no resume work history defined for DeptCode '$deptCode' (person '$($User.SamAccountName)', master record '$MasterCsvPath'). Add it to `$WorkByDept."
     }
+    $Tasks   = $WorkByDept[$deptCode].Tasks
+    $Impacts = $WorkByDept[$deptCode].Impacts
 
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add("# $($User.Name)")
@@ -997,29 +1004,19 @@ function New-PerformanceReviewContent {
 
     # Compensation comes from the master record so this review agrees with
     # the roster, the resume and the SQL salary table.
+    # Resolve-EmployeeRecord throws if there is no master row.
     $emp = Resolve-EmployeeRecord -User $User
-    if ($emp) {
-        $salary     = [int]$emp.BaseSalary
-        $bonusPct   = [double]$emp.BonusPct
-        $empIdStr   = $emp.EmployeeID
-        $reviewDate = $emp.LastReviewDate
-        $ratingText = $emp.LastReviewRating
-        $score = switch ($ratingText) {
-            'Outstanding'       { 5 }
-            'Exceeds'           { 4 }
-            'Meets'             { 3 }
-            'Needs Improvement' { 2 }
-            default             { 3 }
-        }
-    } else {
-        $lvl        = Get-TitleLevel -Title $User.Title
-        $comp       = Get-LevelCompensation -Level $lvl
-        $salary     = $comp.Salary
-        $bonusPct   = $comp.BonusPct
-        $empIdStr   = "EMP-$(Get-Random -Min 10000 -Max 99999)"
-        $reviewDate = Get-RandomDate -DaysBack 60
-        $score      = Get-Random -Minimum 3 -Maximum 6
-        $ratingText = @('Meets','Exceeds','Outstanding') | Get-Random
+    $salary     = [int]$emp.BaseSalary
+    $bonusPct   = [double]$emp.BonusPct
+    $empIdStr   = $emp.EmployeeID
+    $reviewDate = $emp.LastReviewDate
+    $ratingText = $emp.LastReviewRating
+    $score = switch ($ratingText) {
+        'Outstanding'       { 5 }
+        'Exceeds'           { 4 }
+        'Meets'             { 3 }
+        'Needs Improvement' { 2 }
+        default             { Stop-BadFS "New-PerformanceReviewContent: unknown LastReviewRating '$ratingText' for '$($emp.SamAccountName)' in '$MasterCsvPath'." }
     }
 
     $content = @"
@@ -1064,26 +1061,20 @@ EMPLOYEE SIGNATURE: [Signed Electronically]
 function New-MeetingMinutesContent {
     param($DeptFullName, $DeptAcronym, $Owner = $null)
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("Corporate Synergies") }
-    $topic = if ($deptData) { $deptData.Themes | Get-Random } else { $global:MeetingTopics | Get-Random }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
+    $topic = $deptData.Themes | Get-Random
 
     $attendees = @()
     # If these minutes live in somebody's folder, they were in the meeting.
     if ($Owner) { $attendees += $Owner.Name }
     for($i=0; $i -lt (Get-Random -Min 3 -Max 8); $i++) {
-        if ($global:AllADUsers.Count -gt 0) {
-            $attendees += ($global:AllADUsers | Get-Random).Name
-        } else {
-            $attendees += "$($global:FirstNames | Get-Random) $($global:LastNames | Get-Random)"
-        }
+        $attendees += (Get-FakeUser).Name
     }
 
-    $officeStr = "Virtual Conference"
-    if ($global:Offices.Count -gt 0) {
-        $randOffice = $global:Offices | Get-Random
-        $officeStr = "$($randOffice.Office) ($($randOffice.City), $($randOffice.State))"
-    }
+    # offices.csv is required (section 1B), so there is always a real office.
+    $randOffice = $global:Offices | Get-Random
+    $officeStr = "$($randOffice.Office) ($($randOffice.City), $($randOffice.State))"
 
     # Expanded Meeting Elements
     $AgendaItems = @("Review previous action items", "Discuss $topic and strategic alignment", "Budget reallocation for Q$(Get-Random -Min 1 -Max 4)", "Vendor dispute resolution", "Post-mortem on recent outage", "Resource planning for upcoming sprint")
@@ -1134,13 +1125,13 @@ function New-FinancialReportCSV {
         $cc = "CC-$(Get-Random -Min 100 -Max 999)" # Added Cost Center
         
         $deptAcronym = $global:DepartmentContexts.Keys | Get-Random
-        $deptFull = if ($global:DepartmentContexts[$deptAcronym]) { $global:DepartmentContexts[$deptAcronym].FullName } else { $deptAcronym }
+        $deptFull = (Get-DeptContext -DeptAcronym $deptAcronym).FullName
         
         $cat = $categories | Get-Random
         $amount = (Get-Random -Min 50 -Max 25000) + ([math]::Round((Get-Random -Minimum 0.0 -Maximum 0.99), 2))
         $status = $statuses | Get-Random
         
-        $approver = if ($global:AllADUsers.Count -gt 0) { ($global:AllADUsers | Get-Random).Name } else { "$($global:FirstNames | Get-Random) $($global:LastNames | Get-Random)" }
+        $approver = (Get-FakeUser).Name
         
         $rows.Add("$tid,$date,$deptFull,$cc,$cat,$amount,$status,$approver")
     }
@@ -1161,26 +1152,18 @@ function New-EmployeeRosterCSV {
     $rows = [System.Collections.Generic.List[string]]::new()
     $rows.Add("EmpID,LastName,FirstName,Department,Title,OfficeLocation,HireDate,BaseSalary,BonusTarget,StockOptions,SSN,HomePhone")
 
-    if ($global:EmployeeMaster.Count -gt 0) {
-        $pool = @($global:EmployeeMaster)
-        if ($DeptCode) { $pool = @($pool | Where-Object { $_.DeptCode -eq $DeptCode }) }
-        if (-not $All -and $pool.Count -gt 0) {
-            $take = [Math]::Min($pool.Count, (Get-Random -Minimum 100 -Maximum 300))
-            $pool = @($pool | Get-Random -Count $take)
-        }
-        foreach ($e in $pool) {
-            $rows.Add("$($e.EmployeeID),$($e.LastName),$($e.FirstName),$($e.Department),$($e.Title),$($e.Office),$($e.HireDate),$($e.BaseSalary),$($e.BonusPct)%,$($e.StockOptions),$($e.SSN),$($e.HomePhone)")
-        }
-        return $rows -join "`n"
+    # employee_master.csv is required (section 1B) - rows are never invented.
+    $pool = @($global:EmployeeMaster)
+    if ($DeptCode) {
+        $pool = @($pool | Where-Object { $_.DeptCode -eq $DeptCode })
+        if ($pool.Count -eq 0) { Stop-BadFS "New-EmployeeRosterCSV: no master-record rows with DeptCode '$DeptCode' in '$MasterCsvPath'." }
     }
-
-    # No master record (standalone run): fall back to invented rows.
-    for ($i = 0; $i -lt (Get-Random -Minimum 100 -Maximum 300); $i++) {
-        $u = Get-FakeUser
-        $deptFull = if ($global:DepartmentContexts[$u.Department]) { $global:DepartmentContexts[$u.Department].FullName } else { $u.Department }
-        $officeStr = if ($global:Offices.Count -gt 0) { ($global:Offices | Get-Random).Office } else { "Plant 1 - Springfield" }
-        $comp = Get-LevelCompensation -Level (Get-TitleLevel -Title $u.Title)
-        $rows.Add("E$(Get-Random -Min 10000 -Max 99999),$($u.Surname),$($u.GivenName),$deptFull,$($u.Title),$officeStr,$(Get-RandomDate -DaysBack 3000),$($comp.Salary),$($comp.BonusPct)%,$($comp.Stock),$(Get-RandomSSN),(555) $(Get-Random -Min 100 -Max 999)-$(Get-Random -Min 1000 -Max 9999)")
+    if (-not $All) {
+        $take = [Math]::Min($pool.Count, (Get-Random -Minimum 100 -Maximum 300))
+        $pool = @($pool | Get-Random -Count $take)
+    }
+    foreach ($e in $pool) {
+        $rows.Add("$($e.EmployeeID),$($e.LastName),$($e.FirstName),$($e.Department),$($e.Title),$($e.Office),$($e.HireDate),$($e.BaseSalary),$($e.BonusPct)%,$($e.StockOptions),$($e.SSN),$($e.HomePhone)")
     }
     return $rows -join "`n"
 }
@@ -1238,13 +1221,24 @@ function New-ProjectSpecContent {
     param($DeptFullName, $DeptAcronym, $ProjectName = $null)
     
     $projName = if ($ProjectName) { $ProjectName } else { "$($global:ProjectPrefixes | Get-Random) $($global:ProjectSuffixes | Get-Random)" }
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("Enterprise Solutions") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
 
-    $leadName = if ($global:AllADUsers.Count -gt 0) { 
-        $u = $global:AllADUsers | Where-Object { $_.Department -eq $DeptAcronym } | Get-Random
-        if ($u) { $u.Name } else { ($global:AllADUsers | Get-Random).Name }
-    } else { "$($global:FirstNames | Get-Random) $($global:LastNames | Get-Random)" }
+    # The lead works in the sponsoring department. CORP (the public share) is
+    # company-wide, so anyone may lead it.
+    if ($DeptAcronym -eq 'CORP') {
+        $leadName = (Get-FakeUser).Name
+    } else {
+        $deptPeople = if ($ForceLocalMode) {
+            @($global:EmployeeMaster | Where-Object { $_.DeptCode -eq $DeptAcronym } | ForEach-Object { $_.DisplayName })
+        } else {
+            @($global:AllADUsers | Where-Object { $_.Department -eq $deptData.FullName } | ForEach-Object { $_.Name })
+        }
+        if ($deptPeople.Count -eq 0) {
+            Stop-BadFS "New-ProjectSpecContent: no people found in department '$DeptAcronym' ($($deptData.FullName)) to lead project '$projName'."
+        }
+        $leadName = $deptPeople | Get-Random
+    }
 
     # Dynamic Scopes and Risks
     $ScopesIn = @("Analysis of current infrastructure.", "Deployment of Phase 1 deliverables.", "End-user training and documentation.", "API integration with legacy CRM.", "Automated failover testing.")
@@ -1289,8 +1283,8 @@ Prepared by the Project Management Office (PMO).
 function New-SprintRetrospectiveContent {
     param($ProjectName, $DeptAcronym, $TeamMembers = @())
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("deliverables") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
     
     $sprintNum = Get-Random -Min 1 -Max 25
     
@@ -1380,8 +1374,8 @@ Next retrospective scheduled for Sprint $($sprintNum + 1).
 function New-StandupNotesContent {
     param($ProjectName, $DeptAcronym, $TeamMembers = @())
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("tasks") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
     
     $Yesterday = @(
         "Completed unit tests for the payment processing module.",
@@ -1451,8 +1445,8 @@ Next standup: Tomorrow, $(Get-Random -Min 9 -Max 10):$(if ((Get-Random -Min 0 -M
 function New-BugReportContent {
     param($ProjectName, $DeptAcronym)
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("system") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
     
     $Severities = @("P0 - Critical", "P1 - High", "P2 - Medium", "P3 - Low")
     $Statuses = @("Open", "In Progress", "Code Review", "QA Testing", "Resolved", "Closed", "Won't Fix")
@@ -1550,8 +1544,8 @@ Related Tickets: BUG-$(Get-Random -Min 1000 -Max 9999), TASK-$(Get-Random -Min 1
 function New-TechnicalDesignDocContent {
     param($ProjectName, $DeptAcronym)
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("system", "platform") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
     
     $Patterns = @("Microservices", "Event-Driven Architecture", "CQRS with Event Sourcing", "Serverless", "Monolithic (with modular design)", "Layered Architecture")
     $Databases = @("PostgreSQL with read replicas", "MongoDB sharded cluster", "Amazon DynamoDB", "Redis for caching + MySQL for persistence", "Elasticsearch for search + SQL for OLTP")
@@ -1855,8 +1849,8 @@ function New-IncidentReportContent {
     # Whoever's folder this sits in is the one who raised it.
     $reporter = Get-OwnerOrAny -Owner $Owner
     
-    $deptData = $global:DepartmentContexts[$DeptAcronym]
-    $jargonList = if ($deptData) { $deptData.Jargon } else { @("infrastructure") }
+    $deptData = Get-DeptContext -DeptAcronym $DeptAcronym
+    $jargonList = $deptData.Jargon
     
     $IncidentTypes = @("Service Outage", "Data Breach", "Performance Degradation", "Security Vulnerability", "Data Loss", "Configuration Error")
     $Severities = @("SEV-1 (Critical)", "SEV-2 (High)", "SEV-3 (Medium)")
@@ -2331,7 +2325,9 @@ function Publish-SharedDocument {
     )
     # One document, many places: identical bytes AND identical timestamps.
     foreach ($fp in $FolderPaths) {
-        if (-not $fp -or -not (Test-Path $fp)) { continue }
+        if (-not $fp -or -not (Test-Path -LiteralPath $fp -PathType Container)) {
+            Stop-BadFS "Publish-SharedDocument: target folder '$fp' for '$FileName' does not exist."
+        }
         Write-GeneratedFile -FilePath (Join-Path $fp $FileName) -Content $Content `
             -Created $Stamp.Created -Modified $Stamp.Modified
     }
@@ -2344,12 +2340,14 @@ function Resolve-EmployeeRecord {
       about the same person can never disagree.
     #>
     param($User)
-    if (-not $User) { return $null }
-    if ($global:EmployeeBySam.Count -eq 0) { return $null }
+    if (-not $User) { Stop-BadFS "Resolve-EmployeeRecord called without a user." }
     $sam = $null
     if ($User -is [hashtable]) { $sam = $User['SamAccountName'] } else { $sam = $User.SamAccountName }
-    if ($sam -and $global:EmployeeBySam.ContainsKey($sam)) { return $global:EmployeeBySam[$sam] }
-    return $null
+    if (-not $sam) { Stop-BadFS "Resolve-EmployeeRecord: user '$($User.Name)' has no SamAccountName." }
+    if (-not $global:EmployeeBySam.ContainsKey($sam)) {
+        Stop-BadFS "Resolve-EmployeeRecord: no master record for '$sam' in '$MasterCsvPath'."
+    }
+    return $global:EmployeeBySam[$sam]
 }
 
 function Get-DocPerson {
@@ -2803,31 +2801,28 @@ $script:_bbFileWriteWorker = {
         [string]$Content,
         [bool]$UseFsutil,
         [long]$SizeInBytes,
-        [string]$FsutilFallback,
         [long]$CreatedTicks,
         [long]$ModifiedTicks
     )
+    # Runs in a separate runspace: make every error terminating so EndInvoke
+    # surfaces it (see Complete-FileWritePipeline).
+    $ErrorActionPreference = 'Stop'
 
     if ($UseFsutil) {
-        try {
-            & fsutil file createnew $FilePath $SizeInBytes | Out-Null
-        } catch {
-            [System.IO.File]::WriteAllText($FilePath, $FsutilFallback, [System.Text.Encoding]::UTF8)
+        $fsOut = & fsutil file createnew $FilePath $SizeInBytes
+        if ($LASTEXITCODE -ne 0) {
+            throw "fsutil file createnew '$FilePath' $SizeInBytes failed (exit code $LASTEXITCODE): $fsOut"
         }
     } else {
         [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
     }
 
     # Backdate the file so the share reads as years of work, not one instant.
-    if ($CreatedTicks -gt 0) {
-        try {
-            $c = [datetime]::new($CreatedTicks)
-            $m = if ($ModifiedTicks -gt 0) { [datetime]::new($ModifiedTicks) } else { $c }
-            [System.IO.File]::SetCreationTime($FilePath, $c)
-            [System.IO.File]::SetLastWriteTime($FilePath, $m)
-            [System.IO.File]::SetLastAccessTime($FilePath, $m)
-        } catch { }
-    }
+    $c = [datetime]::new($CreatedTicks)
+    $m = [datetime]::new($ModifiedTicks)
+    [System.IO.File]::SetCreationTime($FilePath, $c)
+    [System.IO.File]::SetLastWriteTime($FilePath, $m)
+    [System.IO.File]::SetLastAccessTime($FilePath, $m)
 }
 
 function Initialize-FileWritePipeline {
@@ -2846,12 +2841,15 @@ function Write-GeneratedFile {
         [string]$Content,
         [bool]$UseFsutil = $false,
         [long]$SizeInBytes = 0,
-        [string]$FsutilFallback = "binary placeholder",
         [datetime]$Created = [datetime]::MinValue,
         [datetime]$Modified = [datetime]::MinValue
     )
 
-    if ($null -eq $Content) { $Content = '' }
+    if ($UseFsutil) {
+        if ($SizeInBytes -le 0) { Stop-BadFS "Write-GeneratedFile: -UseFsutil requested for '$FilePath' with invalid size $SizeInBytes." }
+    } elseif ([string]::IsNullOrEmpty($Content)) {
+        Stop-BadFS "Write-GeneratedFile: generator produced no content for '$FilePath'."
+    }
 
     # A file with no explicit date still gets a plausible one from its folder,
     # so nothing in the share is stamped with the moment BadFS happened to run.
@@ -2872,7 +2870,6 @@ function Write-GeneratedFile {
         $null = $ps.AddArgument($Content)
         $null = $ps.AddArgument($UseFsutil)
         $null = $ps.AddArgument($SizeInBytes)
-        $null = $ps.AddArgument($FsutilFallback)
         $null = $ps.AddArgument($createdTicks)
         $null = $ps.AddArgument($modifiedTicks)
         $handle = $ps.BeginInvoke()
@@ -2880,21 +2877,22 @@ function Write-GeneratedFile {
         return
     }
 
-    if ($UseFsutil) {
-        try {
-            & fsutil file createnew $FilePath $SizeInBytes | Out-Null
-        } catch {
-            [System.IO.File]::WriteAllText($FilePath, $FsutilFallback, [System.Text.Encoding]::UTF8)
-        }
-    } else {
-        [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
-    }
-
     try {
+        if ($UseFsutil) {
+            $fsOut = & fsutil file createnew $FilePath $SizeInBytes
+            if ($LASTEXITCODE -ne 0) {
+                throw "fsutil file createnew '$FilePath' $SizeInBytes failed (exit code $LASTEXITCODE): $fsOut"
+            }
+        } else {
+            [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
+        }
+
         [System.IO.File]::SetCreationTime($FilePath, $Created)
         [System.IO.File]::SetLastWriteTime($FilePath, $Modified)
         [System.IO.File]::SetLastAccessTime($FilePath, $Modified)
-    } catch { }
+    } catch {
+        Stop-BadFS "Writing '$FilePath' failed: $($_.Exception.Message)"
+    }
 }
 
 function Complete-FileWritePipeline {
@@ -2907,11 +2905,17 @@ function Complete-FileWritePipeline {
         return
     }
 
+    # Collect every failure first so the runspaces are all cleaned up, then
+    # fail with the full list.
+    $failures = [System.Collections.Generic.List[string]]::new()
     foreach ($job in $script:_bbFileWriteJobs) {
         try {
             $null = $job.PowerShell.EndInvoke($job.Handle)
+            if ($job.PowerShell.Streams.Error.Count -gt 0) {
+                $failures.Add("$($job.Path): $(($job.PowerShell.Streams.Error | ForEach-Object { $_.ToString() }) -join '; ')")
+            }
         } catch {
-            Write-Verbose "Failed writing file $($job.Path): $_"
+            $failures.Add("$($job.Path): $($_.Exception.Message)")
         } finally {
             $job.PowerShell.Dispose()
         }
@@ -2923,6 +2927,11 @@ function Complete-FileWritePipeline {
         $script:_bbFileWritePool.Close()
         $script:_bbFileWritePool.Dispose()
         $script:_bbFileWritePool = $null
+    }
+
+    if ($failures.Count -gt 0) {
+        $shown = ($failures | Select-Object -First 20) -join "`n  "
+        Stop-BadFS "$($failures.Count) parallel file write(s) failed:`n  $shown"
     }
 }
 
@@ -2949,6 +2958,8 @@ $global:DeptDocPools = @{
     'SEC' = @('IncidentReport','TechnicalDesign','BugReport','MeetingMinutes','ProjectSpec','DeploymentPlan')
     'ESM' = @('DeploymentPlan','TechnicalDesign','Standup','BugReport','MeetingMinutes','ProjectSpec')
     'TST' = @('BugReport','SprintRetro','Standup','TechnicalDesign','MeetingMinutes')
+    # Company-wide public share.
+    'CORP' = @('MeetingMinutes','Memo','ProjectSpec','Financial','OvertimeAuth')
 }
 
 # Everything a person keeps in their own home folder, whatever they do.
@@ -2956,8 +2967,10 @@ $global:PersonalDocPool = @('Resume','PerfReview','Memo','OvertimeAuth','Meeting
 
 function Get-DeptDocPool {
     param([string]$DeptAcronym)
-    if ($global:DeptDocPools.ContainsKey($DeptAcronym)) { return $global:DeptDocPools[$DeptAcronym] }
-    return @('MeetingMinutes','Memo','ProjectSpec','Financial','OvertimeAuth')
+    if (-not $global:DeptDocPools.ContainsKey($DeptAcronym)) {
+        Stop-BadFS "Get-DeptDocPool: no document pool for department '$DeptAcronym' in `$global:DeptDocPools (BadFS.ps1)."
+    }
+    return $global:DeptDocPools[$DeptAcronym]
 }
 
 function New-TypedDocument {
@@ -2974,10 +2987,7 @@ function New-TypedDocument {
         [datetime]$DocDate = (Get-Date)
     )
 
-    $DeptFull = $DeptAcronym
-    if ($global:DepartmentContexts.ContainsKey($DeptAcronym)) {
-        $DeptFull = $global:DepartmentContexts[$DeptAcronym].FullName
-    }
+    $DeptFull = (Get-DeptContext -DeptAcronym $DeptAcronym).FullName
     $stampName = Format-DocDate $DocDate
     $safeProj  = if ($ProjectName) { ($ProjectName -replace '[^\w\-]', '_') } else { "General" }
 
@@ -3007,12 +3017,17 @@ function New-TypedDocument {
         }
         'PerfReview' {
             $t = if ($UserObj) { $UserObj } else { Get-DocPerson }
-            $mgr = "Unassigned"
             if ($t.Manager) {
-                $mo = $global:AllADUsers | Where-Object { $_.DistinguishedName -eq $t.Manager } | Select-Object -First 1
-                if ($mo) { $mgr = $mo.Name }
+                # A manager set in AD must resolve to a real AD account.
+                if (-not $global:ADUsersByDN.ContainsKey($t.Manager)) {
+                    Stop-BadFS "PerfReview: manager DN '$($t.Manager)' of '$($t.SamAccountName)' is not an AD user returned by Get-ADUser -Filter *."
+                }
+                $mgr = $global:ADUsersByDN[$t.Manager].Name
+            } else {
+                # No manager on record (top of the org chart, or -ForceLocalMode
+                # where there is no AD): by design another employee signs it.
+                $mgr = (Get-DocPerson).Name
             }
-            if ($mgr -eq "Unassigned") { $mgr = (Get-DocPerson).Name }
             return @{ Name = "PerfReview_$($t.SamAccountName)_CONFIDENTIAL"; Ext = ".txt"; Content = (New-PerformanceReviewContent -User $t -ManagerName $mgr -DeptFullName $DeptFull) }
         }
 
@@ -3023,9 +3038,8 @@ function New-TypedDocument {
         'DeploymentPlan'  { return @{ Name = "Deployment_Runbook_v$(Get-Random -Minimum 1 -Maximum 20)"; Ext = ".txt"; Content = (New-DeploymentPlanContent -ProjectName $ProjectName) } }
         'IncidentReport'  { return @{ Name = "INCIDENT_INC-$(Get-Random -Minimum 10000 -Maximum 99999)_PostMortem"; Ext = ".md"; Content = (New-IncidentReportContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym -Owner $UserObj) } }
         'APIDoc'          { return @{ Name = "API_Documentation_$safeProj"; Ext = ".md"; Content = (New-APIDocumentationContent -ProjectName $ProjectName -DeptAcronym $DeptAcronym) } }
+        default { Stop-BadFS "New-TypedDocument: unknown document type '$Type' (department '$DeptAcronym')." }
     }
-
-    return @{ Name = "Notes_$stampName"; Ext = ".txt"; Content = (New-MeetingMinutesContent -DeptFullName $DeptFull -DeptAcronym $DeptAcronym) }
 }
 
 function New-ProjectFile {
@@ -3043,7 +3057,7 @@ function New-ProjectFile {
         $ext  = @('.pdf', '.pptx', '.xlsx', '.zip', '.vsdx', '.ard') | Get-Random
         $name = "$(($ProjectName -replace '[^\w\-]','_'))_Artifact_$(Get-RandomString -Length 8)"
         Write-GeneratedFile -FilePath (Join-Path $FolderPath ($name + $ext)) -UseFsutil $true `
-            -SizeInBytes (Get-Random -Minimum 524288 -Maximum 10485760) -FsutilFallback "binary project artifact" `
+            -SizeInBytes (Get-Random -Minimum 524288 -Maximum 10485760) `
             -Created $stamp.Created -Modified $stamp.Modified
         return
     }
@@ -3069,7 +3083,7 @@ function New-DynamicFile {
         $ext  = @('.pdf', '.pptx', '.xlsx', '.zip') | Get-Random
         Write-GeneratedFile -FilePath (Join-Path $FolderPath ("Archive_Data_$(Get-RandomString -Length 8)" + $ext)) `
             -UseFsutil $true -SizeInBytes (Get-Random -Minimum 1048576 -Maximum 15728640) `
-            -FsutilFallback "dummy archive data" -Created $stamp.Created -Modified $stamp.Modified
+            -Created $stamp.Created -Modified $stamp.Modified
         return
     }
 
@@ -3103,13 +3117,25 @@ function Format-BBProgressDuration {
     return ('{0:00}:{1:00}' -f [int]$Duration.TotalMinutes, $Duration.Seconds)
 }
 
-$existingShare = Get-SmbShare -Name $ShareName -ErrorAction SilentlyContinue
-if (-not $existingShare) {
+# Explicit existence check: list shares (errors are real errors) and filter.
+try {
+    $existingShare = @(Get-SmbShare -ErrorAction Stop | Where-Object { $_.Name -eq $ShareName })
+} catch {
+    Stop-BadFS "Get-SmbShare failed while checking for share '$ShareName': $($_.Exception.Message)"
+}
+$wantPath = [System.IO.Path]::GetFullPath($BaseSharePath).TrimEnd('\')
+if ($existingShare.Count -gt 0) {
+    $havePath = ([string]$existingShare[0].Path).TrimEnd('\')
+    if ($havePath -ne $wantPath) {
+        Stop-BadFS "SMB share '$ShareName' already exists but points at '$havePath', not '$wantPath'. Remove it (Remove-SmbShare -Name $ShareName) or pass -BaseSharePath '$havePath'."
+    }
+    Write-Host "[=] SMB share \\$env:COMPUTERNAME\$ShareName already exists at $havePath - not recreated." -ForegroundColor Gray
+} else {
     try {
         New-SmbShare -Name $ShareName -Path $BaseSharePath -FullAccess "Everyone" -ErrorAction Stop | Out-Null
         Write-Host "[+] SMB Share Created: \\$env:COMPUTERNAME\$ShareName" -ForegroundColor Green
     } catch {
-        Write-Warning "Failed to create SMB share. Files will be created locally at $BaseSharePath"
+        Stop-BadFS "New-SmbShare -Name '$ShareName' -Path '$BaseSharePath' failed: $($_.Exception.Message). Nothing would be reachable at \\$env:COMPUTERNAME\$ShareName."
     }
 }
 
@@ -3140,14 +3166,17 @@ Write-GeneratedFile -FilePath $PublicRosterPath -Content (New-EmployeeRosterCSV 
 
 # --- POPULATE DEPARTMENT SHARES ---
 Write-Host "[*] Generating Department File Shares..." -ForegroundColor Cyan
-$Departments = $global:DepartmentContexts.Keys
+# CORP is the company-wide pseudo-department (public share only) - it does
+# not get a Departments\ folder of its own.
+$Departments = @($global:DepartmentContexts.Keys | Where-Object { $_ -ne 'CORP' })
 $deptStartTime = Get-Date
 $deptTotal = $Departments.Count
 $deptProgress = 0
 $script:_bbDeptPaths = @{}
 foreach ($DeptAcronym in $Departments) {
     # Name the folder using the Full Department Name for realism
-    $FolderName = $global:DepartmentContexts[$DeptAcronym].FullName -replace '[<>:"/\\|?*]', ''
+    $DeptFull   = $global:DepartmentContexts[$DeptAcronym].FullName
+    $FolderName = $DeptFull -replace '[<>:"/\\|?*]', ''
     $DeptPath = Join-Path $DepartmentsPath $FolderName
     New-Item -Path $DeptPath -ItemType Directory -Force | Out-Null
     $script:_bbDeptPaths[$DeptAcronym] = $DeptPath
@@ -3162,18 +3191,19 @@ foreach ($DeptAcronym in $Departments) {
     Write-Host "[*] Creating Project Folders for Department: $FolderName" -ForegroundColor Cyan
     
     # Find groups that match this department (by name or description)
-    $DeptGroups = @()
-    if ($global:AllADGroups.Count -gt 0) {
-        $DeptGroups = $global:AllADGroups | Where-Object { 
-            $_.Name -match $DeptAcronym -or 
-            $_.Description -match $DeptAcronym -or
-            $_.Description -match $FolderName
-        }
-    }
+    # (Matched on the full department name - the value AD stores - exactly as
+    # before contexts were keyed by acronym.) Under -ForceLocalMode there are
+    # no AD groups, so every department uses the named project pool below.
+    $DeptGroups = @($global:AllADGroups | Where-Object { 
+        $_.Name -match $DeptFull -or 
+        $_.Description -match $DeptFull -or
+        $_.Description -match $FolderName
+    })
     
-    # If no groups match, create some synthetic project folders
+    # By design, a department with no matching AD group gets project folders
+    # named from its own project pool.
     if ($DeptGroups.Count -eq 0) {
-        Write-Verbose "No AD groups found for $DeptAcronym, creating synthetic project folders"
+        Write-Host "    [=] No AD groups match '$DeptFull' - using named projects from the $DeptAcronym project pool." -ForegroundColor Gray
         # Projects are named for what the department actually runs: legal
         # matters, sales accounts, quality audits, plant capital projects.
         $ProjectNames = Get-DeptProjectNames -DeptAcronym $DeptAcronym -Count 3
@@ -3208,8 +3238,13 @@ foreach ($DeptAcronym in $Departments) {
             # Get actual team members from the group
             $TeamMemberNames = @()
             try {
-                $GroupMembers = Get-ADGroupMember -Identity $Group.SamAccountName -ErrorAction SilentlyContinue
-                if ($GroupMembers) {
+                $GroupMembers = @(Get-ADGroupMember -Identity $Group.SamAccountName -ErrorAction Stop)
+            } catch {
+                Stop-BadFS "Get-ADGroupMember -Identity '$($Group.SamAccountName)' ($($Group.DistinguishedName)) failed: $($_.Exception.Message)"
+            }
+            if ($GroupMembers.Count -eq 0) {
+                Write-Verbose "Group '$($Group.Name)' has no members - no team roster written for $ProjectPath."
+            } else {
                     $TeamMemberNames = $GroupMembers | ForEach-Object { $_.Name }
                     
                     # Create a detailed group roster/membership file
@@ -3219,27 +3254,39 @@ foreach ($DeptAcronym in $Departments) {
                     $RosterContent += "Group: $($Group.Name)"
                     $RosterContent += "Description: $($Group.Description)"
                     $RosterContent += "Created: $(Get-RandomDate -DaysBack 365)"
-                    $RosterContent += "Manager: $(if ($Group.ManagedBy) { (Get-ADUser -Identity $Group.ManagedBy -ErrorAction SilentlyContinue).Name } else { "Not Assigned" })"
+                    # ManagedBy can be a user, group or contact, so resolve it
+                    # as a generic AD object. Unset = genuinely not assigned.
+                    $mgrName = "Not Assigned"
+                    if ($Group.ManagedBy) {
+                        try {
+                            $mgrName = (Get-ADObject -Identity $Group.ManagedBy -ErrorAction Stop).Name
+                        } catch {
+                            Stop-BadFS "Group '$($Group.Name)' ManagedBy '$($Group.ManagedBy)' could not be resolved: $($_.Exception.Message)"
+                        }
+                    }
+                    $RosterContent += "Manager: $mgrName"
                     $RosterContent += ""
                     $RosterContent += "TEAM MEMBERS (Total: $($GroupMembers.Count))"
                     $RosterContent += "-" * 78
                     
                     foreach ($Member in $GroupMembers) {
-                        try {
-                            $UserDetails = Get-ADUser -Identity $Member.SamAccountName -Properties Title, Department, EmailAddress -ErrorAction SilentlyContinue
-                            if ($UserDetails) {
-                                $RosterContent += "Name: $($UserDetails.Name)"
-                                $RosterContent += "  Title: $($UserDetails.Title)"
-                                $RosterContent += "  Department: $($UserDetails.Department)"
-                                $RosterContent += "  Email: $($UserDetails.EmailAddress)"
-                                $RosterContent += "  Username: $($UserDetails.SamAccountName)"
-                                $RosterContent += ""
-                            } else {
-                                $RosterContent += "- $($Member.Name) ($($Member.SamAccountName))"
-                            }
-                        } catch {
+                        # Nested groups and computers are listed by name; user
+                        # members get their full details.
+                        if ($Member.objectClass -ne 'user') {
                             $RosterContent += "- $($Member.Name) ($($Member.SamAccountName))"
+                            continue
                         }
+                        try {
+                            $UserDetails = Get-ADUser -Identity $Member.SamAccountName -Properties Title, Department, EmailAddress -ErrorAction Stop
+                        } catch {
+                            Stop-BadFS "Get-ADUser -Identity '$($Member.SamAccountName)' (member of '$($Group.Name)') failed: $($_.Exception.Message)"
+                        }
+                        $RosterContent += "Name: $($UserDetails.Name)"
+                        $RosterContent += "  Title: $($UserDetails.Title)"
+                        $RosterContent += "  Department: $($UserDetails.Department)"
+                        $RosterContent += "  Email: $($UserDetails.EmailAddress)"
+                        $RosterContent += "  Username: $($UserDetails.SamAccountName)"
+                        $RosterContent += ""
                     }
                     
                     $RosterContent += "=" * 78
@@ -3254,9 +3301,6 @@ foreach ($DeptAcronym in $Departments) {
                     
                     $RosterPath = Join-Path $ProjectPath "Team_Roster_$SafeGroupName.txt"
                     Write-GeneratedFile -FilePath $RosterPath -Content ($RosterContent -join "`n")
-                }
-            } catch {
-                Write-Verbose "Could not fetch members for group $($Group.Name)"
             }
             
             # Generate project-specific files using the new function
@@ -3280,39 +3324,22 @@ Write-Progress -Activity "BadFS: Department Shares" -Status "Department shares c
 # --- POPULATE USER HOME DIRECTORIES ---
 Write-Host "[*] Selecting Target Users for Home Directories..." -ForegroundColor Cyan
 
+# Each target is a person hashtable (see ConvertTo-PersonObj).
 $TargetUsers = @()
-if ($global:AllADUsers.Count -gt 0) {
-    $SubsetCount = [math]::Max(1, [math]::Round($global:AllADUsers.Count * ($UserPopulationPercentage / 100)))
-    $TargetUsers = $global:AllADUsers | Get-Random -Count $SubsetCount
-    Write-Host "[+] Found $($TargetUsers.Count) real AD users to populate home directories for." -ForegroundColor Green
-} else {
-    $ForceLocalMode = $true
-}
-
 if ($ForceLocalMode) {
-    if ($global:EmployeeMaster.Count -gt 0) {
-        # Draw from the master record so a local run exercises the real
-        # tenure, salary and department data instead of inventing people.
-        $sampleCount = [Math]::Min($global:EmployeeMaster.Count, 50)
-        foreach ($emp in ($global:EmployeeMaster | Get-Random -Count $sampleCount)) {
-            $TargetUsers += [PSCustomObject]@{
-                SamAccountName = $emp.SamAccountName
-                GivenName      = $emp.FirstName
-                Surname        = $emp.LastName
-                Name           = $emp.DisplayName
-                Department     = $emp.DeptCode
-                Title          = $emp.Title
-                EmailAddress   = $emp.WorkEmail
-                Manager        = $null
-            }
-        }
-        Write-Host "[+] Using $sampleCount people from the employee master record." -ForegroundColor Green
-    } else {
-        for ($i=0; $i -lt 50; $i++) {
-            $TargetUsers += Get-FakeUser
-        }
-        Write-Host "[+] Generated 50 local dummy users for file share population." -ForegroundColor Yellow
+    # -ForceLocalMode: draw from the master record so a local run exercises
+    # the real tenure, salary and department data.
+    $sampleCount = [Math]::Min($global:EmployeeMaster.Count, 50)
+    foreach ($emp in ($global:EmployeeMaster | Get-Random -Count $sampleCount)) {
+        $TargetUsers += ConvertTo-PersonObj -MasterRow $emp
     }
+    Write-Host "[+] -ForceLocalMode: using $sampleCount people from the employee master record." -ForegroundColor Green
+} else {
+    $SubsetCount = [math]::Max(1, [math]::Round($global:AllADUsers.Count * ($UserPopulationPercentage / 100)))
+    foreach ($adUser in ($global:AllADUsers | Get-Random -Count $SubsetCount)) {
+        $TargetUsers += ConvertTo-PersonObj -ADUser $adUser
+    }
+    Write-Host "[+] Found $($TargetUsers.Count) real AD users to populate home directories for." -ForegroundColor Green
 }
 
 $progress = 0
@@ -3338,16 +3365,15 @@ foreach ($User in $TargetUsers) {
     # Nothing in someone's home folder can predate the day they were hired.
     # Tenure also sets how far back their files spread: a twenty-year veteran
     # has two decades of clutter, a new starter has a fortnight of it.
-    $empRec    = $global:EmployeeBySam[$User.SamAccountName]
-    $hiredOn   = [datetime]::MinValue
-    $spreadDays = 400
-    if ($empRec -and $empRec.HireDate) {
-        try {
-            $hiredOn = [datetime]$empRec.HireDate
-            $tenureDays = [int]([math]::Max(14, ($global:DocNow - $hiredOn).TotalDays))
-            $spreadDays = [math]::Min($tenureDays, 2200)
-        } catch { }
+    $empRec    = Resolve-EmployeeRecord -User $User
+    if (-not $empRec.HireDate) { Stop-BadFS "Master record for '$($User.SamAccountName)' in '$MasterCsvPath' has no HireDate." }
+    try {
+        $hiredOn = [datetime]$empRec.HireDate
+    } catch {
+        Stop-BadFS "Master record for '$($User.SamAccountName)' in '$MasterCsvPath' has an unparseable HireDate '$($empRec.HireDate)': $($_.Exception.Message)"
     }
+    $tenureDays = [int]([math]::Max(14, ($global:DocNow - $hiredOn).TotalDays))
+    $spreadDays = [math]::Min($tenureDays, 2200)
     Register-FolderTimeline -FolderPath $UserDirPath -SpanDays $spreadDays -MaxAgeDays 4000 -NotBefore $hiredOn
     if (-not $script:_bbHireByPath) { $script:_bbHireByPath = @{} }
     $script:_bbHireByPath[$UserDirPath] = $hiredOn
@@ -3358,36 +3384,30 @@ foreach ($User in $TargetUsers) {
     # ScriptPath is relative to NETLOGON share (logon.bat)
     $homeUNC     = "\\$env:COMPUTERNAME\$ShareName\Users\$($User.SamAccountName)"
     $profileUNC  = "$homeUNC\Profile"
-    try {
-        Set-ADUser -Identity $User.SamAccountName `
-            -HomeDirectory $homeUNC `
-            -HomeDrive     'H:' `
-            -ProfilePath   $profileUNC `
-            -ScriptPath    'logon.bat' `
-            -ErrorAction Stop
-    } catch {
-        Write-Verbose "Could not set home/profile/logon attrs for $($User.SamAccountName): $_"
+    if (-not $ForceLocalMode) {
+        try {
+            Set-ADUser -Identity $User.SamAccountName `
+                -HomeDirectory $homeUNC `
+                -HomeDrive     'H:' `
+                -ProfilePath   $profileUNC `
+                -ScriptPath    'logon.bat' `
+                -ErrorAction Stop
+        } catch {
+            Stop-BadFS "Set-ADUser -Identity '$($User.SamAccountName)' (HomeDirectory '$homeUNC', HomeDrive H:, ProfilePath '$profileUNC', ScriptPath logon.bat) failed: $($_.Exception.Message)"
+        }
     }
 
-    $UserObj = @{
-        GivenName = $User.GivenName
-        Surname = $User.Surname
-        Name = $User.Name
-        SamAccountName = $User.SamAccountName
-        Department = if ($User.Department) { $User.Department } else { $global:DepartmentContexts.Keys | Get-Random }
-        Title = if ($User.Title) { $User.Title } else { Get-TitleForDept -DeptAcronym $User.Department }
-        EmailAddress = if ($User.EmailAddress) { $User.EmailAddress } else { "$($User.SamAccountName)@corp.local" }
-        Manager = $User.Manager
-    }
+    # $User is already a complete person hashtable (ConvertTo-PersonObj).
+    $UserObj = $User
     
     # Guarantee at least one resume per user in their home dir
     $ResumePath = Join-Path $UserDirPath "My_Resume_Updated.md"
-    $DeptFull = if ($global:DepartmentContexts[$UserObj.Department]) { $global:DepartmentContexts[$UserObj.Department].FullName } else { $UserObj.Department }
+    $DeptFull = (Get-DeptContext -DeptAcronym $UserObj.DeptCode).FullName
     Write-GeneratedFile -FilePath $ResumePath -Content (New-ResumeContent -User $UserObj -DeptFullName $DeptFull)
 
     $NumFiles = Get-Random -Minimum 2 -Maximum $MaxFilesPerFolder
     for ($i=0; $i -lt $NumFiles; $i++) {
-        New-DynamicFile -FolderPath $UserDirPath -DepartmentAcronym $UserObj.Department -UserObj $UserObj
+        New-DynamicFile -FolderPath $UserDirPath -DepartmentAcronym $UserObj.DeptCode -UserObj $UserObj
     }
 }
 Write-Progress -Activity "Creating User Home Directories and Data" -Completed
@@ -3419,7 +3439,7 @@ foreach ($proj in $global:CrossDeptProjects) {
     $readme += "PARTICIPATING DEPARTMENTS"
     $readme += "-" * 70
     foreach ($d in $proj.Depts) {
-        $dn = if ($global:DepartmentContexts.ContainsKey($d)) { $global:DepartmentContexts[$d].FullName } else { $d }
+        $dn = (Get-DeptContext -DeptAcronym $d).FullName
         $readme += ("  {0,-6}{1}" -f $d, $dn)
     }
     $readme += ""
@@ -3467,7 +3487,10 @@ for ($m = 0; $m -lt $memoCount; $m++) {
         if ($hired -ne [datetime]::MinValue -and $hired -gt $stamp.Created) { continue }
         $eligible.Add($t)
     }
-    if ($eligible.Count -eq 0) { continue }
+    if ($eligible.Count -eq 0) {
+        Write-Host "    [=] Memo '$subject' dated $(Format-DocDate $stamp.Created) has no eligible target folder (all owners hired later) - not distributed." -ForegroundColor Gray
+        continue
+    }
 
     $spreadCount = [Math]::Min($eligible.Count, (Get-Random -Minimum 8 -Maximum 25))
     $spread = @($eligible | Get-Random -Count $spreadCount)
@@ -3481,75 +3504,102 @@ Complete-FileWritePipeline
 # Set-Wallpaper.ps1 composites user info (name, domain, IP, computer) onto
 # Background.png using System.Drawing and sets it as the user's wallpaper.
 # Both files are world-readable from \\DOMAIN\NETLOGON - intentional for the lab.
-$netlogonPath = "$env:SystemRoot\SYSVOL\sysvol\$((Get-ADDomain).DNSRoot)\scripts"
+if ($ForceLocalMode) {
+    Write-Host "[=] -ForceLocalMode: NETLOGON logon scripts and AD ScriptPath are NOT deployed (no AD)." -ForegroundColor Yellow
+} else {
+try {
+    $dnsRoot = (Get-ADDomain -ErrorAction Stop).DNSRoot
+} catch {
+    Stop-BadFS "Get-ADDomain failed while locating NETLOGON: $($_.Exception.Message)"
+}
+$netlogonPath = "$env:SystemRoot\SYSVOL\sysvol\$dnsRoot\scripts"
 $bgSrc = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\Background.png"
 # Normalise to an absolute path regardless of how PSScriptRoot resolves
 $bgSrc = [System.IO.Path]::GetFullPath($bgSrc)
 
-if (Test-Path $netlogonPath) {
+if (-not (Test-Path -LiteralPath $netlogonPath -PathType Container)) {
+    Stop-BadFS "NETLOGON scripts path not found at '$netlogonPath' - this must run on a domain controller (SYSVOL\sysvol\<domain>\scripts)."
+}
+if (-not (Test-Path -LiteralPath $bgSrc -PathType Leaf)) {
+    Stop-BadFS "Wallpaper source image not found at '$bgSrc' (BadderBlood\AD_Data\Background.png)."
+}
 
     # Copy background image into NETLOGON so the wallpaper script can reach it via UNC
     $bgNetlogon = Join-Path $netlogonPath 'Background.png'
-    if ((Test-Path $bgSrc) -and -not (Test-Path $bgNetlogon)) {
-        Copy-Item -Path $bgSrc -Destination $bgNetlogon -Force
+    if (Test-Path -LiteralPath $bgNetlogon) {
+        Write-Host "[=] Background.png already in NETLOGON ($bgNetlogon) - not overwritten." -ForegroundColor Gray
+    } else {
+        Copy-Item -LiteralPath $bgSrc -Destination $bgNetlogon -Force -ErrorAction Stop
         Write-Host "[+] Background.png copied to NETLOGON" -ForegroundColor Green
     }
 
     # Set-Wallpaper.ps1 - composites live session info onto the base image
     $wallpaperPs1 = Join-Path $netlogonPath 'Set-Wallpaper.ps1'
-    if (-not (Test-Path $wallpaperPs1)) {
+    if (Test-Path -LiteralPath $wallpaperPs1) {
+        Write-Host "[=] Set-Wallpaper.ps1 already in NETLOGON ($wallpaperPs1) - not overwritten, ACL not re-applied." -ForegroundColor Gray
+    } else {
         Set-Content -Path $wallpaperPs1 -Encoding UTF8 -Value @'
 # Set-Wallpaper.ps1 - deployed via BadderBlood/BadFS
 # Runs at logon (called from logon.bat). Composites session info onto the
 # corporate wallpaper and sets it as the current user's desktop background.
 # System.Drawing renders text directly onto a copy of Background.png.
 
-Add-Type -AssemblyName System.Drawing
+# No fallbacks: any failure is written in full to the log below and the script
+# exits 1. Logon scripts run hidden, so the log is where failures are visible.
+$ErrorActionPreference = 'Stop'
+$outDir  = "$env:APPDATA\Microsoft\Wallpaper"
+$outFile = "$outDir\desktop.bmp"
+$logFile = "$outDir\Set-Wallpaper.log"
+New-Item -Path $outDir -ItemType Directory -Force | Out-Null
 
-# prefer LOGONSERVER but fall back to local machine name if unset (e.g. on a DC logon)
-# LOGONSERVER is normally a UNC (\\DCNAME), so strip any leading backslashes
-$logonSrv = if ($env:LOGONSERVER) { $env:LOGONSERVER.TrimStart('\') } else { $env:COMPUTERNAME }
-$netlogon  = "\\$logonSrv\NETLOGON"
-$bgSource  = "$netlogon\Background.png"
-$outDir    = "$env:APPDATA\Microsoft\Wallpaper"
-$outFile   = "$outDir\desktop.bmp"
-
-if (-not (Test-Path $outDir)) { New-Item -Path $outDir -ItemType Directory -Force | Out-Null }
-if (-not (Test-Path $bgSource)) { exit 0 }
+function Fail([string]$Message) {
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') ERROR [$env:COMPUTERNAME\$env:USERNAME] $Message"
+    Add-Content -Path $logFile -Value $line
+    [Console]::Error.WriteLine($line)
+    exit 1
+}
 
 try {
+    Add-Type -AssemblyName System.Drawing
+
+    # LOGONSERVER is the DC that authenticated this logon (\\DCNAME). It is required.
+    if (-not $env:LOGONSERVER) { Fail "LOGONSERVER is not set, so the NETLOGON share cannot be located." }
+    $logonSrv = $env:LOGONSERVER.TrimStart('\')
+    $netlogon = "\\$logonSrv\NETLOGON"
+    $bgSource = "$netlogon\Background.png"
+    if (-not (Test-Path $bgSource)) { Fail "Base wallpaper '$bgSource' not found." }
+
     # Collect session info
     $username   = $env:USERNAME
     $domain     = $env:USERDOMAIN
     $computer   = $env:COMPUTERNAME
     $dnsDomain  = $env:USERDNSDOMAIN
-    $ipAddrs    = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+    $ipAddrs    = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
                    Where-Object { $_.InterfaceAlias -notmatch 'Loopback' } |
                    Select-Object -ExpandProperty IPAddress) -join ', '
-    if (-not $ipAddrs) { $ipAddrs = (ipconfig | Select-String 'IPv4' | ForEach-Object { ($_ -split ':')[1].Trim() }) -join ', ' }
+    if (-not $ipAddrs) { Fail "Get-NetIPAddress returned no non-loopback IPv4 address." }
 
     $displayName = $username
     $title       = ''
     $dept        = ''
-    # Bind directly to the DC via ADSI using the logon server name - far more
-    # reliable than serverless DirectorySearcher during early logon.
-    try {
-        $root = [ADSI]"LDAP://$logonSrv/RootDSE"
-        $base = $root.defaultNamingContext
-        $searcher = New-Object DirectoryServices.DirectorySearcher(
-            [ADSI]"LDAP://$logonSrv/$base",
-            "(&(objectClass=user)(sAMAccountName=$username))",
-            @('displayName','title','department'),
-            [System.DirectoryServices.SearchScope]::Subtree
-        )
-        $result = $searcher.FindOne()
-        if ($result) {
-            $p = $result.Properties
-            if ($p['displayName'])  { $displayName = $p['displayName'][0] }
-            if ($p['title'])        { $title       = $p['title'][0] }
-            if ($p['department'])   { $dept        = $p['department'][0] }
-        }
-    } catch {}
+    # Look the user up on the authenticating DC. A failed lookup or a missing account
+    # is an error. displayName/title/department are optional attributes (built-in
+    # accounts such as Administrator have none), so absent ones are simply not shown.
+    $root = [ADSI]"LDAP://$logonSrv/RootDSE"
+    $base = $root.defaultNamingContext
+    if (-not $base) { Fail "Could not read defaultNamingContext from LDAP://$logonSrv/RootDSE." }
+    $searcher = New-Object DirectoryServices.DirectorySearcher(
+        [ADSI]"LDAP://$logonSrv/$base",
+        "(&(objectClass=user)(sAMAccountName=$username))",
+        @('displayName','title','department'),
+        [System.DirectoryServices.SearchScope]::Subtree
+    )
+    $result = $searcher.FindOne()
+    if (-not $result) { Fail "No user '$username' found in '$base' on $logonSrv." }
+    $p = $result.Properties
+    if ($p['displayName'])  { $displayName = $p['displayName'][0] }
+    if ($p['title'])        { $title       = $p['title'][0] }
+    if ($p['department'])   { $dept        = $p['department'][0] }
 
     $lines = @(
         "User:        $displayName ($username)"
@@ -3611,10 +3661,12 @@ public class Wallpaper {
     public static extern int SystemParametersInfo(int uAction, int uParam, string lpvParam, int fuWinIni);
 }
 "@
-    [Wallpaper]::SystemParametersInfo(20, 0, $outFile, 3) | Out-Null
+    if ([Wallpaper]::SystemParametersInfo(20, 0, $outFile, 3) -eq 0) {
+        Fail "SystemParametersInfo(SPI_SETDESKWALLPAPER) returned 0 for '$outFile'."
+    }
 
 } catch {
-    # Silently fail - don't disrupt logon
+    Fail "Set-Wallpaper failed: $($_.Exception.Message) (at line $($_.InvocationInfo.ScriptLineNumber))"
 }
 '@
         Write-Host "[+] Set-Wallpaper.ps1 deployed to NETLOGON" -ForegroundColor Green
@@ -3631,7 +3683,7 @@ public class Wallpaper {
             Set-Acl -Path $wallpaperPs1 -AclObject $wpAcl
             Write-Host "[!] Domain Users granted Modify on Set-Wallpaper.ps1 (intentional misconfiguration)" -ForegroundColor Yellow
         } catch {
-            Write-Verbose "Could not set ACL on Set-Wallpaper.ps1: $_"
+            Stop-BadFS "Granting 'Domain Users' Modify on '$wallpaperPs1' failed: $($_.Exception.Message)"
         }
     }
 
@@ -3639,15 +3691,29 @@ public class Wallpaper {
     $logonBat = Join-Path $netlogonPath 'logon.bat'
     $logonContent = @'
 @echo off
-:: ensure we have a server name; some sessions (notably local DC logons)
-:: may not set LOGONSERVER, so fall back to COMPUTERNAME.
-set "LOGONSRV=%LOGONSERVER%"
-if "%LOGONSRV%"=="" set "LOGONSRV=%COMPUTERNAME%"
-:: strip leading \\ if present (LOGONSERVER comes in as \\\NAME)
-if "%LOGONSRV:~0,2%"=="\\" set "LOGONSRV=%LOGONSRV:~2%"
+:: No fallbacks: every failure is appended to %LOCALAPPDATA%\BadderBlood\logon.log
+:: with the exact command and exit code, and the script exits non-zero.
+set "LOGDIR=%LOCALAPPDATA%\BadderBlood"
+if not exist "%LOGDIR%" mkdir "%LOGDIR%"
+set "LOG=%LOGDIR%\logon.log"
 
-net use H: \\\%LOGONSRV%\CorpData\Users\%USERNAME% /persistent:yes >nul 2>&1
-powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\\%LOGONSRV%\NETLOGON\Set-Wallpaper.ps1" >nul 2>&1
+:: LOGONSERVER (\\DCNAME) is the DC that authenticated this logon. It is required.
+if "%LOGONSERVER%"=="" (
+    echo %DATE% %TIME% ERROR LOGONSERVER is not set - cannot locate NETLOGON or CorpData.>>"%LOG%"
+    exit /b 1
+)
+set "LOGONSRV=%LOGONSERVER:~2%"
+
+net use H: \\%LOGONSRV%\CorpData\Users\%USERNAME% /persistent:yes >>"%LOG%" 2>&1
+if errorlevel 1 (
+    echo %DATE% %TIME% ERROR net use H: \\%LOGONSRV%\CorpData\Users\%USERNAME% failed with exit code %ERRORLEVEL%.>>"%LOG%"
+    exit /b 1
+)
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\\%LOGONSRV%\NETLOGON\Set-Wallpaper.ps1" >>"%LOG%" 2>&1
+if errorlevel 1 (
+    echo %DATE% %TIME% ERROR Set-Wallpaper.ps1 failed with exit code %ERRORLEVEL% - see %APPDATA%\Microsoft\Wallpaper\Set-Wallpaper.log.>>"%LOG%"
+    exit /b 1
+)
 '@
     Set-Content -Path $logonBat -Value $logonContent -Encoding ASCII
     Write-Host "[+] logon.bat deployed to NETLOGON" -ForegroundColor Green
@@ -3659,12 +3725,9 @@ powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "\\%LOGO
             Set-ADUser -Identity $builtIn -ScriptPath 'logon.bat' -ErrorAction Stop
             Write-Host "[+] ScriptPath set on $builtIn" -ForegroundColor Green
         } catch {
-            Write-Verbose "Could not set ScriptPath on ${builtIn}: $_"
+            Stop-BadFS "Set-ADUser -Identity '$builtIn' -ScriptPath logon.bat failed: $($_.Exception.Message)"
         }
     }
-
-} else {
-    Write-Warning "NETLOGON scripts path not found at '$netlogonPath' - logon scripts not deployed"
 }
 
 Write-Host "==========================================================================" -ForegroundColor Green

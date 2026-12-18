@@ -4,6 +4,7 @@ BadderBlood is designed to be an improvement on BadBlood by Secframe. BadBlood r
 
 BadderBlood distinguishes itself in another key area: it adds heavily misconfigured GPOs and services all set up in a realistic manner. Nothing fancy, but it rounds out a terrible domain configuration.
 
+
 ## What's in the box
 
 | Folder | Purpose |
@@ -15,6 +16,7 @@ BadderBlood distinguishes itself in another key area: it adds heavily misconfigu
 
 See [info_on_structure.md](info_on_structure.md) for statistical misconfiguration numbers and `Invoke-BadderBlood.ps1` for syntax (changing user/group/computer counts, drift %, etc.).
 
+
 ## Why every account shares a creation date
 
 Springfield Box Factory has been making boxes since **1944**. Only the paperwork goes back to
@@ -24,6 +26,7 @@ instability required the whole forest to be rebuilt.
 
 `whenCreated` is `systemOnly` in the AD schema and cannot be backdated, so the real hire date lives
 in `C:\content\employee_master.csv` and in `msDS-cloudExtensionAttribute1` on each account.
+
 
 ## Acknowledgments
 
@@ -38,6 +41,7 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 4. ```Set-MpPreference -DisableRealtimeMonitoring $true```
 5. ```Install-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools```
 6. ```Install-AdcsCertificationAuthority -CAType EnterpriseRootCA -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" -KeyLength 2048 -HashAlgorithmName SHA256 -Force```
+    - Then install the DSInternals module, which the SID History attack requires (Invoke-BadderBlood stops if it's missing): ```Install-PackageProvider -Name NuGet -Force; Install-Module DSInternals -Force```
 7. Download this repo and copy its contents to the root of the C drive, so you end up with ```C:\BadderBlood```, ```C:\content```, ```C:\ADServices```, and ```C:\Simulator```
 8. Run ```Get-ChildItem -Path C:\BadderBlood, C:\content, C:\ADServices, C:\Simulator -Recurse | Unblock-File```
 9. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
@@ -53,7 +57,8 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 13. Once that is set up, install hMailServer. **Do not script this download** - hmailserver.com sits behind a Cloudflare JS challenge, so `Invoke-WebRequest` and `curl` receive an HTML challenge page saved as an `.exe` rather than the installer, which then fails to run with no useful error. Download it in a browser, or pull a release directly from GitHub, which has no challenge:
     - Browser: https://www.hmailserver.com/download
     - Scriptable: https://github.com/hmailserver/hmailserver/releases
-14. Once hmailserver is setup, run ```powershell.exe -ExecutionPolicy Bypass -File C:\Simulator\Invoke-ContinuousActivitySimulator.ps1 -HMailAdminPassword "MyP@ssw0rd123!" -LabSubnet "10.0.2.0/24"```
+    - When the installer asks for the administrator password, enter `MyP@ssw0rd123!`. The simulator scripts have it hardcoded and stop with an error if it doesn't match.
+14. Once hmailserver is setup, run ```powershell.exe -ExecutionPolicy Bypass -File C:\Simulator\Invoke-ContinuousActivitySimulator.ps1 -LabSubnet "10.0.2.0/24"```
 
 
 ## Installation on QEMU
@@ -80,20 +85,6 @@ If you want to nuke AD:
 2. ```Restart-Computer -Force```
 3. ```Install-ADDSForest -DomainName "spboxfactory.com" -Force```
 4. Start from Step 9
-
-
-## User Account Number Math
-
-| Percentile | Accounts Required |
-| :--- | :--- |
-| 50% (median) | 787 |
-| X% (mean) | 818 |
-| 75% | 912 |
-| 90% | 1,056 |
-| 95% | 1,163 |
-| 99% | 1,401 |
-| Y% (default) | 1,200 |
-| Maximum seen (50,000 trials) | 2,575 |
 
 
 ## License

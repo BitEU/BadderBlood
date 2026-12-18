@@ -41,8 +41,11 @@ function Invoke-AKADIDNSAudit {
     try {
         Set-Location AD:
         foreach ($dnsDN in @($dnsZoneDN, "CN=MicrosoftDNS,DC=DomainDnsZones,$DomainDN")) {
-            $dnsAcl = Get-Acl "AD:\$dnsDN" -ErrorAction SilentlyContinue
-            if (-not $dnsAcl) { continue }
+            try {
+                $dnsAcl = Get-Acl "AD:\$dnsDN" -ErrorAction Stop
+            } catch {
+                throw "ADIDNS audit: failed to read ACL on 'AD:\$dnsDN' (expected AD-integrated zone in DomainDnsZones): $($_.Exception.Message)"
+            }
 
             foreach ($ace in $dnsAcl.Access) {
                 if ($ace.AccessControlType -eq "Allow" -and
@@ -65,7 +68,9 @@ function Invoke-AKADIDNSAudit {
                 }
             }
         }
-    } catch {}
+    } catch {
+        throw "ADIDNS zone ACL audit failed: $($_.Exception.Message)"
+    }
 
     # Detect stale DNS records pointing to non-routable IPs
     try {
@@ -86,7 +91,9 @@ function Invoke-AKADIDNSAudit {
                     -ObjectDN $record.DistinguishedName))
             }
         }
-    } catch {}
+    } catch {
+        throw "ADIDNS stale record audit: querying dnsNode objects under '$dnsZoneDN' failed: $($_.Exception.Message)"
+    }
 
     $Findings
 }

@@ -17,6 +17,17 @@
 
     Scans a random sample by default because a full share is tens of thousands
     of files; pass -Full to check all of them.
+
+    This is a LIVE test. If it cannot reach what it tests - the AD_Data CSVs,
+    Active Directory, or the share - it FAILS (exit 1); it never passes by
+    skipping. -SkipAD is the only explicit opt-out (it also disables the
+    "person exists in AD" check).
+.PARAMETER DataDir
+    Folder holding jobtitles.csv and AD_Departments.csv. Defaults to the
+    deployed location; pass the repo's BadderBlood\AD_Data explicitly when
+    running elsewhere. There is no automatic substitute.
+.PARAMETER SharePath
+    Root of the generated file shares to scan. Must exist.
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tests\Test-DeployedRealism.ps1
 .EXAMPLE
@@ -32,14 +43,24 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# Fall back to the repo copy of the CSVs when not running on the deployed box
-if (-not (Test-Path $DataDir)) {
-    $DataDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'BadderBlood\AD_Data'
+function Stop-Test([string]$Message) {
+    Write-Host "FAIL: $Message" -ForegroundColor Red
+    exit 1
 }
-if (-not (Test-Path $DataDir)) { throw "Cannot find AD_Data at $DataDir" }
 
-$titles = @(Import-Csv (Join-Path $DataDir 'jobtitles.csv'))
-$depts  = @(Import-Csv (Join-Path $DataDir 'AD_Departments.csv'))
+# The data source is whatever -DataDir says - no substitute location.
+$jobTitlesCsv = Join-Path $DataDir 'jobtitles.csv'
+$deptsCsv     = Join-Path $DataDir 'AD_Departments.csv'
+foreach ($csv in @($jobTitlesCsv, $deptsCsv)) {
+    if (-not (Test-Path -LiteralPath $csv -PathType Leaf)) {
+        Stop-Test "'$csv' not found. -DataDir is '$DataDir'; on a machine other than the deployed DC pass -DataDir <repo>\BadderBlood\AD_Data."
+    }
+}
+
+$titles = @(Import-Csv -LiteralPath $jobTitlesCsv)
+$depts  = @(Import-Csv -LiteralPath $deptsCsv)
+if ($titles.Count -eq 0) { Stop-Test "'$jobTitlesCsv' has no rows." }
+if ($depts.Count -eq 0)  { Stop-Test "'$deptsCsv' has no rows." }
 
 $validTitle = @{}
 foreach ($t in $titles) { $validTitle[$t.Title] = $true }
@@ -57,10 +78,19 @@ $stats    = [ordered]@{ ADUsers = 0; Files = 0; TitleRefs = 0; PeopleRefs = 0; G
 # 1. AD users: titles and departments must come from the CSVs
 # ---------------------------------------------------------------------------
 $adNames = @{}
-if (-not $SkipAD) {
+if ($SkipAD) {
+    Write-Host "AD checks SKIPPED (-SkipAD): AD user titles/departments and people named in documents are NOT verified." -ForegroundColor Yellow
+} else {
     try {
         Import-Module ActiveDirectory -ErrorAction Stop
-        $users = @(Get-ADUser -Filter { Enabled -eq $true } -Properties Title, Department, DisplayName)
+        $users = @(Get-ADUser -Filter { Enabled -eq $true } -Properties Title, Department, DisplayName -ErrorAction Stop)
+    } catch {
+        Stop-Test "Active Directory is not reachable ($($_.Exception.Message)). This test must run on the built DC; pass -SkipAD only to deliberately skip the AD checks."
+    }
+    if ($users.Count -eq 0) {
+        Stop-Test "Get-ADUser returned 0 enabled users - BadderBlood has not populated this domain."
+    }
+    & {
         $stats.ADUsers = $users.Count
         foreach ($u in $users) {
             if ($u.Name)        { $adNames[$u.Name] = $true }
@@ -73,24 +103,28 @@ if (-not $SkipAD) {
             }
         }
         Write-Host "Checked $($users.Count) enabled AD users"
-    } catch {
-        Write-Warning "Active Directory not available ($($_.Exception.Message)). Skipping AD checks."
-        $SkipAD = $true
     }
 }
 
 # ---------------------------------------------------------------------------
 # 2. Generated documents: every title and every person named must exist
 # ---------------------------------------------------------------------------
-if (Test-Path $SharePath) {
-    $textFiles = @(Get-ChildItem -Path $SharePath -Recurse -File -Include *.txt, *.md, *.csv -ErrorAction SilentlyContinue)
+if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
+    Stop-Test "Share path '$SharePath' not found. Run this on the built file server/DC, or pass -SharePath to the generated shares."
+}
+& {
+    $textFiles = @(Get-ChildItem -Path $SharePath -Recurse -File -Include *.txt, *.md, *.csv -ErrorAction Stop)
+    if ($textFiles.Count -eq 0) {
+        Stop-Test "No .txt/.md/.csv files under '$SharePath' - content generation did not run or wrote elsewhere."
+    }
     if (-not $Full -and $textFiles.Count -gt $SampleSize) {
         $textFiles = $textFiles | Get-Random -Count $SampleSize
     }
     $stats.Files = $textFiles.Count
 
     foreach ($f in $textFiles) {
-        $content = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction SilentlyContinue
+        $content = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop
+        # An empty file names nothing; that is a result, not a read failure.
         if (-not $content) { continue }
 
         foreach ($m in [regex]::Matches($content, '(?m)^\s*Title:\s*(.+?)\s*$')) {
@@ -114,16 +148,14 @@ if (Test-Path $SharePath) {
         }
     }
     Write-Host "Scanned $($stats.Files) generated documents under $SharePath"
-} else {
-    Write-Warning "Share path $SharePath not found. Skipping document checks."
 }
 
 # ---------------------------------------------------------------------------
 # 3. File metadata must tell a coherent story
 # ---------------------------------------------------------------------------
-if (Test-Path $SharePath) {
+& {
     $now = Get-Date
-    $allFiles = @(Get-ChildItem -Path $SharePath -Recurse -File -ErrorAction SilentlyContinue)
+    $allFiles = @(Get-ChildItem -Path $SharePath -Recurse -File -ErrorAction Stop)
     if (-not $Full -and $allFiles.Count -gt ($SampleSize * 4)) {
         $allFiles = $allFiles | Get-Random -Count ($SampleSize * 4)
     }
@@ -152,8 +184,7 @@ if (Test-Path $SharePath) {
     $textForHash = @($allFiles | Where-Object { $_.Extension -in '.txt', '.md' -and $_.Length -gt 0 -and $_.Length -lt 512KB })
     $byHash = @{}
     foreach ($f in $textForHash) {
-        $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm MD5 -ErrorAction SilentlyContinue).Hash
-        if (-not $h) { continue }
+        $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm MD5 -ErrorAction Stop).Hash
         if (-not $byHash.ContainsKey($h)) { $byHash[$h] = [System.Collections.Generic.List[object]]::new() }
         $byHash[$h].Add($f)
     }

@@ -26,9 +26,11 @@ function Invoke-AKOUStructureAudit {
     $PrivilegedMemberSIDs = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($grpName in $PrivilegedGroups) {
         try {
-            Get-ADGroupMember -Identity $grpName -Recursive -ErrorAction SilentlyContinue |
+            Get-ADGroupMember -Identity $grpName -Recursive -ErrorAction Stop |
                 ForEach-Object { [void]$PrivilegedMemberSIDs.Add($_.SID.Value) }
-        } catch {}
+        } catch {
+            throw "OU structure audit: Get-ADGroupMember '$grpName' -Recursive failed: $($_.Exception.Message)"
+        }
     }
 
     foreach ($user in $BadderBloodUsers) {

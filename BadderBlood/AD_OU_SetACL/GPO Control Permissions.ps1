@@ -15,6 +15,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to link group policies on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to link group policies on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -43,6 +44,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Generate resultant set of policy (Planning) on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Generate resultant set of policy (Planning) on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -71,6 +73,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Generate resultant set of policy (Logging) on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " the permission Generate resultant set of policy (Logging) on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

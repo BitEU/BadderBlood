@@ -16,6 +16,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Printer Queues on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Printer Queues on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -42,6 +43,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Print Queues on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Print Queues on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -65,6 +67,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Print Queues on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Print Queues on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -89,6 +92,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify print queue properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify print queue properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

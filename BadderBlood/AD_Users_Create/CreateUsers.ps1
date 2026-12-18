@@ -104,9 +104,14 @@ function Initialize-BBGeneratorCaches {
     )
     if ($script:_bbNamesCached) { return }
 
-    $script:_bbFamilyNames = @(Get-Content ("$ScriptPath\Names\familynames-usa-top1000.txt"))
-    $script:_bbFemaleNames = @(Get-Content ("$ScriptPath\Names\femalenames-usa-top1000.txt"))
-    $script:_bbMaleNames   = @(Get-Content ("$ScriptPath\Names\malenames-usa-top1000.txt"))
+    $script:_bbFamilyNames = @(Get-Content ("$ScriptPath\Names\familynames-usa-top1000.txt") -ErrorAction Stop)
+    $script:_bbFemaleNames = @(Get-Content ("$ScriptPath\Names\femalenames-usa-top1000.txt") -ErrorAction Stop)
+    $script:_bbMaleNames   = @(Get-Content ("$ScriptPath\Names\malenames-usa-top1000.txt") -ErrorAction Stop)
+    foreach ($pair in @(@('familynames', $script:_bbFamilyNames), @('femalenames', $script:_bbFemaleNames), @('malenames', $script:_bbMaleNames))) {
+        if ($pair[1].Count -eq 0) {
+            throw "Initialize-BBGeneratorCaches: name list '$ScriptPath\Names\$($pair[0])-usa-top1000.txt' is empty."
+        }
+    }
 
     # Box plant headcount: ~42% of the company is on the floor
     # (production + warehouse); corporate functions stay small.
@@ -156,7 +161,10 @@ function Select-BBOffice {
 
     if ((Get-Random -Minimum 1 -Maximum 101) -le 10) {
         $chi = @($OfficeList | Where-Object { $_.City -eq 'Chicago' })
-        if ($chi.Count -gt 0) { return ($chi | Get-Random) }
+        if ($chi.Count -eq 0) {
+            throw "Select-BBOffice: no office with City='Chicago' in the office list (AD_Data\Offices.csv). ~10% of staff are placed at the Chicago plant and need that row."
+        }
+        return ($chi | Get-Random)
     }
 
     $preferred = switch ($DeptCode) {
@@ -168,8 +176,10 @@ function Select-BBOffice {
         default { 'Springfield-HQ' }
     }
     $o = @($OfficeList | Where-Object { $_.Office -eq $preferred })
-    if ($o.Count -gt 0) { return $o[0] }
-    return ($OfficeList | Get-Random)
+    if ($o.Count -eq 0) {
+        throw "Select-BBOffice: office '$preferred' (required for department '$DeptCode') is not in the office list (AD_Data\Offices.csv)."
+    }
+    return $o[0]
 }
 
 function Select-BBTitle {
@@ -198,11 +208,13 @@ function Select-BBTitle {
         }
     }
 
-    if ($eligible.Count -eq 0 -and $script:_bbTitlesByDept.ContainsKey($DeptCode)) {
-        $eligible = @($script:_bbTitlesByDept[$DeptCode] | Where-Object { $_.MaxCount -eq '0' })
+    if (-not $script:_bbTitlesByDept.ContainsKey($DeptCode)) {
+        throw "Select-BBTitle: department '$DeptCode' has no titles in AD_Data\JobTitles.csv (Acronym column)."
     }
-    if ($eligible.Count -eq 0 -and $script:_bbTitlesByDept.ContainsKey($DeptCode)) {
-        $eligible = @($script:_bbTitlesByDept[$DeptCode])
+    if ($eligible.Count -eq 0) {
+        # Uncapped titles are always eligible, so this means the department has
+        # none and every capped title is full. Exceeding a cap is not an option.
+        throw "Select-BBTitle: no eligible title for department '$DeptCode' - it has no uncapped (MaxCount=0) titles in AD_Data\JobTitles.csv and every capped title is at its MaxCount."
     }
 
     $selected = $eligible | Get-Random
@@ -211,6 +223,106 @@ function Select-BBTitle {
         else { $script:_bbLocalTitleCounts[$selected.Title] = 1 }
     }
     return $selected
+}
+
+# =====================================================================
+# ONE PERSON - shared by the random draw and the manager-seat fill
+# =====================================================================
+function New-BBEmployeeName {
+    <#
+      Returns @{ GivenName; Surname; Sam } and reserves the SamAccountName in
+      UsedSams, or $null when the name and its numbered variant both collide.
+    #>
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]]$UsedSams)
+
+    $surname = $script:_bbFamilyNames | Get-Random
+    $givenname = if ((0, 1 | Get-Random) -eq 0) { $script:_bbFemaleNames | Get-Random } else { $script:_bbMaleNames | Get-Random }
+    $givenname = (Get-Culture).TextInfo.ToTitleCase($givenname.Trim().ToLower())
+    $surname   = (Get-Culture).TextInfo.ToTitleCase($surname.Trim().ToLower())
+
+    $sam = $givenname + "_" + $surname
+    if ($sam.Length -gt 20) { $sam = $sam.Substring(0, 20) }
+    if ($UsedSams.Contains($sam)) {
+        $suffix = Get-Random -Minimum 2 -Maximum 99
+        $trim = [math]::Min($sam.Length, 20 - ([string]$suffix).Length)
+        $sam = $sam.Substring(0, $trim) + $suffix
+        if ($UsedSams.Contains($sam)) { return $null }
+    }
+    [void]$UsedSams.Add($sam)
+    return @{ GivenName = $givenname; Surname = $surname; Sam = $sam }
+}
+
+function New-BBEmployeeRecord {
+    <#
+      Builds one full persona record for a person holding TitleRow (a row of
+      AD_Data\JobTitles.csv). Department is the title's Acronym, except that
+      CORP-titled people (CEO and friends) sit in an operating OU (ITS).
+    #>
+    param(
+        [Parameter(Mandatory = $true)][hashtable]$Name,
+        [Parameter(Mandatory = $true)]$TitleRow,
+        [Object[]]$DepartmentList,
+        [Object[]]$OfficeList,
+        [string]$DomainDN,
+        [string]$DomainDnsRoot,
+        [int]$DriftPercent,
+        [datetime]$AsOf
+    )
+
+    $givenname = $Name.GivenName
+    $surname   = $Name.Surname
+    $sam       = $Name.Sam
+    $title     = $TitleRow.Title
+    $level     = [int]$TitleRow.Level
+
+    $deptCode = if ($TitleRow.Acronym -eq 'CORP') { 'ITS' } else { [string]$TitleRow.Acronym }
+    $deptName = $script:_bbDeptMap[$deptCode]
+    if (-not $deptName) {
+        throw "New-BBEmployeeRecord: department code '$deptCode' (title '$title') has no 'Department Name' in AD_Data\AD_Departments.csv."
+    }
+
+    # ---- office ----
+    $office = Select-BBOffice -DeptCode $deptCode -OfficeList $OfficeList
+
+    # ---- OU, with drift ----
+    $targetOU = "OU=$deptCode,OU=People,$DomainDN"
+    if ((Get-Random -Minimum 1 -Maximum 101) -le $DriftPercent) {
+        $driftType = Get-Random -Minimum 1 -Maximum 101
+        if ($driftType -le 40) {
+            $wrongDept = ($DepartmentList | Where-Object { $_.Acronym -ne $deptCode -and $_.Acronym -notin @('TST','CORP') } | Get-Random).Acronym
+            $targetOU = "OU=$wrongDept,OU=People,$DomainDN"
+        } elseif ($driftType -le 60) {
+            $targetOU = "OU=$deptCode,OU=Stage,$DomainDN"
+        } elseif ($driftType -le 80) {
+            $tierChoice = @('Tier 1', 'Tier 2') | Get-Random
+            $subOU = @('ServiceAccounts', 'Groups', 'Devices') | Get-Random
+            $targetOU = "OU=$subOU,OU=$deptCode,OU=$tierChoice,$DomainDN"
+        } else {
+            $targetOU = "OU=Unassociated,OU=People,$DomainDN"
+        }
+    }
+
+    $core = @{
+        SamAccountName    = $sam
+        EmployeeID        = New-EmployeeID
+        FirstName         = $givenname
+        LastName          = $surname
+        DisplayName       = "$givenname $surname"
+        UserPrincipalName = "$sam@$DomainDnsRoot"
+        WorkEmail         = "$sam@$DomainDnsRoot"
+        DeptCode          = $deptCode
+        Department        = $deptName
+        Title             = $title
+        Level             = $level
+        Office            = $office.Office
+        OfficeCity        = $office.City
+        OfficeState       = $office.State
+        WorkPhone         = (New-PhoneNumber -AreaCode $office.AreaCode)
+        TargetOU          = $targetOU
+        EmployeeType      = 'Employee'
+    }
+
+    return (New-EmployeePersona -Core $core -AsOf $AsOf)
 }
 
 # =====================================================================
@@ -239,79 +351,116 @@ function New-EmployeeMasterSet {
 
     Initialize-BBGeneratorCaches -ScriptPath $ScriptPath -DepartmentList $DepartmentList -JobTitleList $JobTitleList
 
+    # The master set is the whole company, so capped-title tallies start at
+    # zero for every build (a second call in the same session must not
+    # inherit the first call's counts).
+    $script:_bbLocalTitleCounts = @{}
+
+    $titleRowByName = @{}
+    foreach ($t in $JobTitleList) { $titleRowByName[$t.Title] = $t }
+
     $records  = [System.Collections.Generic.List[object]]::new($Count)
     $usedSams = [System.Collections.Generic.HashSet[string]]::new()
+    $recordArgs = @{
+        DepartmentList = $DepartmentList
+        OfficeList     = $OfficeList
+        DomainDN       = $DomainDN
+        DomainDnsRoot  = $DomainDnsRoot
+        DriftPercent   = $DriftPercent
+        AsOf           = $AsOf
+    }
 
     for ($i = 0; $i -lt $Count; $i++) {
         # ---- name ----
-        $surname = $script:_bbFamilyNames | Get-Random
-        $givenname = if ((0, 1 | Get-Random) -eq 0) { $script:_bbFemaleNames | Get-Random } else { $script:_bbMaleNames | Get-Random }
-        $givenname = (Get-Culture).TextInfo.ToTitleCase($givenname.Trim().ToLower())
-        $surname   = (Get-Culture).TextInfo.ToTitleCase($surname.Trim().ToLower())
-
-        $sam = $givenname + "_" + $surname
-        if ($sam.Length -gt 20) { $sam = $sam.Substring(0, 20) }
-        if ($usedSams.Contains($sam)) {
-            $suffix = Get-Random -Minimum 2 -Maximum 99
-            $trim = [math]::Min($sam.Length, 20 - ([string]$suffix).Length)
-            $sam = $sam.Substring(0, $trim) + $suffix
-            if ($usedSams.Contains($sam)) { continue }
+        $name = New-BBEmployeeName -UsedSams $usedSams
+        if ($null -eq $name) {
+            Write-Host "    [skip] Generated SamAccountName collided twice - record $i not generated (master set will hold fewer than $Count randomly drawn rows)." -ForegroundColor DarkGray
+            continue
         }
-        [void]$usedSams.Add($sam)
 
         # ---- department and title ----
         $deptCode = $script:_bbWeightedDepts | Get-Random
         $selected = Select-BBTitle -DeptCode $deptCode
-        $title    = $selected.Title
-        $level    = [int]$selected.Level
 
-        # CORP-titled people (CEO and friends) sit in an operating OU
-        if ($selected.Acronym -eq 'CORP') { $deptCode = 'ITS' }
-        $deptName = $script:_bbDeptMap[$deptCode]
+        $records.Add((New-BBEmployeeRecord -Name $name -TitleRow $selected @recordArgs))
+    }
+    $drawnCount = $records.Count
 
-        # ---- office ----
-        $office = Select-BBOffice -DeptCode $deptCode -OfficeList $OfficeList
+    # =================================================================
+    # MANAGER SEATS - every title somebody reports to must be held.
+    # Titles are drawn at random, so e.g. a 'Sales Supervisor' can be drawn
+    # while nobody drew 'Sales Manager'. Each such vacant seat gets a person
+    # of its own (built exactly like everyone else). A new manager can
+    # himself report to a vacant title, so repeat until nothing is vacant.
+    # =================================================================
+    $filledSeats = [System.Collections.Generic.List[string]]::new()
+    $filledTitles = [System.Collections.Generic.HashSet[string]]::new()
+    $pass = 0
+    while ($true) {
+        $pass++
+        if ($pass -gt ($JobTitleList.Count + 1)) {
+            throw "New-EmployeeMasterSet: manager-seat fill did not settle after $($pass - 1) passes over $($JobTitleList.Count) titles - the ReportsTo chain in AD_Data\JobTitles.csv must contain a cycle. Seats filled so far: $($filledSeats -join ', ')"
+        }
 
-        # ---- OU, with drift ----
-        $targetOU = "OU=$deptCode,OU=People,$DomainDN"
-        if ((Get-Random -Minimum 1 -Maximum 101) -le $DriftPercent) {
-            $driftType = Get-Random -Minimum 1 -Maximum 101
-            if ($driftType -le 40) {
-                $wrongDept = ($DepartmentList | Where-Object { $_.Acronym -ne $deptCode -and $_.Acronym -notin @('TST','CORP') } | Get-Random).Acronym
-                $targetOU = "OU=$wrongDept,OU=People,$DomainDN"
-            } elseif ($driftType -le 60) {
-                $targetOU = "OU=$deptCode,OU=Stage,$DomainDN"
-            } elseif ($driftType -le 80) {
-                $tierChoice = @('Tier 1', 'Tier 2') | Get-Random
-                $subOU = @('ServiceAccounts', 'Groups', 'Devices') | Get-Random
-                $targetOU = "OU=$subOU,OU=$deptCode,OU=$tierChoice,$DomainDN"
-            } else {
-                $targetOU = "OU=Unassociated,OU=People,$DomainDN"
+        $held = [System.Collections.Generic.HashSet[string]]::new()
+        foreach ($r in $records) { [void]$held.Add([string]$r.Title) }
+
+        $vacant = [System.Collections.Generic.List[string]]::new()
+        $vacantSeen = [System.Collections.Generic.HashSet[string]]::new()
+        # The full executive team (every level 1-3 title: CEO, C-suite, VPs) is always
+        # seated - a 1200-person company has all of them, and BadIIS's leadership page
+        # requires each one - even when nobody happens to report to a given exec.
+        # 'IT Director' (level 4) is also required: BadIIS's site content is written around that person.
+        foreach ($t in $JobTitleList) {
+            $required = ([int]$t.Level -le 3) -or ([string]$t.Title -eq 'IT Director')
+            if ($required -and -not $held.Contains([string]$t.Title) -and $vacantSeen.Add([string]$t.Title)) {
+                $vacant.Add([string]$t.Title)
             }
         }
-
-        $core = @{
-            SamAccountName    = $sam
-            EmployeeID        = New-EmployeeID
-            FirstName         = $givenname
-            LastName          = $surname
-            DisplayName       = "$givenname $surname"
-            UserPrincipalName = "$sam@$DomainDnsRoot"
-            WorkEmail         = "$sam@$DomainDnsRoot"
-            DeptCode          = $deptCode
-            Department        = $deptName
-            Title             = $title
-            Level             = $level
-            Office            = $office.Office
-            OfficeCity        = $office.City
-            OfficeState       = $office.State
-            WorkPhone         = (New-PhoneNumber -AreaCode $office.AreaCode)
-            TargetOU          = $targetOU
-            EmployeeType      = 'Employee'
+        foreach ($r in $records) {
+            if (-not $script:_bbHierarchyMap.ContainsKey([string]$r.Title)) {
+                throw "New-EmployeeMasterSet: '$($r.SamAccountName)' has title '$($r.Title)', which is not in AD_Data\JobTitles.csv."
+            }
+            $parent = [string]$script:_bbHierarchyMap[[string]$r.Title]
+            if ([string]::IsNullOrEmpty($parent)) { continue }
+            if ($held.Contains($parent)) { continue }
+            if ($vacantSeen.Add($parent)) { $vacant.Add($parent) }
         }
+        if ($vacant.Count -eq 0) { break }
 
-        $records.Add((New-EmployeePersona -Core $core -AsOf $AsOf))
+        foreach ($seat in $vacant) {
+            if (-not $titleRowByName.ContainsKey($seat)) {
+                throw "New-EmployeeMasterSet: title '$seat' is named in the ReportsTo column of AD_Data\JobTitles.csv but has no row of its own, so nobody can be created to fill it."
+            }
+            if (-not $filledTitles.Add($seat)) {
+                throw "New-EmployeeMasterSet: manager seat '$seat' is vacant again after it was already filled once - the fill is broken."
+            }
+            $row = $titleRowByName[$seat]
+            $cap = [int]$row.MaxCount
+            $existing = if ($script:_bbLocalTitleCounts.ContainsKey($seat)) { [int]$script:_bbLocalTitleCounts[$seat] } else { 0 }
+            if ($cap -gt 0 -and $existing -ge $cap) {
+                throw "New-EmployeeMasterSet: manager seat '$seat' has no holder in the master set but its capped-title tally is already $existing (MaxCount $cap) - the tally and the records disagree."
+            }
+
+            $name = New-BBEmployeeName -UsedSams $usedSams
+            if ($null -eq $name) {
+                throw "New-EmployeeMasterSet: could not generate a unique SamAccountName (collided twice) for the person filling vacant manager seat '$seat' ($($row.Acronym)). Re-run the build."
+            }
+            $rec = New-BBEmployeeRecord -Name $name -TitleRow $row @recordArgs
+            $records.Add($rec)
+            if ($cap -gt 0) { $script:_bbLocalTitleCounts[$seat] = $existing + 1 }
+            $filledSeats.Add("$seat ($($rec.DeptCode))")
+        }
     }
+
+    if ($filledSeats.Count -gt 0) {
+        Write-Host "    [master] filled $($filledSeats.Count) vacant manager seats: $($filledSeats -join ', ')" -ForegroundColor DarkGray
+    } else {
+        Write-Host "    [master] filled 0 vacant manager seats (every ReportsTo title was already held)" -ForegroundColor DarkGray
+    }
+    $skippedCount = $Count - $drawnCount
+    $skipText = if ($skippedCount -gt 0) { " - $skippedCount skipped (SamAccountName collisions)" } else { '' }
+    Write-Host "    [master] $Count requested$skipText + $($filledSeats.Count) manager seats = $($records.Count) people" -ForegroundColor DarkGray
 
     # =================================================================
     # SECOND PASS - things that can only be decided once everyone exists
@@ -323,22 +472,21 @@ function New-EmployeeMasterSet {
     }
 
     foreach ($r in $records) {
-        # ---- manager: walk up the title hierarchy until somebody exists ----
-        $current = $r.Title
-        for ($depth = 0; $depth -lt 6; $depth++) {
-            if (-not $script:_bbHierarchyMap.ContainsKey($current)) { break }
-            $parent = $script:_bbHierarchyMap[$current]
-            if ([string]::IsNullOrEmpty($parent)) { break }
+        # ---- manager: a holder of EXACTLY the ReportsTo title ----
+        # No walking up to a more senior title: the seat fill above
+        # guarantees every ReportsTo title is held.
+        $parent = [string]$script:_bbHierarchyMap[[string]$r.Title]
+        if (-not [string]::IsNullOrEmpty($parent)) {
+            $cands = @()
             if ($byTitle.ContainsKey($parent)) {
                 $cands = @($byTitle[$parent] | Where-Object { $_.SamAccountName -ne $r.SamAccountName })
-                if ($cands.Count -gt 0) {
-                    $mgr = $cands | Get-Random
-                    $r.ManagerSam  = $mgr.SamAccountName
-                    $r.ManagerName = $mgr.DisplayName
-                    break
-                }
             }
-            $current = $parent
+            if ($cands.Count -eq 0) {
+                throw "New-EmployeeMasterSet: '$($r.SamAccountName)' ($($r.Title)) reports to '$parent', but nobody else in the master set holds that title. The manager-seat fill should have created one - this is a bug."
+            }
+            $mgr = $cands | Get-Random
+            $r.ManagerSam  = $mgr.SamAccountName
+            $r.ManagerName = $mgr.DisplayName
         }
 
         # ---- professional reference: a coworker who would actually vouch ----
@@ -396,21 +544,30 @@ function New-ADUserFromRecord {
 
     $sam = $Record.SamAccountName
     $safeSam = $sam.Replace("'", "''")
-    if (Get-ADUser -Filter "SamAccountName -eq '$safeSam'" -Server $SetDC) { return }
+    $existingUser = Get-ADUser -Filter "SamAccountName -eq '$safeSam'" -Server $SetDC -ErrorAction Stop
+    if ($existingUser) {
+        Write-Host "    [skip] User '$sam' already exists ($($existingUser.DistinguishedName)) - not created again." -ForegroundColor DarkGray
+        return
+    }
 
-    # The OU was chosen during generation; fall back if it does not exist.
+    # The OU was chosen during generation and is required. CreateOUStructure.ps1
+    # builds every OU the generator can pick; a missing one means that phase failed.
     $targetOU = $Record.TargetOU
+    if ([string]::IsNullOrWhiteSpace($targetOU)) {
+        throw "New-ADUserFromRecord: master record for '$sam' has no TargetOU."
+    }
     $safeTargetDn = $targetOU.Replace("'", "''")
-    if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safeTargetDn'" -Server $SetDC)) {
-        $targetOU = "OU=People,$DomainDN"
-        $safePeopleDn = $targetOU.Replace("'", "''")
-        if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safePeopleDn'" -Server $SetDC)) {
-            $targetOU = $DomainDN
-        }
+    if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safeTargetDn'" -Server $SetDC -ErrorAction Stop)) {
+        throw "New-ADUserFromRecord: target OU '$targetOU' for user '$sam' does not exist on $SetDC. It should have been created by AD_OU_CreateStructure\CreateOUStructure.ps1 (department OUs come from AD_OU_CreateStructure\3lettercodes.csv)."
     }
 
     $office = $null
-    if ($OfficeList) { $office = $OfficeList | Where-Object { $_.Office -eq $Record.Office } | Select-Object -First 1 }
+    if ($OfficeList) {
+        $office = $OfficeList | Where-Object { $_.Office -eq $Record.Office } | Select-Object -First 1
+        if (-not $office) {
+            throw "New-ADUserFromRecord: office '$($Record.Office)' on the master record for '$sam' is not in the office list (AD_Data\Offices.csv)."
+        }
+    }
 
     $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
 
@@ -478,15 +635,11 @@ function New-ADUserFromRecord {
         }
         $splat.OfficePhone = $Record.WorkPhone
         if (-not $splat.Description) { $splat.Remove('Description') }   # no description at all, not ""
-        New-ADUser @splat
+        New-ADUser @splat -ErrorAction Stop
     } catch {
-        try {
-            New-ADUser -Server $SetDC -Name $sam -DisplayName $Record.DisplayName `
-                -GivenName $Record.FirstName -Surname $Record.LastName -SamAccountName $sam `
-                -Description $description -Department $Record.Department -Title $Record.Title `
-                -Enabled $true -Path $targetOU `
-                -AccountPassword (ConvertTo-SecureString $plainPassword -AsPlainText -Force)
-        } catch { return }
+        # One attempt, all attributes. A failure stops the build - a retry with
+        # fewer attributes used to produce untagged accounts and hide the error.
+        throw "New-ADUserFromRecord: New-ADUser failed for '$sam' (Path='$targetOU', Title='$($Record.Title)', Department='$($Record.Department)', tag msDS-cloudExtensionAttribute3='BadderBlood') on ${SetDC}: $($_.Exception.Message)"
     }
 
     # UPN, home folder (H:), roaming profile and logon script. BadFS creates
@@ -497,9 +650,9 @@ function New-ADUserFromRecord {
         Set-ADUser -Identity $sam -UserPrincipalName $upn `
             -HomeDirectory $homeUNC -HomeDrive 'H:' `
             -ProfilePath "$homeUNC\Profile" `
-            -ScriptPath 'logon.bat' -Server $SetDC
+            -ScriptPath 'logon.bat' -Server $SetDC -ErrorAction Stop
     } catch {
-        try { Set-ADUser -Identity $sam -UserPrincipalName $upn -Server $SetDC } catch {}
+        throw "New-ADUserFromRecord: Set-ADUser failed for '$sam' (UPN='$upn', HomeDirectory='$homeUNC', HomeDrive=H:, ProfilePath='$homeUNC\Profile', ScriptPath=logon.bat) on ${SetDC}: $($_.Exception.Message)"
     }
 
     Initialize-BBPasswordExportBuffer -BasePath (Split-Path (Split-Path $PSScriptRoot -Parent))
@@ -523,7 +676,9 @@ function Set-ADManagersFromRecords {
             $mgr = Get-ADUser -Identity $r.ManagerSam -Server $SetDC -ErrorAction Stop
             Set-ADUser -Identity $r.SamAccountName -Manager $mgr.DistinguishedName -Server $SetDC -ErrorAction Stop
             $linked++
-        } catch { }
+        } catch {
+            throw "Set-ADManagersFromRecords: linking '$($r.SamAccountName)' to manager '$($r.ManagerSam)' (from the master record) failed on ${SetDC}: $($_.Exception.Message)"
+        }
     }
     return $linked
 }
@@ -546,8 +701,10 @@ function New-BBServiceAccount {
     $dept = ($DepartmentList | Where-Object { $_.Acronym -notin @('TST','CORP') } | Get-Random).Acronym
     $targetOU = "OU=ServiceAccounts,OU=$dept,OU=$tier,$DomainDN"
 
-    try { Get-ADOrganizationalUnit $targetOU -Server $SetDC | Out-Null }
-    catch { $targetOU = "OU=$tier,$DomainDN" }
+    $safeTargetDn = $targetOU.Replace("'", "''")
+    if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safeTargetDn'" -Server $SetDC -ErrorAction Stop)) {
+        throw "New-BBServiceAccount: target OU '$targetOU' for service account '$name' does not exist on $SetDC. It should have been created by AD_OU_CreateStructure\CreateOUStructure.ps1 (department '$dept' must be in AD_OU_CreateStructure\3lettercodes.csv)."
+    }
 
     $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
     $description = @(
@@ -561,7 +718,14 @@ function New-BBServiceAccount {
     }
 
     $safeSam = $name.Replace("'", "''")
-    if (Get-ADUser -Filter "SamAccountName -eq '$safeSam'" -Server $SetDC) { return }
+    $existingUser = Get-ADUser -Filter "SamAccountName -eq '$safeSam'" -Server $SetDC -ErrorAction Stop
+    if ($existingUser) {
+        Write-Host "    [skip] Service account '$name' already exists ($($existingUser.DistinguishedName)) - not created again." -ForegroundColor DarkGray
+        return
+    }
+    if (-not $script:_bbDeptMap[$dept]) {
+        throw "New-BBServiceAccount: department code '$dept' has no 'Department Name' (generator caches not initialised, or the code is missing from AD_Data\AD_Departments.csv)."
+    }
 
     try {
         New-ADUser -Server $SetDC -Description $description -DisplayName $name -Name $name `
@@ -572,9 +736,15 @@ function New-BBServiceAccount {
                 'departmentNumber'              = $dept
                 'department'                    = $script:_bbDeptMap[$dept]
                 'msDS-cloudExtensionAttribute3' = 'BadderBlood'
-            }
-        try { Set-ADUser -Identity $name -UserPrincipalName "$name@$DnsRoot" -Server $SetDC } catch {}
-    } catch { return }
+            } -ErrorAction Stop
+    } catch {
+        throw "New-BBServiceAccount: New-ADUser failed for service account '$name' (Path='$targetOU', department='$dept', tag msDS-cloudExtensionAttribute3='BadderBlood') on ${SetDC}: $($_.Exception.Message)"
+    }
+    try {
+        Set-ADUser -Identity $name -UserPrincipalName "$name@$DnsRoot" -Server $SetDC -ErrorAction Stop
+    } catch {
+        throw "New-BBServiceAccount: setting UPN '$name@$DnsRoot' on service account '$name' failed on ${SetDC}: $($_.Exception.Message)"
+    }
 
     Initialize-BBPasswordExportBuffer -BasePath (Split-Path (Split-Path $PSScriptRoot -Parent))
     $script:_bbPasswordExportRows.Add("$name,$name,$($script:_bbDeptMap[$dept]),$plainPassword,$DnsRoot,,$SetDC")

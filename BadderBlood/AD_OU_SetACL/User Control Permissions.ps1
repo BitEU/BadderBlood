@@ -16,6 +16,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -41,6 +42,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -65,6 +67,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -88,6 +91,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Disable User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Disable User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -112,6 +116,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Unlock User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Unlock User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -134,6 +139,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Enable Disabled User Accounts on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Enable Disabled User Accounts on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -160,6 +166,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Reset User Passwords on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Reset User Passwords on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -183,6 +190,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Force Password Change at Logon on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Force Password Change at Logon on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -204,6 +212,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify a users group membership on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify a users group membership on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -225,6 +234,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify User Properties on " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify User Properties on " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -247,6 +257,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " deny permissions to Modify User Logon Script on " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " deny permissions to Modify User Logon Script on " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -273,6 +284,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " deny permissions to Create User SPNs on OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " deny permissions to Create User SPNs on OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

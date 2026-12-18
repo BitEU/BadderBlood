@@ -35,7 +35,11 @@
     Context: Educational / CTF / Active Directory Lab Environment
 
     IMPORTANT: Run AFTER Invoke-BadderBlood.ps1 so AD objects exist to query.
-    IMPORTANT: Run BadIIS.ps1 first (or after) - BadSQL integrates with IIS content.
+    IMPORTANT: Run BadFS.ps1 and BadIIS.ps1 FIRST, on this same host. BadSQL reads
+               C:\content\employee_master.csv, the BadFS roster/perf reviews under
+               C:\CorpShares and BadIIS's web_config_backup.xml, and deploys its web
+               apps into C:\inetpub\SpringfieldBoxFactory. Any of these missing is a
+               hard failure - nothing is guessed or substituted.
 
     Attack paths created:
     - xp_cmdshell -> OS command execution as SQL service account
@@ -91,65 +95,61 @@ Write-Log "=================================================================" "I
 
 Write-Log "Querying Active Directory to generate dynamic SQL content..." "INFO"
 
+# Every value below comes from live AD. There is no "standalone mode": if AD
+# cannot be queried, or a required object is missing, the script stops here.
 try {
-    $Domain       = Get-ADDomain
+    $Domain       = Get-ADDomain -ErrorAction Stop
     $DomainDNS    = $Domain.DNSRoot
     $DomainDN     = $Domain.DistinguishedName
     $DomainNB     = $Domain.NetBIOSName
     $PDC          = $Domain.PDCEmulator
 
-    $AllDCs = Get-ADDomainController -Filter * | Sort-Object Name
-    $PrimaryDC = $AllDCs | Where-Object { $_.OperationMasterRoles -contains 'PDCEmulator' } | Select-Object -First 1
-    if (-not $PrimaryDC) { $PrimaryDC = $AllDCs | Select-Object -First 1 }
+    $AllDCs = @(Get-ADDomainController -Filter * -ErrorAction Stop | Sort-Object Name)
 
-    $AllComputers = Get-ADComputer -Filter * -Properties OperatingSystem,Description,IPv4Address -ErrorAction SilentlyContinue
-    $Servers = $AllComputers | Where-Object { $_.OperatingSystem -like '*Server*' } | Select-Object -First 15
-
-    $ServiceAccounts = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Description,ServicePrincipalNames,departmentNumber -ErrorAction SilentlyContinue |
-                       Where-Object { $_.SamAccountName -like '*SA' -or $_.SamAccountName -like 'svc_*' -or $_.SamAccountName -like 'svc-*' } |
-                       Select-Object -First 20
+    $AllComputers = Get-ADComputer -Filter * -Properties OperatingSystem,Description,IPv4Address -ErrorAction Stop
+    $Servers = @($AllComputers | Where-Object { $_.OperatingSystem -like '*Server*' } | Select-Object -First 15)
 
     # Fetch ALL enabled AD users with Manager relationships (same pattern as BadFS Section 0)
     # Manager + DistinguishedName are needed for org hierarchy in HR tables
-    $ADUsers = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Department,Title,Office,EmailAddress,Manager,DistinguishedName -ErrorAction SilentlyContinue |
-               Where-Object { $_.SamAccountName -notmatch "Administrator|Guest|krbtgt" }
+    $AllEnabledADUsers = @(Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Department,Title,Office,EmailAddress,Manager,DistinguishedName,employeeType -ErrorAction Stop |
+               Where-Object { $_.SamAccountName -notmatch "Administrator|Guest|krbtgt" })
 
     $LeadershipTitles = @('Chief Executive Officer','Chief Operating Officer','Chief Financial Officer',
         'Chief Information Security Officer','Chief Information Officer',
         'VP of Information Technology','VP of Information Security','IT Director')
     $LeadershipUsers = @()
     foreach ($ltitle in $LeadershipTitles) {
-        $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department -ErrorAction SilentlyContinue | Select-Object -First 1
+        $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department -ErrorAction Stop | Select-Object -First 1
         if ($found) { $LeadershipUsers += $found }
     }
-
-    $ITDirector = $LeadershipUsers | Where-Object { $_.Title -eq 'IT Director' } | Select-Object -First 1
-    $ITDirectorName = if ($ITDirector) { $ITDirector.DisplayName } else { "Gus Gorman" }
-    $CFO = $LeadershipUsers | Where-Object { $_.Title -eq 'Chief Financial Officer' } | Select-Object -First 1
-    $CFOName = if ($CFO) { $CFO.DisplayName } else { "Monty Burns" }
-
-    $KerberoastableAccounts = Get-ADUser -Filter { ServicePrincipalName -like '*' } -Properties ServicePrincipalNames,Title,Department -ErrorAction SilentlyContinue |
-                               Where-Object { $_.ServicePrincipalNames.Count -gt 0 }
-
-    $ADMode = $true
-    Write-Log "AD query complete. Domain: $DomainDNS | DCs: $($AllDCs.Count) | Users loaded: $($ADUsers.Count)" "SUCCESS"
 } catch {
-    Write-Log "Active Directory not available or query failed. Running in standalone mode." "WARNING"
-    $ADMode = $false
-    $DomainDNS = "springfield.local"
-    $DomainDN  = "DC=springfield,DC=local"
-    $DomainNB  = "SPRINGFIELD"
-    $PDC       = "DC01.springfield.local"
-    $ITDirectorName = "Gus Gorman"
-    $CFOName = "Monty Burns"
-    $ADUsers = @()
-    $ServiceAccounts = @()
-    $Servers = @()
-    $KerberoastableAccounts = @()
+    Write-Log "Active Directory query failed: $($_.Exception.Message)" "ERROR"
+    Write-Log "BadSQL builds all of its content from live AD and must run on a domain-joined host with the ActiveDirectory module, AFTER Invoke-BadderBlood.ps1." "ERROR"
+    exit 1
 }
 
+$ITDirector = $LeadershipUsers | Where-Object { $_.Title -eq 'IT Director' } | Select-Object -First 1
+if (-not $ITDirector -or -not $ITDirector.DisplayName) {
+    Write-Log "No enabled AD user with Title 'IT Director' and a DisplayName found (Get-ADUser -Filter { Title -eq 'IT Director' }). BadderBlood\AD_Data\jobtitles.csv lists this title; check that Invoke-BadderBlood.ps1 created it." "ERROR"
+    exit 1
+}
+$ITDirectorName = $ITDirector.DisplayName
+$CFO = $LeadershipUsers | Where-Object { $_.Title -eq 'Chief Financial Officer' } | Select-Object -First 1
+if (-not $CFO -or -not $CFO.DisplayName) {
+    Write-Log "No enabled AD user with Title 'Chief Financial Officer' and a DisplayName found (Get-ADUser -Filter { Title -eq 'Chief Financial Officer' }). BadderBlood\AD_Data\jobtitles.csv lists this title; check that Invoke-BadderBlood.ps1 created it." "ERROR"
+    exit 1
+}
+$CFOName = $CFO.DisplayName
+
+if ($Servers.Count -eq 0 -or -not $Servers[0].DNSHostName) {
+    Write-Log "No AD computer with OperatingSystem like '*Server*' and a DNSHostName found (Get-ADComputer -Filter * -Properties OperatingSystem). Even the DC should match - check the computer objects in $DomainDN." "ERROR"
+    exit 1
+}
+
+Write-Log "AD query complete. Domain: $DomainDNS | DCs: $($AllDCs.Count) | Enabled users loaded: $($AllEnabledADUsers.Count)" "SUCCESS"
+
 $ThisYear = Get-Date -Format "yyyy"
-$SqlServer = if ($Servers.Count -gt 0) { $Servers[0].DNSHostName } else { $PDC }
+$SqlServer = $Servers[0].DNSHostName
 $SqlServerShort = $SqlServer.Split('.')[0]
 
 # Weak passwords that match BadIIS / BadFS theme (same set used in BadIIS legacy_backups)
@@ -159,154 +159,169 @@ $WeakPasswords = @(
     "Springfield1","Cardboard!1","Welcome${ThisYear}!","Sql${ThisYear}!","Admin${ThisYear}!"
 )
 
-# ==============================================================================
-# 3A2. LEVEL-BASED SALARY RANGES (from jobtitles.csv)
-# ==============================================================================
-# Load jobtitles.csv so we can derive compensation from corporate level (1-8)
-$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
-$TitleLevelMap = @{}
-if (Test-Path $JobTitlesCSVPath) {
-    $csvJobs = Import-Csv $JobTitlesCSVPath
-    foreach ($j in $csvJobs) { $TitleLevelMap[$j.Title] = [int]$j.Level }
-    Write-Log "Loaded $($TitleLevelMap.Count) title-to-level mappings from jobtitles.csv" "INFO"
-}
-
 # ---- EMPLOYEE MASTER RECORD -------------------------------------------------
 # One salary per person. Written by CreateUsers.ps1 before AD was populated,
 # and read here so the SQL tables agree with the file share rather than being
-# reverse engineered out of performance review prose.
-$EmployeeMaster = @()
+# reverse engineered out of performance review prose. It is REQUIRED: there is
+# no level-based estimate for anybody missing from it.
 $EmployeeBySam  = @{}
-$MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
-if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
-if (Test-Path $MasterCsvPath) {
-    $EmployeeMaster = @(Import-Csv $MasterCsvPath)
-    foreach ($emp in $EmployeeMaster) { $EmployeeBySam[$emp.SamAccountName] = $emp }
-    Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people from $MasterCsvPath" "SUCCESS"
-} else {
-    Write-Log "employee_master.csv not found - falling back to level-based salary estimates" "WARNING"
+$MasterCsvPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\content\employee_master.csv"))
+if (-not (Test-Path -LiteralPath $MasterCsvPath -PathType Leaf)) {
+    Write-Log "Employee master record not found at $MasterCsvPath. It is written by Invoke-BadderBlood.ps1 (New-EmployeeMasterSet, BadderBlood\AD_Users_Create\CreateUsers.ps1) into the 'content' folder next to ADServices (C:\content on a deployed lab). Run Invoke-BadderBlood.ps1 first." "ERROR"
+    exit 1
 }
-
-function Get-TitleLevel {
-    param([string]$Title)
-    if ($TitleLevelMap.ContainsKey($Title)) { return $TitleLevelMap[$Title] }
-    # Levels are 1=CEO .. 8=individual contributor. There is no level 6:
-    # "Senior" is a title, not a layer, so Senior ICs are level 8.
-    if ($Title -match '^Chief |^General Counsel$') { return 2 }
-    if ($Title -match '^VP |^Vice President')      { return 3 }
-    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
-    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
-    if ($Title -match 'Supervisor')                { return 7 }
-    return 8
+try {
+    $EmployeeMaster = @(Import-Csv -LiteralPath $MasterCsvPath -ErrorAction Stop)
+} catch {
+    Write-Log "Could not parse employee master record $MasterCsvPath : $($_.Exception.Message)" "ERROR"
+    exit 1
 }
-
-function Get-LevelSalary {
-    param([int]$Level)
-    $bands = @{
-        1 = @{ Min = 350000; Max = 500000; BonusMin = 25; BonusMax = 50 }
-        2 = @{ Min = 250000; Max = 400000; BonusMin = 20; BonusMax = 40 }
-        3 = @{ Min = 190000; Max = 300000; BonusMin = 15; BonusMax = 30 }
-        4 = @{ Min = 150000; Max = 230000; BonusMin = 12; BonusMax = 25 }
-        5 = @{ Min = 115000; Max = 175000; BonusMin = 8;  BonusMax = 20 }
-        6 = @{ Min = 90000;  Max = 140000; BonusMin = 5;  BonusMax = 15 }
-        7 = @{ Min = 72000;  Max = 110000; BonusMin = 3;  BonusMax = 10 }
-        8 = @{ Min = 50000;  Max = 80000;  BonusMin = 0;  BonusMax = 8  }
+if ($EmployeeMaster.Count -eq 0) {
+    Write-Log "Employee master record $MasterCsvPath contains no rows." "ERROR"
+    exit 1
+}
+$RequiredMasterColumns = @('SamAccountName','BaseSalary','HourlyRate','BonusPct','HireDate','LastReviewDate',
+    'SSN','DateOfBirth','BackgroundCheckDate','BackgroundCheckResult','WrittenWarnings','OnPIP')
+$masterColumns = @($EmployeeMaster[0].PSObject.Properties.Name)
+$missingColumns = @($RequiredMasterColumns | Where-Object { $masterColumns -notcontains $_ })
+if ($missingColumns.Count -gt 0) {
+    Write-Log "Employee master record $MasterCsvPath is missing required column(s): $($missingColumns -join ', '). Columns present: $($masterColumns -join ', ')" "ERROR"
+    exit 1
+}
+foreach ($emp in $EmployeeMaster) {
+    if (-not $emp.SamAccountName) {
+        Write-Log "Employee master record $MasterCsvPath has a row with an empty SamAccountName (EmployeeID '$($emp.EmployeeID)')." "ERROR"
+        exit 1
     }
-    $band = if ($bands.ContainsKey($Level)) { $bands[$Level] } else { $bands[8] }
-    $salary = Get-Random -Minimum $band.Min -Maximum ($band.Max + 1)
-    $bonus  = Get-Random -Minimum $band.BonusMin -Maximum ($band.BonusMax + 1)
-    return @{ Salary = $salary; BonusPct = $bonus }
+    $EmployeeBySam[$emp.SamAccountName] = $emp
 }
+Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people from $MasterCsvPath" "SUCCESS"
+
+# ---- WHO GOES INTO THE HR / TIMESHEET TABLES ---------------------------------
+# Employees (employeeType = 'Employee', set by CreateUsers.ps1 New-ADUserFromRecord)
+# must each have a master record - one missing is a data integrity failure.
+# Every other enabled account (service accounts, BlackTeam, etc.) is not an
+# employee, has no salary, and is deliberately left out of the HR tables.
+$ADUsers = @($AllEnabledADUsers | Where-Object { $_.employeeType -eq 'Employee' })
+$nonEmployeeAccounts = @($AllEnabledADUsers | Where-Object { $_.employeeType -ne 'Employee' })
+if ($ADUsers.Count -eq 0) {
+    Write-Log "No enabled AD users with employeeType 'Employee' found in $DomainDN (of $($AllEnabledADUsers.Count) enabled users). CreateUsers.ps1 New-ADUserFromRecord sets this attribute; run Invoke-BadderBlood.ps1 first." "ERROR"
+    exit 1
+}
+$employeesWithoutMaster = @($ADUsers | Where-Object { -not $EmployeeBySam.ContainsKey($_.SamAccountName) })
+if ($employeesWithoutMaster.Count -gt 0) {
+    $sample = ($employeesWithoutMaster | Select-Object -First 10 | ForEach-Object { $_.SamAccountName }) -join ', '
+    Write-Log "$($employeesWithoutMaster.Count) AD employee(s) (employeeType 'Employee') have no row in $MasterCsvPath, e.g.: $sample. AD and the master record are out of sync - rebuild with Invoke-BadderBlood.ps1." "ERROR"
+    exit 1
+}
+foreach ($u in $ADUsers) {
+    $missingAttrs = @()
+    if (-not $u.DisplayName) { $missingAttrs += 'DisplayName' }
+    if (-not $u.Department)  { $missingAttrs += 'Department' }
+    if (-not $u.Title)       { $missingAttrs += 'Title' }
+    if ($missingAttrs.Count -gt 0) {
+        Write-Log "AD employee '$($u.SamAccountName)' ($($u.DistinguishedName)) is missing required attribute(s): $($missingAttrs -join ', '). CreateUsers.ps1 New-ADUserFromRecord sets these from $MasterCsvPath." "ERROR"
+        exit 1
+    }
+}
+Write-Log "HR/timesheet population: $($ADUsers.Count) AD employees. Excluded $($nonEmployeeAccounts.Count) enabled non-employee accounts (employeeType not 'Employee': service accounts, BlackTeam, etc.) - they have no master record and no salary." "INFO"
 
 # ==============================================================================
 # 3B. CROSS-REFERENCE BADFS CORPSHARES DATA
 # ==============================================================================
 # BadFS generates a compensation CSV at C:\CorpShares\Public_Company_Data\ and
-# performance reviews in C:\CorpShares\Users\{sam}\. We ingest these if they exist
-# so SQL tables contain the SAME salary/PII data that is sitting on the file share.
-# This creates a realistic attack scenario: data found on the share matches the DB.
+# performance reviews in C:\CorpShares\Users\{sam}\. Both are REQUIRED: BadFS
+# must have run on this host first, so SQL tables can cite the SAME data that is
+# sitting on the file share.
 
-Write-Log "Checking for BadFS (CorpShares) data to cross-reference..." "INFO"
+Write-Log "Reading BadFS (CorpShares) data to cross-reference..." "INFO"
 
 $CorpSharesPath = "C:\CorpShares"
-$BadFSCompensationCSV = $null
-$BadFSCompensationData = @()
-
-# Look for BadFS's compensation roster CSV
-$compCsvCandidates = @(
-    "$CorpSharesPath\Public_Company_Data\GLOBAL_ROSTER_WITH_COMPENSATION_DO_NOT_SHARE.csv"
-)
-# Also look for any CONFIDENTIAL_Employee_Roster_Salaries files BadFS scattered in department folders
-$compCsvSearch = Get-ChildItem -Path $CorpSharesPath -Filter "*ROSTER*COMPENSATION*" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($compCsvSearch) { $compCsvCandidates += $compCsvSearch.FullName }
-$compCsvSearch2 = Get-ChildItem -Path $CorpSharesPath -Filter "*Employee_Roster_Salaries*" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($compCsvSearch2) { $compCsvCandidates += $compCsvSearch2.FullName }
-
-foreach ($csvPath in $compCsvCandidates) {
-    if (Test-Path $csvPath) {
-        try {
-            $BadFSCompensationData = Import-Csv $csvPath -ErrorAction Stop
-            $BadFSCompensationCSV = $csvPath
-            Write-Log "Loaded BadFS compensation data from $csvPath ($($BadFSCompensationData.Count) records)" "SUCCESS"
-            break
-        } catch {
-            Write-Log "Found $csvPath but could not parse: $_" "WARNING"
-        }
-    }
-}
-if (-not $BadFSCompensationCSV) {
-    Write-Log "No BadFS compensation CSV found. Will generate salary data from AD + realistic ranges." "WARNING"
+if (-not (Test-Path -LiteralPath $CorpSharesPath -PathType Container)) {
+    Write-Log "BadFS share root $CorpSharesPath not found. Run ADServices\BadFS.ps1 (default -BaseSharePath C:\CorpShares) on this host before BadSQL.ps1." "ERROR"
+    exit 1
 }
 
-# Look for BadFS performance reviews to cross-reference employee data
+# BadFS's public compensation roster (BadFS.ps1: `$PublicRosterPath)
+$BadFSCompensationCSV = "$CorpSharesPath\Public_Company_Data\GLOBAL_ROSTER_WITH_COMPENSATION_DO_NOT_SHARE.csv"
+if (-not (Test-Path -LiteralPath $BadFSCompensationCSV -PathType Leaf)) {
+    Write-Log "BadFS compensation roster not found at $BadFSCompensationCSV. BadFS.ps1 writes it (`$PublicRosterPath); re-run BadFS.ps1." "ERROR"
+    exit 1
+}
+try {
+    $BadFSCompensationData = @(Import-Csv -LiteralPath $BadFSCompensationCSV -ErrorAction Stop)
+} catch {
+    Write-Log "Could not parse BadFS compensation roster $BadFSCompensationCSV : $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if ($BadFSCompensationData.Count -eq 0) {
+    Write-Log "BadFS compensation roster $BadFSCompensationCSV contains no rows." "ERROR"
+    exit 1
+}
+Write-Log "Loaded BadFS compensation data from $BadFSCompensationCSV ($($BadFSCompensationData.Count) records)" "SUCCESS"
+
+# BadFS performance reviews, indexed only so salary rows can cite where the
+# matching document lives on the share.
 $BadFSPerfReviews = @()
-$perfReviewFiles = Get-ChildItem -Path $CorpSharesPath -Filter "PerfReview_*CONFIDENTIAL*" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 50
+$perfReviewFiles = @(Get-ChildItem -LiteralPath $CorpSharesPath -Filter "PerfReview_*CONFIDENTIAL*" -Recurse -File -ErrorAction Stop | Select-Object -First 50)
+if ($perfReviewFiles.Count -eq 0) {
+    Write-Log "No BadFS performance reviews (PerfReview_*CONFIDENTIAL*) found under $CorpSharesPath. BadFS.ps1 generates them in each user's home folder; re-run BadFS.ps1." "ERROR"
+    exit 1
+}
 foreach ($prf in $perfReviewFiles) {
     try {
-        $content = Get-Content $prf.FullName -Raw -ErrorAction Stop
-        # Extract employee name and salary from the review format BadFS uses
-        $empName = if ($content -match 'Employee Name:\s*(.+)') { $Matches[1].Trim() } else { $null }
-        $empSalary = if ($content -match 'Current Base Salary:\s*\$?([\d,]+)') { [int]($Matches[1] -replace ',','') } else { $null }
-        $empDept = if ($content -match 'Department:\s*(.+)') { $Matches[1].Trim() } else { $null }
-        $empTitle = if ($content -match 'Job Title:\s*(.+)') { $Matches[1].Trim() } else { $null }
-        $empRating = if ($content -match 'PERFORMANCE RATING:\s*(\d)') { [int]$Matches[1] } else { $null }
-        $empManager = if ($content -match 'Reviewing Manager:\s*(.+)') { $Matches[1].Trim() } else { $null }
-        if ($empName) {
-            $BadFSPerfReviews += @{
-                Name = $empName; Salary = $empSalary; Department = $empDept
-                Title = $empTitle; Rating = $empRating; Manager = $empManager
-                FilePath = $prf.FullName
-            }
-        }
-    } catch { }
+        $content = Get-Content -LiteralPath $prf.FullName -Raw -ErrorAction Stop
+    } catch {
+        Write-Log "Could not read BadFS performance review $($prf.FullName): $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    # Field labels written by BadFS.ps1 New-PerformanceReviewContent
+    if ($content -notmatch 'Employee Name:\s*(.+)') {
+        Write-Log "BadFS performance review $($prf.FullName) has no 'Employee Name:' line - the BadFS review format changed or the file is corrupt." "ERROR"
+        exit 1
+    }
+    $empName = $Matches[1].Trim()
+    if ($content -notmatch 'PERFORMANCE RATING:\s*(\d)') {
+        Write-Log "BadFS performance review $($prf.FullName) has no 'PERFORMANCE RATING: <n>' line - the BadFS review format changed or the file is corrupt." "ERROR"
+        exit 1
+    }
+    $empRating = [int]$Matches[1]
+    $BadFSPerfReviews += @{
+        Name = $empName; Rating = $empRating
+        FilePath = $prf.FullName
+    }
 }
-if ($BadFSPerfReviews.Count -gt 0) {
-    Write-Log "Loaded $($BadFSPerfReviews.Count) performance reviews from BadFS CorpShares" "SUCCESS"
-}
+Write-Log "Loaded $($BadFSPerfReviews.Count) performance reviews from BadFS CorpShares" "SUCCESS"
 
 # ==============================================================================
 # 3C. CROSS-REFERENCE BADIIS GENERATED ARTIFACTS
 # ==============================================================================
 
-Write-Log "Checking for BadIIS artifacts to ensure credential consistency..." "INFO"
+Write-Log "Reading BadIIS artifacts to ensure credential consistency..." "INFO"
 
 $IISSitePath = "C:\inetpub\SpringfieldBoxFactory"
 $BadIISCredentials = @{}
 
-# Parse the web_config_backup.xml from BadIIS to ensure SQL uses the exact same credentials
+# Parse the web_config_backup.xml from BadIIS so SQL uses the exact same
+# credentials an attacker finds in the IIS backup. REQUIRED: BadIIS must run first.
 $webConfigPath = "$IISSitePath\legacy_backups\web_config_backup.xml"
-if (Test-Path $webConfigPath) {
-    Write-Log "Found BadIIS web_config_backup.xml - extracting connection strings for consistency" "SUCCESS"
-    $webConfigContent = Get-Content $webConfigPath -Raw
-    # Extract credentials from connection strings that BadIIS generated
-    $connStringMatches = [regex]::Matches($webConfigContent, 'User Id=([^;]+);Password=([^;]+);')
-    foreach ($m in $connStringMatches) {
-        $BadIISCredentials[$m.Groups[1].Value] = $m.Groups[2].Value
-    }
-    if ($BadIISCredentials.Count -gt 0) {
-        Write-Log "Extracted $($BadIISCredentials.Count) credential pairs from BadIIS config for exact reuse" "SUCCESS"
+if (-not (Test-Path -LiteralPath $webConfigPath -PathType Leaf)) {
+    Write-Log "BadIIS web_config_backup.xml not found at $webConfigPath. Run ADServices\BadIIS.ps1 on this host before BadSQL.ps1." "ERROR"
+    exit 1
+}
+$webConfigContent = Get-Content -LiteralPath $webConfigPath -Raw -ErrorAction Stop
+# Extract credentials from connection strings that BadIIS generated
+$connStringMatches = [regex]::Matches($webConfigContent, 'User Id=([^;]+);Password=([^;]+);')
+foreach ($m in $connStringMatches) {
+    $BadIISCredentials[$m.Groups[1].Value] = $m.Groups[2].Value
+}
+foreach ($requiredCred in @('svc_webadmin','db_readonly')) {
+    if (-not $BadIISCredentials.ContainsKey($requiredCred) -or -not $BadIISCredentials[$requiredCred]) {
+        Write-Log "No 'User Id=$requiredCred;Password=...;' connection string found in $webConfigPath (found users: $(@($BadIISCredentials.Keys) -join ', ')). BadIIS.ps1 writes these connection strings; the file is stale or the BadIIS format changed." "ERROR"
+        exit 1
     }
 }
+Write-Log "Extracted $($BadIISCredentials.Count) credential pairs from BadIIS config for exact reuse" "SUCCESS"
 
 # Read BadIIS's service_accounts.csv if present (it lists Kerberoastable accounts)
 $svcAccountsCsvPath = "$IISSitePath\it_docs\passwords\service_accounts.csv"
@@ -318,32 +333,36 @@ if (Test-Path $svcAccountsCsvPath) {
 # 4. SQL SERVER INSTALLATION (Express)
 # ==============================================================================
 
-function Test-SqlConnection {
-    param([string]$Instance, [string]$User, [string]$Pass)
-    try {
-        $conn = New-Object System.Data.SqlClient.SqlConnection
-        $conn.ConnectionString = "Server=$Instance;User Id=$User;Password=$Pass;Connection Timeout=5;"
-        $conn.Open()
-        $conn.Close()
-        return $true
-    } catch { return $false }
+function Test-ServiceExists {
+    # Explicit, non-erroring existence test (no -ErrorAction SilentlyContinue).
+    param([string]$Name)
+    # An absent service returns no instance; a real WMI failure still throws.
+    $escaped = $Name -replace "'", "\'"
+    return [bool](@(Get-CimInstance -ClassName Win32_Service -Filter "Name='$escaped'" -ErrorAction Stop).Count)
+}
+
+# The instance named by -SqlInstance decides everything: its service name, and
+# its registry instance ID. No other instance is ever substituted for it.
+if ($SqlInstance -like '*\*') {
+    $SqlInstanceName = $SqlInstance.Split('\')[1]
+    $sqlSvcName = "MSSQL`$$SqlInstanceName"
+} else {
+    $SqlInstanceName = 'MSSQLSERVER'
+    $sqlSvcName = 'MSSQLSERVER'
 }
 
 if (-not $SkipInstall) {
-    Write-Log "Checking for existing SQL Server instance..." "INFO"
+    Write-Log "Checking for SQL Server instance '$SqlInstance' (service $sqlSvcName)..." "INFO"
 
-    $sqlService = Get-Service -Name 'MSSQL$BADSQL' -ErrorAction SilentlyContinue
-    if (-not $sqlService) {
-        $sqlService = Get-Service -Name 'MSSQLSERVER' -ErrorAction SilentlyContinue
-        if ($sqlService) {
-            Write-Log "Found default SQL Server instance (MSSQLSERVER). Will use LOCALHOST." "SUCCESS"
-            $SqlInstance = "localhost"
-        }
-    } else {
-        Write-Log "Found named instance BADSQL." "SUCCESS"
+    $sqlServicePresent = Test-ServiceExists -Name $sqlSvcName
+    if ($sqlServicePresent) {
+        Write-Log "Found existing SQL Server instance '$SqlInstance' (service $sqlSvcName) - not reinstalling." "SUCCESS"
+    } elseif ($SqlInstanceName -ne 'BADSQL') {
+        Write-Log "SQL Server service '$sqlSvcName' for -SqlInstance '$SqlInstance' does not exist, and this script only installs the BADSQL named instance. Install that instance yourself, or run with the default -SqlInstance localhost\BADSQL." "ERROR"
+        exit 1
     }
 
-    if (-not $sqlService) {
+    if (-not $sqlServicePresent) {
         Write-Log "No SQL Server instance found. Downloading and installing SQL Server Express..." "WARNING"
         $installerUrl  = "https://go.microsoft.com/fwlink/p/?linkid=2216019&clcid=0x409&culture=en-us&country=us"
         $installerPath = "$env:TEMP\SqlServerExpress_Installer.exe"
@@ -360,11 +379,15 @@ if (-not $SkipInstall) {
         }
 
         Write-Log "Downloading full SQL Express media..." "INFO"
-        Start-Process -FilePath $installerPath -ArgumentList "/ACTION=Download /MediaPath=$extractPath /MediaType=Core /Quiet" -Wait -NoNewWindow
+        $dlProc = Start-Process -FilePath $installerPath -ArgumentList "/ACTION=Download /MediaPath=$extractPath /MediaType=Core /Quiet" -Wait -NoNewWindow -PassThru
 
-        $sfxExe = Get-ChildItem -Path $extractPath -Filter "SQLEXPR*.exe" -Recurse | Select-Object -First 1
+        if (-not (Test-Path -LiteralPath $extractPath -PathType Container)) {
+            Write-Log "SQL Express media download did not create $extractPath (bootstrapper $installerPath exit code $($dlProc.ExitCode))." "ERROR"
+            exit 1
+        }
+        $sfxExe = Get-ChildItem -LiteralPath $extractPath -Filter "SQLEXPR*.exe" -Recurse -ErrorAction Stop | Select-Object -First 1
         if (-not $sfxExe) {
-            Write-Log "Could not find SQL Express package in $extractPath" "ERROR"
+            Write-Log "Could not find SQL Express package (SQLEXPR*.exe) in $extractPath (bootstrapper $installerPath exit code $($dlProc.ExitCode))." "ERROR"
             exit 1
         }
 
@@ -373,12 +396,13 @@ if (-not $SkipInstall) {
         # non-interactive session (SSH, scheduled task). Extract silently, then run setup.exe.
         $setupDir = Join-Path $extractPath "Setup"
         Write-Log "Extracting SQL Express media to $setupDir..." "INFO"
-        Start-Process -FilePath $sfxExe.FullName -ArgumentList "/Q /X:`"$setupDir`"" -Wait -NoNewWindow
-        $setupExe = Get-Item (Join-Path $setupDir "setup.exe") -ErrorAction SilentlyContinue
-        if (-not $setupExe) {
-            Write-Log "Extraction failed: setup.exe not found in $setupDir" "ERROR"
+        $sfxProc = Start-Process -FilePath $sfxExe.FullName -ArgumentList "/Q /X:`"$setupDir`"" -Wait -NoNewWindow -PassThru
+        $setupExePath = Join-Path $setupDir "setup.exe"
+        if (-not (Test-Path -LiteralPath $setupExePath -PathType Leaf)) {
+            Write-Log "Extraction failed: setup.exe not found in $setupDir ($($sfxExe.FullName) exit code $($sfxProc.ExitCode))" "ERROR"
             exit 1
         }
+        $setupExe = Get-Item -LiteralPath $setupExePath -ErrorAction Stop
 
         Write-Log "Installing SQL Server Express (instance: BADSQL)..." "INFO"
         $installArgs = @(
@@ -402,46 +426,69 @@ if (-not $SkipInstall) {
             exit 1
         }
         Write-Log "SQL Server Express installed." "SUCCESS"
-        $SqlInstance = "localhost\BADSQL"
     }
 } else {
     Write-Log "Skipping SQL Server installation (-SkipInstall specified)." "INFO"
 }
 
 # Ensure SQL Server service is running
-$sqlSvcName = if ($SqlInstance -like '*\*') { "MSSQL`$$($SqlInstance.Split('\')[1])" } else { "MSSQLSERVER" }
-$sqlSvc = Get-Service -Name $sqlSvcName -ErrorAction SilentlyContinue
-if ($sqlSvc -and $sqlSvc.Status -ne 'Running') {
+if (-not (Test-ServiceExists -Name $sqlSvcName)) {
+    Write-Log "SQL Server service '$sqlSvcName' for instance '$SqlInstance' does not exist. Install it (re-run without -SkipInstall) or pass the correct -SqlInstance." "ERROR"
+    exit 1
+}
+$sqlSvc = Get-Service -Name $sqlSvcName -ErrorAction Stop
+if ($sqlSvc.Status -ne 'Running') {
     Write-Log "Starting SQL Server service ($sqlSvcName)..." "INFO"
-    Start-Service -Name $sqlSvcName
+    Start-Service -Name $sqlSvcName -ErrorAction Stop
     Start-Sleep -Seconds 5
 }
 
 # Enable SQL Browser for instance enumeration
 Write-Log "Applying Misconfig: Enabling SQL Server Browser (UDP 1434 enumeration)" "VULN"
-$browserSvc = Get-Service -Name 'SQLBrowser' -ErrorAction SilentlyContinue
-if ($browserSvc) {
-    Set-Service -Name 'SQLBrowser' -StartupType Automatic
-    Start-Service -Name 'SQLBrowser' -ErrorAction SilentlyContinue
+if (-not (Test-ServiceExists -Name 'SQLBrowser')) {
+    Write-Log "SQL Server Browser service 'SQLBrowser' does not exist, so the UDP 1434 enumeration misconfig cannot be applied. SQL setup installs it (/BROWSERSVCSTARTUPTYPE=Automatic); check the SQL setup log under C:\Program Files\Microsoft SQL Server\*\Setup Bootstrap\Log\." "ERROR"
+    exit 1
 }
+Set-Service -Name 'SQLBrowser' -StartupType Automatic -ErrorAction Stop
+Start-Service -Name 'SQLBrowser' -ErrorAction Stop
 
-# Enable TCP/IP via registry (SQL Express defaults to named pipes only)
+# Enable TCP/IP via registry (SQL Express defaults to named pipes only).
+# The instance ID (e.g. MSSQL16.BADSQL) is read from SQL Server's own instance
+# map rather than guessed from a list of version numbers.
 Write-Log "Enabling TCP/IP protocol on SQL instance..." "INFO"
-$tcpRegPath = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\MSSQL16.BADSQL\MSSQLServer\SuperSocketNetLib\Tcp"
-if (-not (Test-Path $tcpRegPath)) {
-    $tcpRegPath = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\MSSQL15.BADSQL\MSSQLServer\SuperSocketNetLib\Tcp"
+$instanceMapPath = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"
+if (-not (Test-Path -LiteralPath $instanceMapPath)) {
+    Write-Log "SQL Server instance map $instanceMapPath not found - SQL Server does not appear to be installed correctly." "ERROR"
+    exit 1
 }
-if (Test-Path $tcpRegPath) {
-    Set-ItemProperty -Path $tcpRegPath -Name "Enabled" -Value 1 -ErrorAction SilentlyContinue
+$instanceMap = Get-ItemProperty -LiteralPath $instanceMapPath -ErrorAction Stop
+if (-not ($instanceMap.PSObject.Properties.Name -contains $SqlInstanceName) -or -not $instanceMap.$SqlInstanceName) {
+    Write-Log "Instance '$SqlInstanceName' is not listed under $instanceMapPath (values present: $(($instanceMap.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { $_.Name }) -join ', '))." "ERROR"
+    exit 1
 }
+$sqlInstanceId = $instanceMap.$SqlInstanceName
+$tcpRegPath = "HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\$sqlInstanceId\MSSQLServer\SuperSocketNetLib\Tcp"
+if (-not (Test-Path -LiteralPath $tcpRegPath)) {
+    Write-Log "TCP protocol registry key $tcpRegPath not found for instance '$SqlInstanceName' (ID $sqlInstanceId)." "ERROR"
+    exit 1
+}
+Set-ItemProperty -LiteralPath $tcpRegPath -Name "Enabled" -Value 1 -ErrorAction Stop
 
 # Open firewall for SQL
 Write-Log "Opening firewall port 1433 (SQL) and 1434 (SQL Browser)..." "INFO"
-netsh advfirewall firewall add rule name="BadSQL - SQL Server" dir=in action=allow protocol=TCP localport=1433 | Out-Null
-netsh advfirewall firewall add rule name="BadSQL - SQL Browser" dir=in action=allow protocol=UDP localport=1434 | Out-Null
+$fwOut = netsh advfirewall firewall add rule name="BadSQL - SQL Server" dir=in action=allow protocol=TCP localport=1433
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "netsh failed to add firewall rule 'BadSQL - SQL Server' (TCP 1433), exit code $LASTEXITCODE : $fwOut" "ERROR"
+    exit 1
+}
+$fwOut = netsh advfirewall firewall add rule name="BadSQL - SQL Browser" dir=in action=allow protocol=UDP localport=1434
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "netsh failed to add firewall rule 'BadSQL - SQL Browser' (UDP 1434), exit code $LASTEXITCODE : $fwOut" "ERROR"
+    exit 1
+}
 
 # Restart SQL so TCP/IP takes effect
-Restart-Service -Name $sqlSvcName -Force -ErrorAction SilentlyContinue
+Restart-Service -Name $sqlSvcName -Force -ErrorAction Stop
 Start-Sleep -Seconds 8
 
 # ==============================================================================
@@ -466,7 +513,11 @@ function Invoke-Sql {
         $cmd.ExecuteNonQuery() | Out-Null
         $conn.Close()
     } catch {
-        Write-Log "SQL Error on [$Database]: $_" "WARNING"
+        $snippet = ($Query.Trim() -replace '\s+', ' ')
+        if ($snippet.Length -gt 300) { $snippet = $snippet.Substring(0, 300) + '...' }
+        Write-Log "SQL Error on [$Instance].[$Database] as '$User': $($_.Exception.Message)" "ERROR"
+        Write-Log "Failed statement: $snippet" "ERROR"
+        throw "Invoke-Sql failed on [$Instance].[$Database]: $($_.Exception.Message) | Statement: $snippet"
     }
 }
 
@@ -497,6 +548,11 @@ function Invoke-SqlMany {
         $conn = New-Object System.Data.SqlClient.SqlConnection
         $conn.ConnectionString = "Server=$Instance;Database=$Database;User Id=$User;Password=$Pass;Connection Timeout=15;"
         $conn.Open()
+    } catch {
+        Write-Log "SQL connection failed on [$Instance].[$Database] as '$User' while writing $Label : $($_.Exception.Message)" "ERROR"
+        throw "Invoke-SqlMany could not connect to [$Instance].[$Database] for $Label : $($_.Exception.Message)"
+    }
+    try {
         $cmd = $conn.CreateCommand()
         $cmd.CommandTimeout = 300
 
@@ -505,14 +561,17 @@ function Invoke-SqlMany {
             $cmd.CommandText = ($Statements.GetRange($i, $take) -join ";`n")
             try {
                 $cmd.ExecuteNonQuery() | Out-Null
-                $written += $take
             } catch {
-                Write-Log "SQL batch failed on [$Database] ($Label rows $i-$($i + $take)): $_" "WARNING"
+                $first = ($Statements[$i].Trim() -replace '\s+', ' ')
+                if ($first.Length -gt 300) { $first = $first.Substring(0, 300) + '...' }
+                Write-Log "SQL batch failed on [$Instance].[$Database] ($Label rows $i-$($i + $take - 1) of $($Statements.Count), $written already written): $($_.Exception.Message)" "ERROR"
+                Write-Log "First statement of failed batch: $first" "ERROR"
+                throw "Invoke-SqlMany batch failed on [$Instance].[$Database] ($Label rows $i-$($i + $take - 1)): $($_.Exception.Message)"
             }
+            $written += $take
         }
+    } finally {
         $conn.Close()
-    } catch {
-        Write-Log "SQL Error on [$Database] ($Label): $_" "WARNING"
     }
     Write-Log "Wrote $written $Label to [$Database]" "SUCCESS"
     return $written
@@ -544,54 +603,40 @@ function Invoke-SqlQuery {
         }
         $conn.Close()
     } catch {
-        Write-Log "SQL Query Error: $_" "WARNING"
+        $snippet = ($Query.Trim() -replace '\s+', ' ')
+        if ($snippet.Length -gt 300) { $snippet = $snippet.Substring(0, 300) + '...' }
+        Write-Log "SQL Query Error on [$Instance].[$Database] as '$User': $($_.Exception.Message)" "ERROR"
+        Write-Log "Failed query: $snippet" "ERROR"
+        throw "Invoke-SqlQuery failed on [$Instance].[$Database]: $($_.Exception.Message) | Query: $snippet"
     }
     return $results
 }
 
-# Test connectivity
-Write-Log "Testing SQL connectivity to $SqlInstance..." "INFO"
+# Test connectivity. The service was just restarted, so give it a few tries to
+# come up - the SAME connection (SQL auth as $SqlAdminUser) each time; there is
+# no switch to another authentication method.
+Write-Log "Testing SQL connectivity to $SqlInstance as '$SqlAdminUser'..." "INFO"
 $connected = $false
+$lastConnError = $null
 for ($attempt = 1; $attempt -le 5; $attempt++) {
-    if (Test-SqlConnection -Instance $SqlInstance -User $SqlAdminUser -Pass $SqlAdminPassword) {
+    try {
+        $testConn = New-Object System.Data.SqlClient.SqlConnection
+        $testConn.ConnectionString = "Server=$SqlInstance;User Id=$SqlAdminUser;Password=$SqlAdminPassword;Connection Timeout=5;"
+        $testConn.Open()
+        $testConn.Close()
         $connected = $true
         break
+    } catch {
+        $lastConnError = $_.Exception.Message
+        Write-Log "Connection attempt $attempt/5 to $SqlInstance failed: $lastConnError. Waiting for the service..." "WARNING"
+        Start-Sleep -Seconds 6
     }
-    Write-Log "Connection attempt $attempt/5 failed. Waiting..." "WARNING"
-    Start-Sleep -Seconds 6
 }
 
 if (-not $connected) {
-    # Try Windows auth as fallback
-    Write-Log "SQL auth failed, attempting Windows auth..." "WARNING"
-    try {
-        $testConn = New-Object System.Data.SqlClient.SqlConnection
-        $testConn.ConnectionString = "Server=$SqlInstance;Database=master;Integrated Security=True;Connection Timeout=10;"
-        $testConn.Open()
-        $testConn.Close()
-        # Switch to Windows auth for this session
-        function Invoke-Sql {
-            param([string]$Query, [string]$Database = "master")
-            try {
-                $conn = New-Object System.Data.SqlClient.SqlConnection
-                $conn.ConnectionString = "Server=$SqlInstance;Database=$Database;Integrated Security=True;Connection Timeout=10;"
-                $conn.Open()
-                $cmd = $conn.CreateCommand()
-                $cmd.CommandText = $Query
-                $cmd.CommandTimeout = 60
-                $cmd.ExecuteNonQuery() | Out-Null
-                $conn.Close()
-            } catch {
-                Write-Log "SQL Error on [$Database]: $_" "WARNING"
-            }
-        }
-        $connected = $true
-        Write-Log "Connected via Windows auth." "SUCCESS"
-    } catch {
-        Write-Log "Cannot connect to SQL Server. Ensure the instance is running and accessible." "ERROR"
-        Write-Log "Instance: $SqlInstance | If newly installed, try restarting the SQL service and re-running." "ERROR"
-        exit 1
-    }
+    Write-Log "Cannot connect to SQL Server instance '$SqlInstance' with SQL authentication as '$SqlAdminUser' after 5 attempts. Last error: $lastConnError" "ERROR"
+    Write-Log "Check: service $sqlSvcName is running; mixed-mode auth is enabled; the sa password matches -SqlAdminPassword (an existing instance installed with a different sa password will fail here). SQL error log: C:\Program Files\Microsoft SQL Server\$sqlInstanceId\MSSQL\Log\ERRORLOG" "ERROR"
+    exit 1
 }
 
 Write-Log "SQL Server connection established." "SUCCESS"
@@ -627,7 +672,7 @@ Write-Log "Applying Misconfig: Enabling ad hoc distributed queries" "VULN"
 Invoke-Sql "EXEC sp_configure 'Ad Hoc Distributed Queries', 1; RECONFIGURE"
 
 # Restart SQL service to apply login mode change
-Restart-Service -Name $sqlSvcName -Force -ErrorAction SilentlyContinue
+Restart-Service -Name $sqlSvcName -Force -ErrorAction Stop
 Start-Sleep -Seconds 8
 
 # ==============================================================================
@@ -654,13 +699,12 @@ $svcSqlLoginName = 'svc_sql'  # SQL login, not domain\svc_sql
 # --- MISCONFIG 5: Weak SQL logins matching domain weak password list ---
 Write-Log "Applying Misconfig: Creating SQL logins with weak passwords matching domain theme" "VULN"
 
-# Use credentials extracted from BadIIS web_config_backup.xml when available,
+# Use credentials extracted from BadIIS web_config_backup.xml (validated in 3C),
 # so the passwords an attacker finds in the IIS backup actually work on SQL.
-# Fall back to the same hardcoded values BadIIS would have generated.
 $sqlLogins = @(
-    @{ Name = "svc_webadmin"; Pass = if ($BadIISCredentials['svc_webadmin']) { $BadIISCredentials['svc_webadmin'] } else { "W3bAdm1n_$DomainNB!" } },
+    @{ Name = "svc_webadmin"; Pass = $BadIISCredentials['svc_webadmin'] },
     @{ Name = "svc_backup";   Pass = "Backup${ThisYear}!" },
-    @{ Name = "db_readonly";  Pass = if ($BadIISCredentials['db_readonly']) { $BadIISCredentials['db_readonly'] } else { "R3adOnly_Archive!" } },
+    @{ Name = "db_readonly";  Pass = $BadIISCredentials['db_readonly'] },
     @{ Name = "db_reports";   Pass = "R3ports${ThisYear}!" },
     @{ Name = "app_timesheet";Pass = "T1mesheet1!" },
     @{ Name = "app_inventory";Pass = "Inv3ntory!" },
@@ -953,68 +997,65 @@ CREATE TABLE LegacyPasswords (
 
 # Populate Employees from real AD users - using Manager relationships from AD
 # (same Manager DN approach as BadFS's New-PerformanceReviewContent)
-if ($ADMode -and $ADUsers.Count -gt 0) {
-    Write-Log "Populating TimesheetLegacy.Employees from AD (with manager org chart)..." "INFO"
+# $ADUsers is the validated employee set from section 3 (every one has a master
+# record and a DisplayName/Department/Title), so nothing below has a default.
+Write-Log "Populating TimesheetLegacy.Employees from AD (with manager org chart)..." "INFO"
 
-    # Add ManagerAccount column so timesheet approvals reflect real AD reporting chain
-    Invoke-Sql -Database "TimesheetLegacy" @"
+# Add ManagerAccount column so timesheet approvals reflect real AD reporting chain
+Invoke-Sql -Database "TimesheetLegacy" @"
 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Employees') AND name = 'ManagerAccount')
     ALTER TABLE Employees ADD ManagerAccount NVARCHAR(50)
 "@
 
-    Invoke-Sql -Database "TimesheetLegacy" @"
+Invoke-Sql -Database "TimesheetLegacy" @"
 IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id = OBJECT_ID('Employees') AND name = 'HireDate')
     ALTER TABLE Employees ADD HireDate DATE
 "@
 
-    if ($EmployeeBySam.Count -gt 0) {
-        Write-Log "Hourly rates will come from the employee master record" "INFO"
+Write-Log "Hourly rates will come from the employee master record" "INFO"
+
+# A company has a record for everybody, not for the first 150 people the
+# directory happened to return. Manager DNs resolve against every enabled
+# account, as before.
+$dnToSam = @{}
+foreach ($au in $AllEnabledADUsers) { if ($au.DistinguishedName) { $dnToSam[$au.DistinguishedName] = $au.SamAccountName } }
+
+$empStatements = [System.Collections.Generic.List[string]]::new()
+$empCount = 0
+foreach ($u in $ADUsers) {
+    $displayName = $u.DisplayName -replace "'","''"
+    $dept        = $u.Department -replace "'","''"
+    $title       = $u.Title -replace "'","''"
+    # Lab convention: mailbox addresses are sam@domain (BadderBlood does not set
+    # the AD mail attribute; the HR officer addresses below use the same rule).
+    $email       = "$($u.SamAccountName)@$DomainDNS"
+    $sam         = $u.SamAccountName -replace "'","''"
+
+    # Hashtable lookup, not a scan of every user for every user. A user with
+    # no manager (top of the org chart) genuinely has NULL here.
+    $managerSam = 'NULL'
+    if ($u.Manager -and $dnToSam.ContainsKey($u.Manager)) {
+        $managerSam = "'$($dnToSam[$u.Manager] -replace "'","''")'"
     }
 
-    # A company has a record for everybody, not for the first 150 people the
-    # directory happened to return.
-    $dnToSam = @{}
-    foreach ($au in $ADUsers) { if ($au.DistinguishedName) { $dnToSam[$au.DistinguishedName] = $au.SamAccountName } }
+    # One salary per person: straight from the master record.
+    $empRec = $EmployeeBySam[$u.SamAccountName]
+    if (-not $empRec.HourlyRate -or -not $empRec.HireDate) {
+        throw "Employee master record $MasterCsvPath row for '$($u.SamAccountName)' has an empty HourlyRate ('$($empRec.HourlyRate)') or HireDate ('$($empRec.HireDate)')."
+    }
+    $rate    = [decimal]$empRec.HourlyRate
+    $hireVal = "'$($empRec.HireDate)'"
 
-    $empStatements = [System.Collections.Generic.List[string]]::new()
-    $empCount = 0
-    foreach ($u in $ADUsers) {
-        if (-not $u.SamAccountName) { continue }
-        $displayName = if ($u.DisplayName) { $u.DisplayName -replace "'","''" } else { $u.SamAccountName }
-        $dept        = if ($u.Department) { $u.Department -replace "'","''" } else { 'General' }
-        $title       = if ($u.Title) { $u.Title -replace "'","''" } else { 'Staff' }
-        $email       = if ($u.EmailAddress) { $u.EmailAddress } else { "$($u.SamAccountName)@$DomainDNS" }
-        $sam         = $u.SamAccountName -replace "'","''"
-
-        # Hashtable lookup, not a scan of every user for every user.
-        $managerSam = 'NULL'
-        if ($u.Manager -and $dnToSam.ContainsKey($u.Manager)) {
-            $managerSam = "'$($dnToSam[$u.Manager] -replace "'","''")'"
-        }
-
-        # One salary per person: straight from the master record. Only a
-        # person missing from it falls back to a level-based estimate.
-        $empRec   = $EmployeeBySam[$u.SamAccountName]
-        $hireVal  = 'NULL'
-        if ($empRec) {
-            $rate = if ($empRec.HourlyRate) { [decimal]$empRec.HourlyRate } else { [math]::Round([int]$empRec.BaseSalary / 2080, 2) }
-            if ($empRec.HireDate) { $hireVal = "'$($empRec.HireDate)'" }
-        } else {
-            $lvl  = Get-TitleLevel -Title $title
-            $rate = [math]::Round((Get-LevelSalary -Level $lvl).Salary / 2080, 2)
-        }
-
-        $empStatements.Add(@"
+    $empStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM Employees WHERE ADSamAccount = '$sam')
 INSERT INTO Employees (ADSamAccount, DisplayName, Department, Title, Email, HireDate, HourlyRate, ManagerAccount)
 VALUES ('$sam', '$displayName', '$dept', '$title', '$email', $hireVal, $rate, $managerSam)
 "@)
-        $empCount++
-    }
-
-    [void](Invoke-SqlMany -Statements $empStatements -Database "TimesheetLegacy" -Label "employee records")
-    Write-Log "Inserted $empCount employees into TimesheetLegacy (with AD manager chain)." "SUCCESS"
+    $empCount++
 }
+
+[void](Invoke-SqlMany -Statements $empStatements -Database "TimesheetLegacy" -Label "employee records")
+Write-Log "Inserted $empCount employees into TimesheetLegacy (with AD manager chain)." "SUCCESS"
 
 # Populate LegacyPasswords (MD5 hashes - intentionally weak / crackable)
 Write-Log "Applying Misconfig: Populating LegacyPasswords table with MD5 unsalted hashes" "VULN"
@@ -1106,130 +1147,114 @@ CREATE TABLE BackgroundChecks (
 
 # Populate salary data from AD users, cross-referencing BadFS compensation and perf reviews
 # so the data in SQL matches what's sitting on the file share (realistic data consistency)
-if ($ADMode -and $ADUsers.Count -gt 0) {
-    Write-Log "Populating HRConfidential salary data from AD + BadFS cross-reference..." "INFO"
+# $ADUsers is the validated employee set (every one has a master record).
+Write-Log "Populating HRConfidential salary data from AD + BadFS cross-reference..." "INFO"
 
-    # Performance reviews are still indexed, but only so a salary row can cite
-    # where the matching document lives on the file share. The numbers come
-    # from the master record, not from parsing prose.
-    $fsPerfLookup = @{}
-    foreach ($pr in $BadFSPerfReviews) {
-        if ($pr.Name) { $fsPerfLookup[$pr.Name] = $pr }
+# Performance reviews are still indexed, but only so a salary row can cite
+# where the matching document lives on the file share. The numbers come
+# from the master record, not from parsing prose. Only the first 50 reviews
+# are indexed (section 3B), so most rows legitimately have no citation.
+$fsPerfLookup = @{}
+foreach ($pr in $BadFSPerfReviews) { $fsPerfLookup[$pr.Name] = $pr }
+
+$discCategories = @('Written Warning','Verbal Warning','PIP','Final Warning')
+# BadderBlood uses 'HRE' as the department acronym (not 'HR'); the AD
+# Department attribute holds the full name 'Human Relations'.
+# Users have no EmailAddress set, so construct address from SamAccountName + domain.
+$hrUsers = @($ADUsers | Where-Object { $_.Department -eq 'HRE' -or $_.Department -match 'Human Rel' } | Select-Object -First 5)
+if ($hrUsers.Count -eq 0) {
+    throw "No AD employees in the HR department (Department -eq 'HRE' or -match 'Human Rel') to act as HR officers on Disciplinary records. BadderBlood\AD_Data\AD_Departments.csv defines HRE 'Human Relations'; check that Invoke-BadderBlood.ps1 populated it."
+}
+$hrOfficers = @($hrUsers | ForEach-Object { "$($_.SamAccountName)@$DomainDNS" })
+
+$salStatements  = [System.Collections.Generic.List[string]]::new()
+$discStatements = [System.Collections.Generic.List[string]]::new()
+$bgStatements   = [System.Collections.Generic.List[string]]::new()
+
+foreach ($u in $ADUsers) {
+    $displayName = $u.DisplayName -replace "'","''"
+    $dept  = $u.Department -replace "'","''"
+    $title = $u.Title -replace "'","''"
+    $sam   = $u.SamAccountName -replace "'","''"
+
+    # A user with no manager (top of the org chart) genuinely has NULL here.
+    $managerSam = $null
+    if ($u.Manager -and $dnToSam.ContainsKey($u.Manager)) {
+        $managerSam = $dnToSam[$u.Manager] -replace "'","''"
+    }
+    $mgrValue = if ($managerSam) { "'$managerSam'" } else { "NULL" }
+
+    $perfMatch = $fsPerfLookup[$u.DisplayName]
+
+    # One salary per person, from the master record.
+    $empRec = $EmployeeBySam[$u.SamAccountName]
+    foreach ($col in @('BaseSalary','BonusPct','LastReviewDate','WrittenWarnings','OnPIP')) {
+        if ([string]::IsNullOrEmpty([string]$empRec.$col)) {
+            throw "Employee master record $MasterCsvPath row for '$($u.SamAccountName)' has an empty $col."
+        }
+    }
+    $salary    = [int]$empRec.BaseSalary
+    $bonus     = [int][double]$empRec.BonusPct
+    $reviewVal = "'$($empRec.LastReviewDate)'"
+
+    # Add note cross-referencing the BadFS perf review when one was indexed
+    $noteVal = ''
+    if ($perfMatch) {
+        $noteVal = "Perf review on file share: $($perfMatch.FilePath -replace "'","''" -replace '\','/') | Rating: $($perfMatch.Rating)/5"
     }
 
-    $discCategories = @('Written Warning','Verbal Warning','PIP','Final Warning')
-    # BadderBlood uses 'HRE' as the department acronym (not 'HR').
-    # Users have no EmailAddress set, so construct address from SamAccountName + domain.
-    $hrUsers = $ADUsers | Where-Object { $_.Department -eq 'HRE' -or $_.Department -match 'Human Rel' } | Select-Object -First 5
-    $hrOfficers = if ($hrUsers.Count -gt 0) {
-        $hrUsers | ForEach-Object { "$($_.SamAccountName)@$DomainDNS" }
-    } else {
-        @("hr_admin@$DomainDNS", "helpdesk@$DomainDNS")
-    }
-
-    $salStatements  = [System.Collections.Generic.List[string]]::new()
-    $discStatements = [System.Collections.Generic.List[string]]::new()
-    $bgStatements   = [System.Collections.Generic.List[string]]::new()
-
-    $dnToSam2 = @{}
-    foreach ($au in $ADUsers) { if ($au.DistinguishedName) { $dnToSam2[$au.DistinguishedName] = $au.SamAccountName } }
-
-    foreach ($u in $ADUsers) {
-        if (-not $u.SamAccountName) { continue }
-        $displayName = if ($u.DisplayName) { $u.DisplayName -replace "'","''" } else { $u.SamAccountName }
-        $dept  = if ($u.Department) { $u.Department -replace "'","''" } else { 'General' }
-        $title = if ($u.Title) { $u.Title -replace "'","''" } else { 'Staff' }
-        $sam   = $u.SamAccountName -replace "'","''"
-
-        $managerSam = $null
-        if ($u.Manager -and $dnToSam2.ContainsKey($u.Manager)) {
-            $managerSam = $dnToSam2[$u.Manager] -replace "'","''"
-        }
-        $mgrValue = if ($managerSam) { "'$managerSam'" } else { "NULL" }
-
-        $perfMatch = $fsPerfLookup[$u.DisplayName]
-
-        # One salary per person, from the master record.
-        $empRec = $EmployeeBySam[$u.SamAccountName]
-        if ($empRec) {
-            $salary     = [int]$empRec.BaseSalary
-            $bonus      = [int][double]$empRec.BonusPct
-            $reviewDate = if ($empRec.LastReviewDate) { $empRec.LastReviewDate } else { $null }
-        } else {
-            $lvlComp    = Get-LevelSalary -Level (Get-TitleLevel -Title $title)
-            $salary     = $lvlComp.Salary
-            $bonus      = $lvlComp.BonusPct
-            $reviewDate = $null
-        }
-
-        # Add note cross-referencing the BadFS file share and perf review if they exist
-        $reviewVal = if ($reviewDate) { "'$reviewDate'" } else { "'$(Get-Date -Format 'yyyy')-04-01'" }
-
-        $noteVal = ''
-        if ($perfMatch) {
-            $noteVal = "Perf review on file share: $($perfMatch.FilePath -replace "'","''" -replace '\\','/') | Rating: $($perfMatch.Rating)/5"
-        }
-
-        $salStatements.Add(@"
+    $salStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM EmployeeSalaries WHERE ADSamAccount = '$sam')
 INSERT INTO EmployeeSalaries (ADSamAccount, DisplayName, Department, Title, AnnualSalary, BonusPct, ReviewDate, ManagerAccount, Notes)
 VALUES ('$sam', '$displayName', '$dept', '$title', $salary, $bonus, $reviewVal, $mgrValue, '$noteVal')
 "@)
 
-        # Who has a disciplinary record is not a dice roll here either: the
-        # master record already says how many warnings each person has.
-        $warnCount = 0
-        if ($empRec) {
-            $warnCount = [int]$empRec.WrittenWarnings
-            if ($empRec.OnPIP -eq 'Yes') { $warnCount++ }
-        } elseif ((Get-Random -Min 1 -Max 13) -eq 1) {
-            $warnCount = 1
-        }
+    # Who has a disciplinary record is not a dice roll here either: the
+    # master record already says how many warnings each person has.
+    $warnCount = [int]$empRec.WrittenWarnings
+    if ($empRec.OnPIP -eq 'Yes') { $warnCount++ }
 
-        for ($w = 0; $w -lt [Math]::Min($warnCount, 3); $w++) {
-            $cat = if ($empRec -and $empRec.OnPIP -eq 'Yes' -and $w -eq 0) { 'PIP' } else { $discCategories | Get-Random }
-            $hro = ($hrOfficers | Get-Random) -replace "'","''"
-            $discStatements.Add(@"
+    for ($w = 0; $w -lt [Math]::Min($warnCount, 3); $w++) {
+        $cat = if ($empRec.OnPIP -eq 'Yes' -and $w -eq 0) { 'PIP' } else { $discCategories | Get-Random }
+        $hro = ($hrOfficers | Get-Random) -replace "'","''"
+        $discStatements.Add(@"
 INSERT INTO Disciplinary (ADSamAccount, IncidentDate, Category, Description, HROfficer)
 VALUES ('$sam', DATEADD(day, -$(Get-Random -Min 30 -Max 730), GETDATE()),
-        '$cat', 'Performance / conduct issue per manager escalation. See personnel file on \\$env:COMPUTERNAME\CorpData\Users\$sam\',
+        '$cat', 'Performance / conduct issue per manager escalation. See personnel file on \$env:COMPUTERNAME\CorpData\Users\$sam\',
         '$hro')
 "@)
-        }
     }
+}
 
-    # Background checks for everybody. SSN, date of birth, the check date and
-    # its result all come from the master record, so HR's copy agrees with the
-    # roster sitting on the file share.
-    foreach ($u in $ADUsers) {
-        if (-not $u.SamAccountName) { continue }
-        $sam = $u.SamAccountName -replace "'","''"
-        $rec = $EmployeeBySam[$u.SamAccountName]
+# Background checks for everybody. SSN, date of birth, the check date and
+# its result all come from the master record, so HR's copy agrees with the
+# roster sitting on the file share.
+foreach ($u in $ADUsers) {
+    $sam = $u.SamAccountName -replace "'","''"
+    $rec = $EmployeeBySam[$u.SamAccountName]
 
-        if ($rec -and $rec.SSN -and $rec.SSN -match '(\d{4})$') { $ssn4 = $Matches[1] }
-        else { $ssn4 = Get-Random -Minimum 1000 -Maximum 9999 }
+    if ([string]$rec.SSN -notmatch '(\d{4})$') {
+        throw "Employee master record $MasterCsvPath row for '$($u.SamAccountName)' has no SSN ending in 4 digits (SSN '$($rec.SSN)')."
+    }
+    $ssn4 = $Matches[1]
+    if (-not $rec.DateOfBirth -or -not $rec.BackgroundCheckDate -or -not $rec.BackgroundCheckResult) {
+        throw "Employee master record $MasterCsvPath row for '$($u.SamAccountName)' has an empty DateOfBirth ('$($rec.DateOfBirth)'), BackgroundCheckDate ('$($rec.BackgroundCheckDate)') or BackgroundCheckResult ('$($rec.BackgroundCheckResult)')."
+    }
+    $dob      = $rec.DateOfBirth
+    $checkVal = "'$($rec.BackgroundCheckDate)'"
+    # The master record says 'Clear'; HR's vendor system records that as PASS.
+    $result = if ($rec.BackgroundCheckResult -eq 'Clear') { 'PASS' } else { ($rec.BackgroundCheckResult -replace "'","''") }
 
-        if ($rec -and $rec.DateOfBirth) { $dob = $rec.DateOfBirth }
-        else { $dob = Get-Date (Get-Date).AddYears(-(Get-Random -Min 25 -Max 55)) -Format 'yyyy-MM-dd' }
-
-        $checkVal = if ($rec -and $rec.BackgroundCheckDate) { "'$($rec.BackgroundCheckDate)'" }
-                    else { "DATEADD(day, -$(Get-Random -Min 180 -Max 1800), GETDATE())" }
-
-        $result = if ($rec -and $rec.BackgroundCheckResult -and $rec.BackgroundCheckResult -ne 'Clear') {
-                      ($rec.BackgroundCheckResult -replace "'","''")
-                  } else { 'PASS' }
-
-        $bgStatements.Add(@"
+    $bgStatements.Add(@"
 IF NOT EXISTS (SELECT 1 FROM BackgroundChecks WHERE ADSamAccount = '$sam')
 INSERT INTO BackgroundChecks (ADSamAccount, CheckDate, Vendor, SSN_Last4, DOB, Result)
 VALUES ('$sam', $checkVal, 'Sterling Background Corp', '$ssn4', '$dob', '$result')
 "@)
-    }
-
-    [void](Invoke-SqlMany -Statements $salStatements  -Database "HRConfidential" -Label "salary records")
-    [void](Invoke-SqlMany -Statements $discStatements -Database "HRConfidential" -Label "disciplinary records")
-    [void](Invoke-SqlMany -Statements $bgStatements   -Database "HRConfidential" -Label "background checks")
 }
+
+[void](Invoke-SqlMany -Statements $salStatements  -Database "HRConfidential" -Label "salary records")
+[void](Invoke-SqlMany -Statements $discStatements -Database "HRConfidential" -Label "disciplinary records")
+[void](Invoke-SqlMany -Statements $bgStatements   -Database "HRConfidential" -Label "background checks")
 
 # --- MISCONFIG 10: PUBLIC can SELECT salary data ---
 Write-Log "Applying Misconfig: Granting PUBLIC SELECT on HRConfidential.EmployeeSalaries" "VULN"
@@ -1274,14 +1299,11 @@ CREATE TABLE OldConnectionStrings (
 "@
 
 # Use real AD users from BDE (Business Development) department as sales reps
-$salesReps = @()
-if ($ADMode) {
-    $bdeUsers = $ADUsers | Where-Object { $_.Department -match 'BDE|Sales|Business' } | Select-Object -First 12
-    if ($bdeUsers.Count -gt 0) {
-        $salesReps = $bdeUsers | ForEach-Object { $_.DisplayName -replace "'","''" }
-    }
+$salesReps = @($ADUsers | Where-Object { $_.Department -match 'BDE|Sales|Business' } | Select-Object -First 12 |
+               ForEach-Object { $_.DisplayName -replace "'","''" })
+if ($salesReps.Count -eq 0) {
+    throw "No AD employees in Business Development (Department -match 'BDE|Sales|Business') to use as BoxArchive2019 sales reps. BadderBlood\AD_Data\AD_Departments.csv defines BDE 'Business Development'; check that Invoke-BadderBlood.ps1 populated it."
 }
-if ($salesReps.Count -eq 0) { $salesReps = @('SalesRep_1','SalesRep_2','SalesRep_3','SalesRep_4','SalesRep_5') }
 
 # Build the SalesRep CASE statement dynamically from real AD users
 $repCases = ""
@@ -1289,11 +1311,10 @@ for ($r = 0; $r -lt [Math]::Min($salesReps.Count, 12); $r++) {
     $repCases += "WHEN $r THEN '$($salesReps[$r])' "
 }
 
-# Use real AD office locations for region if available
-$regionValues = @('Midwest','Northeast','South','West')
-if ($ADMode) {
-    $adOffices = $ADUsers | Where-Object { $_.Office } | Select-Object -ExpandProperty Office -Unique | Select-Object -First 6
-    if ($adOffices.Count -ge 2) { $regionValues = $adOffices }
+# Use real AD office locations for region
+$regionValues = @($ADUsers | Where-Object { $_.Office } | Select-Object -ExpandProperty Office -Unique | Select-Object -First 6)
+if ($regionValues.Count -lt 2) {
+    throw "Need at least 2 distinct AD Office values among employees for BoxArchive2019 regions, found $($regionValues.Count) ($($regionValues -join ', ')). Offices come from BadderBlood\AD_Data\offices.csv via CreateUsers.ps1; check the Office attribute on users in $DomainDN."
 }
 $regionCases = ""
 for ($r = 0; $r -lt $regionValues.Count; $r++) {
@@ -1414,19 +1435,28 @@ END
 
 Write-Log "Creating SQL Agent jobs with privileged execution contexts..." "INFO"
 
-# Ensure SQL Agent is running
-$agentSvcName = if ($SqlInstance -like '*\*') { "SQLAGENT`$$($SqlInstance.Split('\')[1])" } else { "SQLSERVERAGENT" }
-$agentSvc = Get-Service -Name $agentSvcName -ErrorAction SilentlyContinue
-if (-not $agentSvc) {
-    # SQL Server Express ships without SQL Agent, so an "Agent job running as
-    # a privileged account" misconfiguration cannot exist on this instance.
-    # Creating the jobs anyway leaves a finding in the answer key that nobody
-    # can ever find. Simulator Phase 2 already falls back to Windows scheduled
-    # tasks for the same activity.
-    Write-Log "SQL Server Agent is not installed (Express edition) - skipping Agent job misconfigurations. Simulator Phase 2 generates this activity with Windows scheduled tasks instead." "WARNING"
+# Capability branch, decided by the instance's actual edition: SQL Server
+# Express (EngineEdition 4) has no usable SQL Agent, so an "Agent job running
+# as a privileged account" misconfiguration cannot exist on this instance.
+# Creating the jobs anyway leaves a finding in the answer key that nobody can
+# ever find. Simulator Phase 2 generates the same activity with Windows
+# scheduled tasks instead. Any other edition MUST have the Agent service.
+$agentSvcName = if ($SqlInstanceName -ne 'MSSQLSERVER') { "SQLAGENT`$$SqlInstanceName" } else { "SQLSERVERAGENT" }
+$editionRow = @(Invoke-SqlQuery "SELECT CAST(SERVERPROPERTY('EngineEdition') AS INT) AS EngineEdition, CAST(SERVERPROPERTY('Edition') AS NVARCHAR(128)) AS Edition")
+if ($editionRow.Count -ne 1) {
+    throw "SERVERPROPERTY('EngineEdition') query on $SqlInstance returned $($editionRow.Count) rows, expected 1."
+}
+$sqlEngineEdition = [int]$editionRow[0].EngineEdition
+$sqlEditionName   = [string]$editionRow[0].Edition
+if ($sqlEngineEdition -eq 4) {
+    Write-Log "NOT CREATED: SQL Agent job misconfiguration 12 ('SBF - Nightly Inventory Export' and 'SBF - HR Report Weekly', both owned by sa)." "WARNING"
+    Write-Log "Reason: $SqlInstance is $sqlEditionName (EngineEdition 4 = Express), which has no SQL Server Agent. Simulator Phase 2 generates this activity with Windows scheduled tasks instead. Any answer key entry for these Agent jobs does not apply to this instance." "WARNING"
 } else {
-    Set-Service -Name $agentSvcName -StartupType Automatic
-    Start-Service -Name $agentSvcName -ErrorAction SilentlyContinue
+    if (-not (Test-ServiceExists -Name $agentSvcName)) {
+        throw "SQL Server Agent service '$agentSvcName' does not exist, but $SqlInstance is $sqlEditionName (EngineEdition $sqlEngineEdition), which should include it. Cannot create the Agent job misconfigurations."
+    }
+    Set-Service -Name $agentSvcName -StartupType Automatic -ErrorAction Stop
+    Start-Service -Name $agentSvcName -ErrorAction Stop
 
 # --- MISCONFIG 12: SQL Agent job running xp_cmdshell as sa ---
 Write-Log "Applying Misconfig: Creating SQL Agent job that runs OS commands as sa" "VULN"
@@ -1486,6 +1516,7 @@ BEGIN
 END
 "@
 
+Write-Log "Created SQL Agent jobs 'SBF - Nightly Inventory Export' and 'SBF - HR Report Weekly' (owner sa) on $SqlInstance." "SUCCESS"
 }   # end: SQL Agent present
 
 # ==============================================================================
@@ -1579,50 +1610,51 @@ Set-Content -Path "$reportsPath\sql_instance_config.ini" -Value $sqlConfig
 Write-Log "Checking for BadIIS (SpringfieldBoxFactory) site to deploy SQL web apps..." "INFO"
 
 $iisBasePath = "C:\inetpub\SpringfieldBoxFactory"
-if (Test-Path $iisBasePath) {
-    Write-Log "BadIIS site found. Deploying SQL-backed web applications..." "SUCCESS"
+if (-not (Test-Path -LiteralPath $iisBasePath -PathType Container)) {
+    Write-Log "BadIIS site not found at $iisBasePath. Run ADServices\BadIIS.ps1 on this host before BadSQL.ps1 - the SQL web apps (/apps/inventory, /apps/timesheet, /apps/hr, /apps/orders) and /it_docs/sql/ are deployed into it." "ERROR"
+    exit 1
+}
+Write-Log "BadIIS site found. Deploying SQL-backed web applications..." "SUCCESS"
 
-    # Build the password strings that match what BadIIS generated (or our defaults)
-    $svcWebadminPass = if ($BadIISCredentials['svc_webadmin']) { $BadIISCredentials['svc_webadmin'] } else { "W3bAdm1n_$DomainNB!" }
-    $appInventoryPass = "Inv3ntory!"
-    $appTimesheetPass = "T1mesheet1!"
+# Build the password strings that match what BadIIS generated (validated in 3C)
+$svcWebadminPass = $BadIISCredentials['svc_webadmin']
+$appInventoryPass = "Inv3ntory!"
+$appTimesheetPass = "T1mesheet1!"
 
-    # --- Create directory structure ---
-    $appDirs = @(
-        "$iisBasePath\apps",
-        "$iisBasePath\apps\inventory",
-        "$iisBasePath\apps\timesheet",
-        "$iisBasePath\apps\hr",
-        "$iisBasePath\apps\orders",
-        "$iisBasePath\it_docs\sql"
-    )
-    foreach ($dir in $appDirs) {
-        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    }
+# --- Create directory structure ---
+$appDirs = @(
+    "$iisBasePath\apps",
+    "$iisBasePath\apps\inventory",
+    "$iisBasePath\apps\timesheet",
+    "$iisBasePath\apps\hr",
+    "$iisBasePath\apps\orders",
+    "$iisBasePath\it_docs\sql"
+)
+foreach ($dir in $appDirs) {
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+}
 
-    # ===================================================================
-    # 18A. NAIL INVENTORY LOOKUP - SQL-injection-vulnerable search form
-    # ===================================================================
-    # MISCONFIG: Connection string hardcoded in HTML comment. Search param
-    # is passed directly to usp_SearchInventory (dynamic SQL, no sanitization).
+# ===================================================================
+# 18A. NAIL INVENTORY LOOKUP - SQL-injection-vulnerable search form
+# ===================================================================
+# MISCONFIG: Connection string hardcoded in HTML comment. Search param
+# is passed directly to usp_SearchInventory (dynamic SQL, no sanitization).
 
-    Write-Log "Deploying Nail Inventory Lookup web app (/apps/inventory/)" "INFO"
-    Write-Log "Applying Misconfig: Inventory app has SQL injection via search form" "VULN"
+Write-Log "Deploying Nail Inventory Lookup web app (/apps/inventory/)" "INFO"
+Write-Log "Applying Misconfig: Inventory app has SQL injection via search form" "VULN"
 
-    # Build a real inventory HTML table from the DB data for the default view
-    $inventoryRows = ""
-    if ($ADMode) {
-        # We'll embed a static snapshot so the page works without ASP.NET
-        $invData = Invoke-SqlQuery -Database "NailInventoryDB" "SELECT TOP 20 nt.TypeCode, nt.Description, nt.GaugeMM, nt.Material, nt.UnitCostUSD, i.QuantityOnHand, i.WarehouseZone, s.SupplierName FROM Inventory i JOIN NailTypes nt ON i.NailTypeID = nt.NailTypeID JOIN Suppliers s ON i.SupplierID = s.SupplierID ORDER BY nt.TypeCode"
-        foreach ($row in $invData) {
-            $inventoryRows += "<tr><td>$($row.TypeCode)</td><td>$($row.Description)</td><td>$($row.GaugeMM)</td><td>$($row.Material)</td><td>`$$($row.UnitCostUSD)</td><td>$($row.QuantityOnHand)</td><td>$($row.WarehouseZone)</td><td>$($row.SupplierName)</td></tr>`n"
-        }
-    }
-    if (-not $inventoryRows) {
-        $inventoryRows = "<tr><td colspan='8'>No data loaded - connect to $SqlInstance to query NailInventoryDB</td></tr>"
-    }
+# Build a real inventory HTML table from the DB data for the default view
+$inventoryRows = ""
+# We'll embed a static snapshot so the page works without ASP.NET
+$invData = Invoke-SqlQuery -Database "NailInventoryDB" "SELECT TOP 20 nt.TypeCode, nt.Description, nt.GaugeMM, nt.Material, nt.UnitCostUSD, i.QuantityOnHand, i.WarehouseZone, s.SupplierName FROM Inventory i JOIN NailTypes nt ON i.NailTypeID = nt.NailTypeID JOIN Suppliers s ON i.SupplierID = s.SupplierID ORDER BY nt.TypeCode"
+if (-not $invData) {
+    throw "Query for the /apps/ snapshot returned no rows from [NailInventoryDB] on $SqlInstance - the tables populated earlier in this script are empty."
+}
+foreach ($row in $invData) {
+    $inventoryRows += "<tr><td>$($row.TypeCode)</td><td>$($row.Description)</td><td>$($row.GaugeMM)</td><td>$($row.Material)</td><td>`$$($row.UnitCostUSD)</td><td>$($row.QuantityOnHand)</td><td>$($row.WarehouseZone)</td><td>$($row.SupplierName)</td></tr>`n"
+}
 
-    $inventoryHtml = @"
+$inventoryHtml = @"
 <!DOCTYPE html>
 <html>
 <head>
@@ -1708,32 +1740,30 @@ User Id=app_inventory  (has EXECUTE on usp_SearchInventory)
 </body>
 </html>
 "@
-    Set-Content -Path "$iisBasePath\apps\inventory\index.html" -Value $inventoryHtml
+Set-Content -Path "$iisBasePath\apps\inventory\index.html" -Value $inventoryHtml
 
-    # ===================================================================
-    # 18B. TIMESHEET VIEWER - leaks employee data + hardcoded creds
-    # ===================================================================
-    # MISCONFIG: Page embeds real employee names/departments/hourly rates from the DB.
-    # Connection string in HTML source. Links directly to TimesheetLegacy data.
+# ===================================================================
+# 18B. TIMESHEET VIEWER - leaks employee data + hardcoded creds
+# ===================================================================
+# MISCONFIG: Page embeds real employee names/departments/hourly rates from the DB.
+# Connection string in HTML source. Links directly to TimesheetLegacy data.
 
-    Write-Log "Deploying Timesheet Viewer web app (/apps/timesheet/)" "INFO"
-    Write-Log "Applying Misconfig: Timesheet app leaks employee PII and embeds SQL credentials" "VULN"
+Write-Log "Deploying Timesheet Viewer web app (/apps/timesheet/)" "INFO"
+Write-Log "Applying Misconfig: Timesheet app leaks employee PII and embeds SQL credentials" "VULN"
 
-    # Build real employee table from TimesheetLegacy
-    $tsRows = ""
-    if ($ADMode) {
-        $empData = Invoke-SqlQuery -Database "TimesheetLegacy" "SELECT TOP 30 e.ADSamAccount, e.DisplayName, e.Department, e.Title, e.HourlyRate, e.ManagerAccount, (SELECT TOP 1 te.WeekEnding FROM TimesheetEntries te WHERE te.EmployeeID = e.EmployeeID ORDER BY te.WeekEnding DESC) AS LastTimesheet FROM Employees e WHERE e.IsActive = 1 ORDER BY e.Department, e.DisplayName"
-        foreach ($row in $empData) {
-            $lastTs = if ($row.LastTimesheet) { ([datetime]$row.LastTimesheet).ToString('yyyy-MM-dd') } else { 'N/A' }
-            $mgrDisplay = if ($row.ManagerAccount -and $row.ManagerAccount -ne [DBNull]::Value) { $row.ManagerAccount } else { '-' }
-            $tsRows += "<tr><td>$($row.ADSamAccount)</td><td>$($row.DisplayName)</td><td>$($row.Department)</td><td>$($row.Title)</td><td>`$$($row.HourlyRate)/hr</td><td>$mgrDisplay</td><td>$lastTs</td></tr>`n"
-        }
-    }
-    if (-not $tsRows) {
-        $tsRows = "<tr><td colspan='7'>No data loaded - connect to $SqlInstance to query TimesheetLegacy</td></tr>"
-    }
+# Build real employee table from TimesheetLegacy
+$tsRows = ""
+$empData = Invoke-SqlQuery -Database "TimesheetLegacy" "SELECT TOP 30 e.ADSamAccount, e.DisplayName, e.Department, e.Title, e.HourlyRate, e.ManagerAccount, (SELECT TOP 1 te.WeekEnding FROM TimesheetEntries te WHERE te.EmployeeID = e.EmployeeID ORDER BY te.WeekEnding DESC) AS LastTimesheet FROM Employees e WHERE e.IsActive = 1 ORDER BY e.Department, e.DisplayName"
+if (-not $empData) {
+    throw "Query for the /apps/ snapshot returned no rows from [TimesheetLegacy] on $SqlInstance - the tables populated earlier in this script are empty."
+}
+foreach ($row in $empData) {
+    $lastTs = if ($row.LastTimesheet) { ([datetime]$row.LastTimesheet).ToString('yyyy-MM-dd') } else { 'N/A' }
+    $mgrDisplay = if ($row.ManagerAccount -and $row.ManagerAccount -ne [DBNull]::Value) { $row.ManagerAccount } else { '-' }
+    $tsRows += "<tr><td>$($row.ADSamAccount)</td><td>$($row.DisplayName)</td><td>$($row.Department)</td><td>$($row.Title)</td><td>`$$($row.HourlyRate)/hr</td><td>$mgrDisplay</td><td>$lastTs</td></tr>`n"
+}
 
-    $timesheetHtml = @"
+$timesheetHtml = @"
 <!DOCTYPE html>
 <html>
 <head>
@@ -1823,32 +1853,30 @@ File share data for these employees is at: \\$env:COMPUTERNAME\CorpData\Users\
 </body>
 </html>
 "@
-    Set-Content -Path "$iisBasePath\apps\timesheet\index.html" -Value $timesheetHtml
+Set-Content -Path "$iisBasePath\apps\timesheet\index.html" -Value $timesheetHtml
 
-    # ===================================================================
-    # 18B2. HR SALARY PORTAL - exposes HRConfidential data + creds
-    # ===================================================================
-    # MISCONFIG: Page embeds real salary/bonus data from HRConfidential.
-    # Connection string for svc_webadmin in HTML source. PUBLIC has SELECT.
+# ===================================================================
+# 18B2. HR SALARY PORTAL - exposes HRConfidential data + creds
+# ===================================================================
+# MISCONFIG: Page embeds real salary/bonus data from HRConfidential.
+# Connection string for svc_webadmin in HTML source. PUBLIC has SELECT.
 
-    Write-Log "Deploying HR Salary Portal web app (/apps/hr/)" "INFO"
-    Write-Log "Applying Misconfig: HR portal exposes salary data and embeds svc_webadmin credentials" "VULN"
+Write-Log "Deploying HR Salary Portal web app (/apps/hr/)" "INFO"
+Write-Log "Applying Misconfig: HR portal exposes salary data and embeds svc_webadmin credentials" "VULN"
 
-    # Build real salary table from HRConfidential
-    $hrRows = ""
-    if ($ADMode) {
-        $hrData = Invoke-SqlQuery -Database "HRConfidential" "SELECT TOP 40 ADSamAccount, DisplayName, Department, Title, AnnualSalary, BonusPct, ManagerAccount, ReviewDate FROM EmployeeSalaries ORDER BY Department, DisplayName"
-        foreach ($row in $hrData) {
-            $mgrDisplay = if ($row.ManagerAccount -and $row.ManagerAccount -ne [DBNull]::Value) { $row.ManagerAccount } else { '-' }
-            $reviewDate = if ($row.ReviewDate) { ([datetime]$row.ReviewDate).ToString('yyyy-MM-dd') } else { 'N/A' }
-            $hrRows += "<tr><td>$($row.ADSamAccount)</td><td>$($row.DisplayName)</td><td>$($row.Department)</td><td>$($row.Title)</td><td>`$$('{0:N0}' -f $row.AnnualSalary)</td><td>$($row.BonusPct)%</td><td>$mgrDisplay</td><td>$reviewDate</td></tr>`n"
-        }
-    }
-    if (-not $hrRows) {
-        $hrRows = "<tr><td colspan='8'>No data loaded - connect to $SqlInstance to query HRConfidential</td></tr>"
-    }
+# Build real salary table from HRConfidential
+$hrRows = ""
+$hrData = Invoke-SqlQuery -Database "HRConfidential" "SELECT TOP 40 ADSamAccount, DisplayName, Department, Title, AnnualSalary, BonusPct, ManagerAccount, ReviewDate FROM EmployeeSalaries ORDER BY Department, DisplayName"
+if (-not $hrData) {
+    throw "Query for the /apps/ snapshot returned no rows from [HRConfidential] on $SqlInstance - the tables populated earlier in this script are empty."
+}
+foreach ($row in $hrData) {
+    $mgrDisplay = if ($row.ManagerAccount -and $row.ManagerAccount -ne [DBNull]::Value) { $row.ManagerAccount } else { '-' }
+    $reviewDate = if ($row.ReviewDate) { ([datetime]$row.ReviewDate).ToString('yyyy-MM-dd') } else { 'N/A' }
+    $hrRows += "<tr><td>$($row.ADSamAccount)</td><td>$($row.DisplayName)</td><td>$($row.Department)</td><td>$($row.Title)</td><td>`$$('{0:N0}' -f $row.AnnualSalary)</td><td>$($row.BonusPct)%</td><td>$mgrDisplay</td><td>$reviewDate</td></tr>`n"
+}
 
-    $hrHtml = @"
+$hrHtml = @"
 <!DOCTYPE html>
 <html>
 <head>
@@ -1938,31 +1966,29 @@ File share cross-reference: \\$env:COMPUTERNAME\CorpData\Public_Company_Data\
 </body>
 </html>
 "@
-    Set-Content -Path "$iisBasePath\apps\hr\index.html" -Value $hrHtml
+Set-Content -Path "$iisBasePath\apps\hr\index.html" -Value $hrHtml
 
-    # ===================================================================
-    # 18B3. BOX ORDER ARCHIVE - exposes BoxArchive2019 + old connection strings
-    # ===================================================================
-    # MISCONFIG: Page shows archived order data and references the OldConnectionStrings
-    # table which contains plaintext credentials for multiple databases.
+# ===================================================================
+# 18B3. BOX ORDER ARCHIVE - exposes BoxArchive2019 + old connection strings
+# ===================================================================
+# MISCONFIG: Page shows archived order data and references the OldConnectionStrings
+# table which contains plaintext credentials for multiple databases.
 
-    Write-Log "Deploying Box Order Archive web app (/apps/orders/)" "INFO"
-    Write-Log "Applying Misconfig: Order archive references OldConnectionStrings table with plaintext creds" "VULN"
+Write-Log "Deploying Box Order Archive web app (/apps/orders/)" "INFO"
+Write-Log "Applying Misconfig: Order archive references OldConnectionStrings table with plaintext creds" "VULN"
 
-    # Build archived orders table from BoxArchive2019
-    $orderRows = ""
-    if ($ADMode) {
-        $orderData = Invoke-SqlQuery -Database "BoxArchive2019" "SELECT TOP 30 CustomerName, OrderDate, BoxType, Quantity, UnitPriceUSD, TotalUSD, SalesRep, Region FROM ArchivedOrders ORDER BY OrderDate DESC"
-        foreach ($row in $orderData) {
-            $orderDate = if ($row.OrderDate) { ([datetime]$row.OrderDate).ToString('yyyy-MM-dd') } else { 'N/A' }
-            $orderRows += "<tr><td>$($row.CustomerName)</td><td>$orderDate</td><td>$($row.BoxType)</td><td>$($row.Quantity)</td><td>`$$('{0:N2}' -f $row.UnitPriceUSD)</td><td>`$$('{0:N2}' -f $row.TotalUSD)</td><td>$($row.SalesRep)</td><td>$($row.Region)</td></tr>`n"
-        }
-    }
-    if (-not $orderRows) {
-        $orderRows = "<tr><td colspan='8'>No data loaded - connect to $SqlInstance to query BoxArchive2019</td></tr>"
-    }
+# Build archived orders table from BoxArchive2019
+$orderRows = ""
+$orderData = Invoke-SqlQuery -Database "BoxArchive2019" "SELECT TOP 30 CustomerName, OrderDate, BoxType, Quantity, UnitPriceUSD, TotalUSD, SalesRep, Region FROM ArchivedOrders ORDER BY OrderDate DESC"
+if (-not $orderData) {
+    throw "Query for the /apps/ snapshot returned no rows from [BoxArchive2019] on $SqlInstance - the tables populated earlier in this script are empty."
+}
+foreach ($row in $orderData) {
+    $orderDate = if ($row.OrderDate) { ([datetime]$row.OrderDate).ToString('yyyy-MM-dd') } else { 'N/A' }
+    $orderRows += "<tr><td>$($row.CustomerName)</td><td>$orderDate</td><td>$($row.BoxType)</td><td>$($row.Quantity)</td><td>`$$('{0:N2}' -f $row.UnitPriceUSD)</td><td>`$$('{0:N2}' -f $row.TotalUSD)</td><td>$($row.SalesRep)</td><td>$($row.Region)</td></tr>`n"
+}
 
-    $ordersHtml = @"
+$ordersHtml = @"
 <!DOCTYPE html>
 <html>
 <head>
@@ -2053,13 +2079,13 @@ Query to view: SELECT * FROM BoxArchive2019.dbo.OldConnectionStrings
 </body>
 </html>
 "@
-    Set-Content -Path "$iisBasePath\apps\orders\index.html" -Value $ordersHtml
+Set-Content -Path "$iisBasePath\apps\orders\index.html" -Value $ordersHtml
 
-    # ===================================================================
-    # 18C. /apps/ INDEX - links to all apps
-    # ===================================================================
+# ===================================================================
+# 18C. /apps/ INDEX - links to all apps
+# ===================================================================
 
-    $appsIndexHtml = @"
+$appsIndexHtml = @"
 <!DOCTYPE html>
 <html>
 <head>
@@ -2121,15 +2147,15 @@ Query to view: SELECT * FROM BoxArchive2019.dbo.OldConnectionStrings
 </body>
 </html>
 "@
-    Set-Content -Path "$iisBasePath\apps\index.html" -Value $appsIndexHtml
+Set-Content -Path "$iisBasePath\apps\index.html" -Value $appsIndexHtml
 
-    # ===================================================================
-    # 18D. SQL IT DOCS (same as before - DBA carelessly left in web root)
-    # ===================================================================
+# ===================================================================
+# 18D. SQL IT DOCS (same as before - DBA carelessly left in web root)
+# ===================================================================
 
-    $sqlDocsPath = "$iisBasePath\it_docs\sql"
+$sqlDocsPath = "$iisBasePath\it_docs\sql"
 
-    $sqlOverview = @"
+$sqlOverview = @"
 SPRINGFIELD BOX FACTORY - SQL SERVER ENVIRONMENT
 ================================================
 Instance:       $SqlInstance
@@ -2174,9 +2200,9 @@ KNOWN ISSUES (from last security scan):
 Remediation assigned to: $ITDirectorName (ITS ticket #7001, #7002, #7003)
 File share cross-reference: \\$env:COMPUTERNAME\CorpData\ (salary data matches HRConfidential)
 "@
-    Set-Content -Path "$sqlDocsPath\sql_overview.txt" -Value $sqlOverview
+Set-Content -Path "$sqlDocsPath\sql_overview.txt" -Value $sqlOverview
 
-    $sqlLoginDump = @"
+$sqlLoginDump = @"
 SPRINGFIELD BOX FACTORY - SQL LOGINS EXPORT
 ============================================
 Exported: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -2196,9 +2222,9 @@ app_timesheet               SQL Login       NO        db_owner: TimesheetLegacy.
 app_inventory               SQL Login       NO        EXECUTE: usp_SearchInventory. Cred in /apps/inventory/ source.
 sql_audit                   SQL Login       NO        Unused since 2022. Password not rotated.
 "@
-    Set-Content -Path "$sqlDocsPath\sql_logins_export.txt" -Value $sqlLoginDump
+Set-Content -Path "$sqlDocsPath\sql_logins_export.txt" -Value $sqlLoginDump
 
-    $sqlNotes = @"
+$sqlNotes = @"
 DEV NOTES - SQL QUERIES FOR TESTING
 =====================================
 Author: app_inventory app team
@@ -2224,19 +2250,14 @@ xp_cmdshell test (run as sa or svc_sql):
 Connection string (copy-paste for SSMS):
   Server=$SqlInstance;Database=NailInventoryDB;User Id=sa;Password=Sp1ngf!eld_SQL_${ThisYear}#;
 "@
-    Set-Content -Path "$sqlDocsPath\dev_sql_notes.txt" -Value $sqlNotes
+Set-Content -Path "$sqlDocsPath\dev_sql_notes.txt" -Value $sqlNotes
 
-    Write-Log "SQL web apps deployed:" "SUCCESS"
-    Write-Log "  /apps/inventory/  - Nail Inventory (SQL injection via search form)" "VULN"
-    Write-Log "  /apps/timesheet/  - Timesheet Viewer (PII + hardcoded creds in source)" "VULN"
-    Write-Log "  /apps/hr/         - HR Salary Portal (salary data + svc_webadmin creds in source)" "VULN"
-    Write-Log "  /apps/orders/     - Order Archive (references OldConnectionStrings with plaintext creds)" "VULN"
-    Write-Log "  /it_docs/sql/     - SQL docs (directory browsing inherited from BadIIS)" "VULN"
-} else {
-    Write-Log "BadIIS site not found at $iisBasePath. Run BadIIS.ps1 first to deploy the web server." "WARNING"
-    Write-Log "SQL web apps require IIS - skipping web front-end deployment." "WARNING"
-    Write-Log "SQL documentation written to $reportsPath instead." "INFO"
-}
+Write-Log "SQL web apps deployed:" "SUCCESS"
+Write-Log "  /apps/inventory/  - Nail Inventory (SQL injection via search form)" "VULN"
+Write-Log "  /apps/timesheet/  - Timesheet Viewer (PII + hardcoded creds in source)" "VULN"
+Write-Log "  /apps/hr/         - HR Salary Portal (salary data + svc_webadmin creds in source)" "VULN"
+Write-Log "  /apps/orders/     - Order Archive (references OldConnectionStrings with plaintext creds)" "VULN"
+Write-Log "  /it_docs/sql/     - SQL docs (directory browsing inherited from BadIIS)" "VULN"
 
 # ==============================================================================
 # 19. VERIFY AND SUMMARIZE
@@ -2244,7 +2265,12 @@ Connection string (copy-paste for SSMS):
 
 Write-Log "Verifying database deployment..." "INFO"
 
-$dbList = Invoke-SqlQuery "SELECT name, is_trustworthy_on FROM sys.databases WHERE name IN ('NailInventoryDB','TimesheetLegacy','HRConfidential','BoxArchive2019','SqlReports')"
+$dbList = @(Invoke-SqlQuery "SELECT name, is_trustworthy_on FROM sys.databases WHERE name IN ('NailInventoryDB','TimesheetLegacy','HRConfidential','BoxArchive2019','SqlReports')")
+$missingDbs = @($databases | Where-Object { @($dbList | ForEach-Object { $_.name }) -notcontains $_ })
+if ($missingDbs.Count -gt 0) {
+    Write-Log "Verification failed: database(s) missing from sys.databases on ${SqlInstance}: $($missingDbs -join ', ')" "ERROR"
+    exit 1
+}
 foreach ($db in $dbList) {
     $trust = if ($db.is_trustworthy_on -eq $true) { "TRUSTWORTHY=ON (MISCONFIG)" } else { "TRUSTWORTHY=OFF" }
     Write-Log "Database: $($db.name) [$trust]" "SUCCESS"

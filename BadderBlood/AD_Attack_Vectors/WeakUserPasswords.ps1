@@ -49,6 +49,7 @@ function WeakUserPasswords {
         }
         catch {
             Write-Host "    [X] Failed to set password for $($User.SamAccountName): $_" -ForegroundColor Red
+            throw "Failed to set weak password for $($User.SamAccountName): $($_.Exception.Message)"
         }
     }
 	

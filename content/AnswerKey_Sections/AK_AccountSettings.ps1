@@ -113,10 +113,12 @@ function Invoke-AKAccountSettingsAudit {
             $inPrivGroup = $false
             foreach ($grp in $PrivilegedGroups) {
                 try {
-                    $m = Get-ADGroupMember $grp -Recursive -ErrorAction SilentlyContinue |
+                    $m = Get-ADGroupMember $grp -Recursive -ErrorAction Stop |
                          Where-Object { $_.SamAccountName -eq $user.SamAccountName }
-                    if ($m) { $inPrivGroup = $true; break }
-                } catch {}
+                } catch {
+                    throw "AdminCount check for user '$($user.SamAccountName)': Get-ADGroupMember '$grp' -Recursive failed: $($_.Exception.Message)"
+                }
+                if ($m) { $inPrivGroup = $true; break }
             }
             if (-not $inPrivGroup) {
                 $Findings.Add((Write-Finding -Category "Account Settings" `

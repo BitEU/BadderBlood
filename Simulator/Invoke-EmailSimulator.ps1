@@ -15,9 +15,16 @@
             75% same-department
             25% cross-department, weighted by title seniority level.
       - Seven email template types with Springfield Box Factory themed content.
-      - Authenticates to SMTP as BlackTeam_MailBot (relay account).
-      - On 3 consecutive SMTP failures: reloads credentials, waits 60 s, retries.
+      - Authenticates to SMTP as BlackTeam_MailBot (relay account) - credentials.json
+        smtp.username / smtp.password / smtp.mailDomain are REQUIRED.
+      - Each failed send is logged as ERROR; after -MaxConsecutiveFailures failed
+        sends in a row the script exits 1.
       - Logs all activity to C:\Simulator\Logs\EmailSimulator_YYYYMMDD.log with daily rotation.
+
+    No fallbacks: the SMTP host is never discovered or guessed; startup exits 1 if
+    it does not accept TCP connections on -SmtpPort. If credentials.json or
+    all_user_passwords.csv cannot be read (at startup or on a refresh) the script
+    exits 1.
 
 .PARAMETER CredentialFile
     Path to credentials.json on the simulator VM.
@@ -28,13 +35,26 @@
     Default: C:\Simulator\all_user_passwords.csv
 
 .PARAMETER SmtpHost
-    Override SMTP host. If blank, read from credentials.json smtp.smtpHost.
+    IP or FQDN of the SMTP server. If blank, hosts.smtp.ip from credentials.json
+    is used. If neither is present the script exits 1.
 
 .PARAMETER SmtpPort
     SMTP port. Default: 25.
 
 .PARAMETER LogPath
     Directory for daily log files. Default: C:\Simulator\Logs
+
+.PARAMETER JobTitlesFile
+    jobtitles.csv (Title,Level) used to weight cross-department recipients by
+    seniority. Only read when all_user_passwords.csv has a Title column; then
+    the file must exist and every user's title must be in it, or the script
+    exits 1. Default: ..\BadderBlood\AD_Data\jobtitles.csv relative to this script.
+
+.PARAMETER MaxConsecutiveFailures
+    Number of consecutive failed SMTP sends after which the script exits 1. Default 3.
+
+.PARAMETER ConnectTimeoutMs
+    Timeout for the startup TCP reachability check. Default 5000.
 
 .PARAMETER Verbose
     Emit additional diagnostic output.
@@ -53,10 +73,13 @@ param(
     [string]$SmtpHost         = "",
     [int]$SmtpPort            = 25,
     [string]$LogPath          = "C:\Simulator\Logs",
+    [string]$JobTitlesFile    = (Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"),
+    [int]$MaxConsecutiveFailures = 3,
+    [int]$ConnectTimeoutMs    = 5000,
     [switch]$Verbose
 )
 
-$ErrorActionPreference = "SilentlyContinue"
+$ErrorActionPreference = "Stop"
 
 # ==============================================================================
 # LOGGING  (daily rotation - new file each calendar day)
@@ -98,29 +121,43 @@ Write-Log "=================================================================" "I
 # TITLE LEVEL MAP  (keyword -> integer seniority 1-8)
 # ==============================================================================
 
-# Levels come from jobtitles.csv so this can never drift from the org chart.
-# Scale is 1 = CEO .. 8 = individual contributor (NOT inverted).
-$JobTitlesCSVPath = Join-Path $PSScriptRoot "..\BadderBlood\AD_Data\jobtitles.csv"
-$TitleLevelMap = @{}
-if (Test-Path $JobTitlesCSVPath) {
-    foreach ($j in (Import-Csv $JobTitlesCSVPath)) { $TitleLevelMap[$j.Title] = [int]$j.Level }
-    Write-Log "Loaded $($TitleLevelMap.Count) title-to-level mappings from jobtitles.csv" "INFO"
-} else {
-    Write-Log "jobtitles.csv not found at $JobTitlesCSVPath - falling back to title heuristics" "WARN"
+# Levels come from jobtitles.csv so this can never drift from the org chart - no
+# title-guessing heuristics. Scale is 1 = CEO .. 8 = individual contributor (NOT inverted).
+# The map is loaded only if all_user_passwords.csv carries a Title column (see Import-UserList);
+# the CreateUsers.ps1 export currently has no Title column, in which case seniority
+# weighting is OFF and that is logged.
+$TitleLevelMap = $null
+
+function Import-TitleLevelMap {
+    if (-not (Test-Path -LiteralPath $JobTitlesFile -PathType Leaf)) {
+        Write-Log "all_user_passwords.csv has a Title column, but jobtitles.csv was not found at '$JobTitlesFile'. Copy BadderBlood\AD_Data\jobtitles.csv to that path or pass -JobTitlesFile." "ERROR"
+        exit 1
+    }
+    try {
+        $rows = @(Import-Csv -LiteralPath $JobTitlesFile -ErrorAction Stop)
+    } catch {
+        Write-Log "Cannot read '$JobTitlesFile' as CSV: $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    $map = @{}
+    foreach ($j in $rows) {
+        if (-not $j.Title -or -not ($j.Level -match '^\d+$')) {
+            Write-Log "'$JobTitlesFile' has a row without a Title or an integer Level (Title='$($j.Title)', Level='$($j.Level)')." "ERROR"
+            exit 1
+        }
+        $map[$j.Title] = [int]$j.Level
+    }
+    Write-Log "Loaded $($map.Count) title-to-level mappings from $JobTitlesFile" "INFO"
+    return $map
 }
 
 function Get-TitleLevel {
-    param([string]$Title)
-    if (-not $Title) { return 8 }
-    if ($TitleLevelMap.ContainsKey($Title)) { return $TitleLevelMap[$Title] }
-    # Heuristic fallback, same shape as BadFS/BadSQL. There is no level 6:
-    # "Senior" is a title, not a layer, so Senior ICs are level 8.
-    if ($Title -match '^Chief |^General Counsel$') { return 2 }
-    if ($Title -match '^VP |^Vice President')      { return 3 }
-    if ($Title -match '^Director |^Deputy |^Plant Manager$') { return 4 }
-    if ($Title -match 'Manager$|^Manager |Lead$')  { return 5 }
-    if ($Title -match 'Supervisor')                { return 7 }
-    return 8
+    param([string]$Title, [string]$Sam)
+    if (-not $TitleLevelMap.ContainsKey($Title)) {
+        Write-Log "User '$Sam' has title '$Title', which is not in '$JobTitlesFile'. Add it there (or fix the user's title) - refusing to guess a seniority level." "ERROR"
+        exit 1
+    }
+    return $TitleLevelMap[$Title]
 }
 
 # ==============================================================================
@@ -405,114 +442,150 @@ $Script:Users        = @()
 $Script:MailDomain   = ""
 $Script:SmtpUser     = ""
 $Script:SmtpPassword = ""
-$Script:ResolvedHost = $SmtpHost
+$Script:ResolvedHost = ""
+$Script:SeniorityWeighting = $false
 $Script:LastReload   = [datetime]::MinValue
 
+# Exits 1 on any problem: credentials.json is required, and so are smtp.username,
+# smtp.password (Phase 1) and smtp.mailDomain (Phase 6, Deploy-MailServer.ps1).
 function Import-CredentialFile {
-    try {
-        if (-not (Test-Path $CredentialFile)) {
-            Write-Log "credentials.json not found at '$CredentialFile'." "ERROR"
-            return $false
-        }
-        $creds = Get-Content $CredentialFile -Raw -Encoding UTF8 | ConvertFrom-Json
-
-        # SMTP host: -SmtpHost, then the "hosts" block from Phase 1 (FQDN if it resolves,
-        # else IP), then smtp.smtpHost from Phase 6 (a short name that a workgroup VM
-        # usually can't resolve).
-        if (-not $SmtpHost) {
-            $fromHosts = $null
-            $h = $creds.hosts.smtp
-            if ($h) {
-                if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); $fromHosts = $h.fqdn } catch {} }
-                if (-not $fromHosts) { $fromHosts = $h.ip }
-            }
-            if ($fromHosts) { $Script:ResolvedHost = $fromHosts }
-            elseif ($creds.smtp.smtpHost) { $Script:ResolvedHost = $creds.smtp.smtpHost }
-        }
-        if ($creds.smtp) {
-            if ($creds.smtp.mailDomain) {
-                $Script:MailDomain = $creds.smtp.mailDomain
-            }
-            if ($creds.smtp.username) {
-                $Script:SmtpUser = $creds.smtp.username
-            }
-            if ($creds.smtp.password) {
-                $Script:SmtpPassword = $creds.smtp.password
-            }
-        }
-
-        Write-Log "Credentials loaded. SMTP host: $($Script:ResolvedHost) | User: $($Script:SmtpUser)" "SUCCESS"
-        return $true
-    } catch {
-        Write-Log "Failed to load credentials.json: $_" "WARNING"
-        return $false
+    if (-not (Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
+        Write-Log "credentials.json not found at '$CredentialFile'. Run Phase 1 (Deploy-BlackTeamAccounts.ps1) and Phase 6 (Deploy-MailServer.ps1) on the DC and copy the Simulator folder to this VM, or pass -CredentialFile." "ERROR"
+        exit 1
     }
+    try {
+        $creds = Get-Content -LiteralPath $CredentialFile -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    } catch {
+        Write-Log "Failed to read/parse '$CredentialFile' as JSON: $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+
+    # SMTP host: -SmtpHost if given, otherwise hosts.smtp.ip (Phase 1). Nothing else.
+    if ($SmtpHost) {
+        $Script:ResolvedHost = $SmtpHost
+    } elseif ($creds.hosts -and $creds.hosts.smtp -and $creds.hosts.smtp.ip) {
+        $Script:ResolvedHost = [string]$creds.hosts.smtp.ip
+    } else {
+        Write-Log "No SMTP host: -SmtpHost was not given and '$CredentialFile' has no hosts.smtp.ip. Re-run Phase 1 (Deploy-BlackTeamAccounts.ps1) so credentials.json has a 'hosts' block, or pass -SmtpHost." "ERROR"
+        exit 1
+    }
+
+    if (-not $creds.smtp) {
+        Write-Log "'$CredentialFile' has no 'smtp' entry. Re-run Phase 1 (Deploy-BlackTeamAccounts.ps1) and Phase 6 (Deploy-MailServer.ps1)." "ERROR"
+        exit 1
+    }
+    foreach ($field in 'username','password','mailDomain') {
+        if (-not $creds.smtp.$field) {
+            $phase = if ($field -eq 'mailDomain') { "Phase 6 (Deploy-MailServer.ps1)" } else { "Phase 1 (Deploy-BlackTeamAccounts.ps1)" }
+            Write-Log "'$CredentialFile' has no smtp.$field value. Re-run $phase." "ERROR"
+            exit 1
+        }
+    }
+    $Script:MailDomain   = $creds.smtp.mailDomain
+    $Script:SmtpUser     = $creds.smtp.username
+    $Script:SmtpPassword = $creds.smtp.password
+
+    Write-Log "Credentials loaded. SMTP host: $($Script:ResolvedHost) | User: $($Script:SmtpUser)" "SUCCESS"
 }
 
+# Exits 1 if the file cannot be read or yields fewer than 2 users.
 function Import-UserList {
+    if (-not (Test-Path -LiteralPath $UserPasswordFile -PathType Leaf)) {
+        Write-Log "User password file not found at '$UserPasswordFile'. Run orchestrator Phase 4 (Invoke-ContinuousActivitySimulator.ps1) and copy the Simulator folder to this VM, or pass -UserPasswordFile." "ERROR"
+        exit 1
+    }
     try {
-        if (-not (Test-Path $UserPasswordFile)) {
-            Write-Log "User password file not found at '$UserPasswordFile'." "ERROR"
-            return $false
-        }
+        $raw = @(Import-Csv -LiteralPath $UserPasswordFile -Encoding UTF8 -ErrorAction Stop)
+    } catch {
+        Write-Log "Cannot read '$UserPasswordFile' as CSV: $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    if ($raw.Count -eq 0) {
+        Write-Log "'$UserPasswordFile' contains no user rows." "ERROR"
+        exit 1
+    }
+    $columns = $raw[0].PSObject.Properties.Name
+    if (-not ($columns -contains 'SamAccountName')) {
+        Write-Log "'$UserPasswordFile' has no SamAccountName column (expected the CreateUsers.ps1 export)." "ERROR"
+        exit 1
+    }
 
-        $raw   = Import-Csv $UserPasswordFile -Encoding UTF8
-        $users = @()
+    # Seniority weighting needs a Title column; the CreateUsers.ps1 export has none.
+    $hasTitle = $columns -contains 'Title'
+    if ($hasTitle) {
+        if ($null -eq $TitleLevelMap) { $script:TitleLevelMap = Import-TitleLevelMap }
+    } elseif ($Script:SeniorityWeighting -or $Script:LastReload -eq [datetime]::MinValue) {
+        Write-Log "'$UserPasswordFile' has no Title column - cross-department recipients are chosen uniformly (no seniority weighting)." "WARNING"
+    }
+    $Script:SeniorityWeighting = $hasTitle
 
-        foreach ($u in $raw) {
-            # Build email: prefer explicit email, else firstname.lastname@domain
-            $email = ""
-            if ($u.Email -and $u.Email -match "@") {
-                $email = $u.Email.ToLower()
-            } elseif ($u.DisplayName -and $Script:MailDomain) {
-                $parts = ($u.DisplayName -split "\s+", 2)
-                if ($parts.Count -eq 2) {
-                    $email = "$($parts[0].ToLower()).$($parts[1].ToLower())@$($Script:MailDomain)"
-                } else {
-                    $email = "$($u.SamAccountName.ToLower())@$($Script:MailDomain)"
-                }
-            } elseif ($u.SamAccountName -and $Script:MailDomain) {
+    $users = @()
+    $noEmail = @()
+    $noDept  = @()
+    foreach ($u in $raw) {
+        # Build email: prefer explicit email, else firstname.lastname@domain
+        $email = ""
+        if ($u.Email -and $u.Email -match "@") {
+            $email = $u.Email.ToLower()
+        } elseif ($u.DisplayName -and $Script:MailDomain) {
+            $parts = ($u.DisplayName -split "\s+", 2)
+            if ($parts.Count -eq 2) {
+                $email = "$($parts[0].ToLower()).$($parts[1].ToLower())@$($Script:MailDomain)"
+            } else {
                 $email = "$($u.SamAccountName.ToLower())@$($Script:MailDomain)"
             }
-
-            if (-not $email) { continue }
-
-            $users += [PSCustomObject]@{
-                Sam         = $u.SamAccountName
-                DisplayName = if ($u.DisplayName) { $u.DisplayName } else { $u.SamAccountName }
-                Department  = if ($u.Department)  { $u.Department  } else { "General" }
-                Title       = if ($u.Title)        { $u.Title       } else { "" }
-                TitleLevel  = Get-TitleLevel ($u.Title)
-                Email       = $email
-                Domain      = $u.Domain
-            }
+        } elseif ($u.SamAccountName -and $Script:MailDomain) {
+            $email = "$($u.SamAccountName.ToLower())@$($Script:MailDomain)"
         }
 
-        $Script:Users = $users
-        Write-Log "Loaded $($users.Count) users from $UserPasswordFile" "SUCCESS"
+        # Rows that cannot take part are excluded and REPORTED below, never given
+        # invented values (no placeholder department, no guessed address).
+        if (-not $email) { $noEmail += "$($u.SamAccountName)"; continue }
+        if (-not $u.Department) { $noDept += "$($u.SamAccountName)"; continue }
 
-        # Build department index for fast lookup
-        $Script:DeptMap = @{}
-        foreach ($u in $Script:Users) {
-            if (-not $Script:DeptMap.ContainsKey($u.Department)) {
-                $Script:DeptMap[$u.Department] = @()
-            }
-            $Script:DeptMap[$u.Department] += $u
+        $users += [PSCustomObject]@{
+            Sam         = $u.SamAccountName
+            DisplayName = if ($u.DisplayName) { $u.DisplayName } else { $u.SamAccountName }
+            Department  = $u.Department
+            Title       = if ($hasTitle) { $u.Title } else { $null }
+            TitleLevel  = if ($hasTitle) { Get-TitleLevel -Title $u.Title -Sam $u.SamAccountName } else { $null }
+            Email       = $email
+            Domain      = $u.Domain
         }
-        Write-Log "Departments indexed: $($Script:DeptMap.Keys -join ', ')" "INFO"
-        return $true
-    } catch {
-        Write-Log "Failed to load user list: $_" "WARNING"
-        return $false
     }
+
+    if ($noEmail.Count -gt 0) {
+        Write-Log "Excluded $($noEmail.Count) row(s) from '$UserPasswordFile' with no SamAccountName/DisplayName to build an address from: $($noEmail -join ', ')" "WARNING"
+    }
+    if ($noDept.Count -gt 0) {
+        Write-Log "Excluded $($noDept.Count) user(s) with an empty Department in '$UserPasswordFile' (recipient selection is department-based): $($noDept -join ', ')" "WARNING"
+    }
+    if ($users.Count -lt 2) {
+        Write-Log "Only $($users.Count) usable user(s) in '$UserPasswordFile' - need at least 2 to simulate email traffic." "ERROR"
+        exit 1
+    }
+
+    $Script:Users = $users
+    Write-Log "Loaded $($users.Count) users from $UserPasswordFile" "SUCCESS"
+
+    # Build department index for fast lookup
+    $Script:DeptMap = @{}
+    foreach ($u in $Script:Users) {
+        if (-not $Script:DeptMap.ContainsKey($u.Department)) {
+            $Script:DeptMap[$u.Department] = @()
+        }
+        $Script:DeptMap[$u.Department] += $u
+    }
+    Write-Log "Departments indexed: $($Script:DeptMap.Keys -join ', ')" "INFO"
 }
 
 function Invoke-DataRefresh {
     $now = Get-Date
     if (($now - $Script:LastReload).TotalMinutes -ge 5) {
         Write-Log "Refreshing credentials and user list..." "INFO"
-        Import-CredentialFile | Out-Null
-        Import-UserList       | Out-Null
+        # Both exit 1 on failure.
+        Import-CredentialFile
+        Import-UserList
         $Script:LastReload = $now
     }
 }
@@ -532,18 +605,23 @@ function Select-Recipient {
         $Script:DeptMap[$Sender.Department].Count -gt 1) {
 
         # Same-department - exclude the sender
-        $pool = $Script:DeptMap[$Sender.Department] | Where-Object { $_.Email -ne $Sender.Email }
-        if ($pool) {
+        $pool = @($Script:DeptMap[$Sender.Department] | Where-Object { $_.Email -ne $Sender.Email })
+        if ($pool.Count -gt 0) {
             return $pool[$Rng.Next(0, $pool.Count)]
         }
     }
 
     # Cross-department - weighted by seniority proximity
-    $candidates = $Script:Users | Where-Object { $_.Email -ne $Sender.Email -and $_.Department -ne $Sender.Department }
-    if (-not $candidates) { return $null }
+    $candidates = @($Script:Users | Where-Object { $_.Email -ne $Sender.Email -and $_.Department -ne $Sender.Department })
+    if ($candidates.Count -eq 0) { return $null }
+
+    # No Title column in the user file -> seniority weighting is off (logged at load): uniform pick.
+    if (-not $Script:SeniorityWeighting) {
+        return $candidates[$Rng.Next(0, $candidates.Count)]
+    }
 
     # Assign weights based on level difference (peer 50%, +/-1 25%, +/-2 12.5%, +/-3+ 12.5%)
-    $weights = foreach ($c in $candidates) {
+    $weights = @(foreach ($c in $candidates) {
         $diff = [Math]::Abs($c.TitleLevel - $Sender.TitleLevel)
         $w = switch ($diff) {
             0       { 50 }
@@ -552,11 +630,9 @@ function Select-Recipient {
             default { 8  }
         }
         $w
-    }
-    $totalWeight = ($weights | Measure-Object -Sum).Sum
-    if ($totalWeight -eq 0) {
-        return $candidates[$Rng.Next(0, $candidates.Count)]
-    }
+    })
+    # Every weight is >= 8, so the roll always lands inside the loop below.
+    $totalWeight = [int]($weights | Measure-Object -Sum).Sum
 
     $roll = $Rng.Next(0, $totalWeight)
     $running = 0
@@ -566,7 +642,7 @@ function Select-Recipient {
             return $candidates[$i]
         }
     }
-    return $candidates[$Rng.Next(0, $candidates.Count)]
+    throw "Select-Recipient: weighted roll $roll did not land within total weight $totalWeight (bug)"
 }
 
 # ==============================================================================
@@ -583,10 +659,6 @@ function Send-SimEmail {
     )
 
     $smtpHost = $Script:ResolvedHost
-    if (-not $smtpHost) {
-        Write-Log "SMTP host not configured - skipping send." "WARNING"
-        return $false
-    }
 
     try {
         $client                  = [System.Net.Mail.SmtpClient]::new($smtpHost, $SmtpPort)
@@ -594,12 +666,10 @@ function Send-SimEmail {
         $client.DeliveryMethod   = [System.Net.Mail.SmtpDeliveryMethod]::Network
         $client.Timeout          = 15000
 
-        # Authenticate as MailBot relay account
-        if ($Script:SmtpUser -and $Script:SmtpPassword) {
-            $client.Credentials = [System.Net.NetworkCredential]::new(
-                $Script:SmtpUser, $Script:SmtpPassword
-            )
-        }
+        # Authenticate as MailBot relay account (required - validated at load)
+        $client.Credentials = [System.Net.NetworkCredential]::new(
+            $Script:SmtpUser, $Script:SmtpPassword
+        )
 
         $msg                  = [System.Net.Mail.MailMessage]::new()
         $msg.From             = [System.Net.Mail.MailAddress]::new($From, $FromDisplay)
@@ -615,7 +685,10 @@ function Send-SimEmail {
         $client.Dispose()
         return $true
     } catch {
-        Write-Log "SMTP send failed [$From -> $To]: $_" "WARNING"
+        $ex = $_.Exception
+        $detail = $ex.Message
+        while ($ex.InnerException) { $ex = $ex.InnerException; $detail += " -> $($ex.Message)" }
+        Write-Log "SMTP send via ${smtpHost}:$SmtpPort as $($Script:SmtpUser) failed [$From -> $To]: $detail" "ERROR"
         return $false
     }
 }
@@ -624,23 +697,26 @@ function Send-SimEmail {
 # MAIN SIMULATION LOOP
 # ==============================================================================
 
-# Initial load
-Import-CredentialFile | Out-Null
+# Initial load - both exit 1 on failure (missing file, missing smtp fields, no SMTP host,
+# fewer than 2 usable users).
+Import-CredentialFile
 
-if (-not $Script:ResolvedHost) {
-    Write-Log "SMTP host could not be determined from credentials.json or -SmtpHost param." "ERROR"
-    Write-Log "Run Deploy-MailServer.ps1 on the DC first, or supply -SmtpHost <hostname>." "ERROR"
+# Startup reachability check - fail now rather than discovering it mid-loop.
+$tcp = New-Object System.Net.Sockets.TcpClient
+try {
+    $ar = $tcp.BeginConnect($Script:ResolvedHost, $SmtpPort, $null, $null)
+    if (-not $ar.AsyncWaitHandle.WaitOne($ConnectTimeoutMs)) { throw "no TCP connection within $ConnectTimeoutMs ms" }
+    $tcp.EndConnect($ar)
+} catch {
+    Write-Log "Cannot reach SMTP at $($Script:ResolvedHost):$SmtpPort - $($_.Exception.Message). Check the address, that hMailServer is running (Phase 6, Deploy-MailServer.ps1), and the firewall between this VM and the host." "ERROR"
     exit 1
+} finally {
+    $tcp.Close()
 }
+Write-Log "Reachable: SMTP at $($Script:ResolvedHost):$SmtpPort" "SUCCESS"
 
-Import-UserList | Out-Null
+Import-UserList
 $Script:LastReload = Get-Date
-
-if ($Script:Users.Count -lt 2) {
-    Write-Log "Not enough users loaded to simulate email traffic (need at least 2)." "ERROR"
-    Write-Log "Verify all_user_passwords.csv exists and contains valid entries." "ERROR"
-    exit 1
-}
 
 Write-Log "Email simulator started. SMTP: $($Script:ResolvedHost):$SmtpPort | Users: $($Script:Users.Count)" "SUCCESS"
 Write-Log "Sending 1-4 emails every 30-120 seconds. Press Ctrl+C to stop." "INFO"
@@ -693,13 +769,11 @@ while ($true) {
         } else {
             $totalFailed++
             $consecutiveFailures++
-            Write-Log "Send failed (consecutive failures: $consecutiveFailures; total failed: $totalFailed)" "WARNING"
+            Write-Log "Send failed (consecutive failures: $consecutiveFailures/$MaxConsecutiveFailures; total failed: $totalFailed)" "ERROR"
 
-            if ($consecutiveFailures -ge 3) {
-                Write-Log "3 consecutive SMTP failures - reloading credentials and waiting 60 s." "WARNING"
-                Import-CredentialFile | Out-Null
-                Start-Sleep -Seconds 60
-                $consecutiveFailures = 0
+            if ($consecutiveFailures -ge $MaxConsecutiveFailures) {
+                Write-Log "$consecutiveFailures consecutive SMTP sends to $($Script:ResolvedHost):$SmtpPort failed - exiting. See the ERROR lines above; check hMailServer (Phase 6, Deploy-MailServer.ps1) and the smtp account in $CredentialFile." "ERROR"
+                exit 1
             }
         }
     }

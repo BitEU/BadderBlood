@@ -35,35 +35,15 @@ function Set-LAPSBypassMisconfiguration {
     $dn = $dom.DistinguishedName
     Set-Location AD:
 
-    # Detect which LAPS attribute exists in the schema
+    # This lab deploys Legacy LAPS (AdmPwd) via AD_LAPS_Install\InstallLAPSSchema.ps1,
+    # so the LAPS password attribute is ms-Mcs-AdmPwd. Resolve it directly - no fallback.
     $schemaNC = (Get-ADRootDSE).SchemaNamingContext
-    $lapsAttrGuid = $null
-    $lapsAttrName = $null
-
-    # Try Windows LAPS first (Server 2019+)
-    try {
-        $wlapsAttr = Get-ADObject -SearchBase $schemaNC -LDAPFilter "(&(lDAPDisplayName=msLAPS-Password)(schemaidguid=*))" -Properties schemaIDGUID -ErrorAction Stop
-        if ($wlapsAttr) {
-            $lapsAttrGuid = [System.GUID]$wlapsAttr.schemaIDGUID
-            $lapsAttrName = "msLAPS-Password"
-        }
-    } catch {}
-
-    # Fall back to Legacy LAPS (ms-Mcs-AdmPwd)
-    if (-not $lapsAttrGuid) {
-        try {
-            $legacyAttr = Get-ADObject -SearchBase $schemaNC -LDAPFilter "(&(lDAPDisplayName=ms-Mcs-AdmPwd)(schemaidguid=*))" -Properties schemaIDGUID -ErrorAction Stop
-            if ($legacyAttr) {
-                $lapsAttrGuid = [System.GUID]$legacyAttr.schemaIDGUID
-                $lapsAttrName = "ms-Mcs-AdmPwd"
-            }
-        } catch {}
+    $lapsAttrName = "ms-Mcs-AdmPwd"
+    $legacyAttr = Get-ADObject -SearchBase $schemaNC -LDAPFilter "(&(lDAPDisplayName=ms-Mcs-AdmPwd)(schemaidguid=*))" -Properties schemaIDGUID -ErrorAction Stop
+    if (-not $legacyAttr) {
+        throw "LAPS bypass requires the Legacy LAPS schema attribute '$lapsAttrName' in '$schemaNC', but it was not found. The LAPS schema is not extended - run AD_LAPS_Install\InstallLAPSSchema.ps1 before this vector."
     }
-
-    if (-not $lapsAttrGuid) {
-        Write-Host "    [X] No LAPS schema attributes found (ms-Mcs-AdmPwd or msLAPS-Password). LAPS schema not extended?" -ForegroundColor Red
-        return
-    }
+    $lapsAttrGuid = [System.GUID]$legacyAttr.schemaIDGUID
 
     Write-Host "    [*] Using LAPS attribute: $lapsAttrName" -ForegroundColor Cyan
 
@@ -112,7 +92,9 @@ function Set-LAPSBypassMisconfiguration {
                 $ouName = ($ouDN -split ',')[0] -replace 'OU=',''
                 Write-Host "    [!] LAPS Bypass: Group '$($attackerGroup.Name)' can read $lapsAttrName in OU '$ouName'" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "LAPS Bypass: failed to grant group '$($attackerGroup.Name)' read of $lapsAttrName on OU '$ouDN': $($_.Exception.Message)"
+            }
         }
     }
 
@@ -143,7 +125,9 @@ function Set-LAPSBypassMisconfiguration {
 
                 Write-Host "    [!] LAPS Bypass: User '$($directAccessUser.SamAccountName)' can read $lapsAttrName on '$($comp.Name)'" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "LAPS Bypass: failed to grant user '$($directAccessUser.SamAccountName)' read of $lapsAttrName on computer '$($comp.Name)': $($_.Exception.Message)"
+            }
         }
     }
 
@@ -171,7 +155,9 @@ function Set-LAPSBypassMisconfiguration {
             $ouName = ($targetOU -split ',')[0] -replace 'OU=',''
             Write-Host "    [!] LAPS Bypass: Group '$($attackerGroup.Name)' has GenericAll on OU '$ouName' (implies LAPS read)" -ForegroundColor Yellow
             $configured++
-        } catch {}
+        } catch {
+            throw "LAPS Bypass: failed to grant group '$($attackerGroup.Name)' GenericAll on OU '$targetOU': $($_.Exception.Message)"
+        }
     }
 
     # =========================================================================
@@ -200,7 +186,9 @@ function Set-LAPSBypassMisconfiguration {
                 $ouName = ($targetOU -split ',')[0] -replace 'OU=',''
                 Write-Host "    [!] LAPS Bypass: Service account '$($svcAccount.SamAccountName)' can read $lapsAttrName in OU '$ouName'" -ForegroundColor Yellow
                 $configured++
-            } catch {}
+            } catch {
+                throw "LAPS Bypass: failed to grant service account '$($svcAccount.SamAccountName)' read of $lapsAttrName on OU '$targetOU': $($_.Exception.Message)"
+            }
         }
     }
 

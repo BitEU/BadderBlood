@@ -46,6 +46,32 @@ Function AddRandomToGroups {
 
     Set-Location AD:
 
+    # Adds one member. Any failure stops the build with the group and member
+    # named. The one tolerated case is "already a member", which is an
+    # idempotent no-op on a re-run and is logged, not hidden.
+    function Add-BBGroupMember {
+        param($Group, $Member, [string]$Purpose)
+        $gName = if ($Group.Name) { $Group.Name } else { "$Group" }
+        $mName = if ($Member.SamAccountName) { $Member.SamAccountName } elseif ($Member.Name) { $Member.Name } else { "$Member" }
+        try {
+            Add-ADGroupMember -Identity $Group -Members $Member -Server $setDC -ErrorAction Stop
+        } catch {
+            if ($_.Exception.Message -match 'already a member') {
+                Write-Host "    [skip] '$mName' is already a member of '$gName' ($Purpose)" -ForegroundColor DarkGray
+                return
+            }
+            throw "AddRandomToGroups: adding '$mName' to group '$gName' ($Purpose) failed on ${setDC}: $($_.Exception.Message)"
+        }
+    }
+
+    $allUsers  = @($allUsers)
+    $allGroups = @($allGroups)
+    $allGroupsLocal = @($allGroupsLocal)
+    $allComps  = @($allComps)
+    if ($allUsers.Count -eq 0) {
+        throw "AddRandomToGroups: no users to add to groups (-UserList empty / Get-ADUser on $setDC returned nothing). User creation must have failed."
+    }
+
     # Pre-split groups into critical/non-critical arrays once (not per-user)
     $allGroupsFiltered = [System.Collections.Generic.List[object]]::new()
     $allGroupsCrit = [System.Collections.Generic.List[object]]::new()
@@ -57,6 +83,9 @@ Function AddRandomToGroups {
         } else {
             $allGroupsFiltered.Add($g)
         }
+    }
+    if ($allGroupsFiltered.Count -eq 0) {
+        throw "AddRandomToGroups: no non-critical Global Security groups found ($($allGroups.Count) Global Security groups passed in, all critical system objects). Group creation (CreateGroup.ps1) must have failed - check for groups with adminDescription=BadderBlood."
     }
 
     # =========================================================================
@@ -114,7 +143,7 @@ Function AddRandomToGroups {
             if ($matchingGroups.Count -gt 0) {
                 $groupsToAdd = $matchingGroups | Get-Random -Count ([Math]::Min($numGroups, $matchingGroups.Count))
                 foreach ($g in $groupsToAdd) {
-                    try { Add-ADGroupMember -Identity $g -Members $user -Server $setDC -ErrorAction Stop } catch {}
+                    Add-BBGroupMember -Group $g -Member $user -Purpose 'department group'
                     $n++
                 }
             }
@@ -123,7 +152,7 @@ Function AddRandomToGroups {
         # Fill remaining slots with random non-critical groups (cross-department access)
         while ($n -lt $numGroups) {
             $randoGroup = $allGroupsFiltered | Get-Random
-            try { Add-ADGroupMember -Identity $randoGroup -Members $user -Server $setDC -ErrorAction Stop } catch {}
+            Add-BBGroupMember -Group $randoGroup -Member $user -Purpose 'cross-department group'
             $n++
         }
 
@@ -140,8 +169,13 @@ Function AddRandomToGroups {
     Write-Host "  [*] Creating realistic group nesting..." -ForegroundColor Cyan
 
     # Nest ~15% of groups into 1-2 other groups
-    $nestCount = [Math]::Round($allGroupsFiltered.Count * 0.15)
-    $groupsToNest = $allGroupsFiltered | Get-Random -Count ([Math]::Min($nestCount, $allGroupsFiltered.Count))
+    $nestCount = [int][Math]::Round($allGroupsFiltered.Count * 0.15)
+    $groupsToNest = @()
+    if ($nestCount -gt 0) {
+        $groupsToNest = $allGroupsFiltered | Get-Random -Count ([Math]::Min($nestCount, $allGroupsFiltered.Count))
+    } else {
+        Write-Host "    [skip] Group nesting: 15% of $($allGroupsFiltered.Count) groups rounds to 0 - nothing to nest." -ForegroundColor DarkGray
+    }
 
     foreach ($group in $groupsToNest) {
         $numNests = Get-Random -Minimum 1 -Maximum 3
@@ -150,7 +184,7 @@ Function AddRandomToGroups {
             $targetGroup = $allGroupsFiltered | Get-Random
             # Avoid self-nesting
             if ($targetGroup.DistinguishedName -ne $group.DistinguishedName) {
-                try { Add-ADGroupMember -Identity $targetGroup -Members $group -Server $setDC -ErrorAction Stop } catch {}
+                Add-BBGroupMember -Group $targetGroup -Member $group -Purpose 'group nesting'
             }
             $n++
         } while ($n -lt $numNests)
@@ -162,12 +196,15 @@ Function AddRandomToGroups {
     # =========================================================================
     Write-Host "  [*] Adding controlled privileged group misconfigurations..." -ForegroundColor Cyan
 
+    if ($allGroupsCrit.Count -eq 0) {
+        throw "AddRandomToGroups: no critical Global Security groups (Domain Admins etc., isCriticalSystemObject=TRUE) in the group list passed in - the privileged-membership misconfigurations cannot be created. Check the -GroupList query in Invoke-BadderBlood.ps1 (it must request -Properties isCriticalSystemObject)."
+    }
     foreach ($critGroup in $allGroupsCrit) {
         # 1-2 users per critical group (not 5+ like old BadBlood)
         $numToAdd = Get-Random -Minimum 1 -Maximum 3
         $usersToAdd = $allUsers | Get-Random -Count ([Math]::Min($numToAdd, $allUsers.Count))
         foreach ($u in $usersToAdd) {
-            try { Add-ADGroupMember -Identity $critGroup -Members $u -Server $setDC -ErrorAction Stop } catch {}
+            Add-BBGroupMember -Group $critGroup -Member $u -Purpose 'privileged group misconfiguration'
         }
     }
 
@@ -176,7 +213,7 @@ Function AddRandomToGroups {
         $addRoll = Get-Random -Minimum 1 -Maximum 101
         if ($addRoll -le 30) {
             $userToAdd = $allUsers | Get-Random
-            try { Add-ADGroupMember -Identity $localGroup -Members $userToAdd -Server $setDC -ErrorAction Stop } catch {}
+            Add-BBGroupMember -Group $localGroup -Member $userToAdd -Purpose 'domain-local group'
         }
     }
 
@@ -185,15 +222,20 @@ Function AddRandomToGroups {
     # =========================================================================
     Write-Host "  [*] Adding computers to groups..." -ForegroundColor Cyan
 
-    $compsInGroupCount = [Math]::Round($allComps.Count * 0.15)
-    $compsToGroup = $allComps | Get-Random -Count ([Math]::Min($compsInGroupCount, $allComps.Count))
+    $compsInGroupCount = [int][Math]::Round($allComps.Count * 0.15)
+    $compsToGroup = @()
+    if ($compsInGroupCount -gt 0) {
+        $compsToGroup = $allComps | Get-Random -Count ([Math]::Min($compsInGroupCount, $allComps.Count))
+    } else {
+        Write-Host "    [skip] Computers in groups: 15% of $($allComps.Count) computers rounds to 0 - nothing to add." -ForegroundColor DarkGray
+    }
 
     foreach ($comp in $compsToGroup) {
         $numGroups = Get-Random -Minimum 1 -Maximum 3
         $n = 0
         do {
             $randoGroup = $allGroupsFiltered | Get-Random
-            try { Add-ADGroupMember -Identity $randoGroup -Members $comp -Server $setDC -ErrorAction Stop } catch {}
+            Add-BBGroupMember -Group $randoGroup -Member $comp -Purpose 'computer group'
             $n++
         } while ($n -lt $numGroups)
     }
@@ -210,9 +252,7 @@ Function AddRandomToGroups {
     if ($nestCritRoll -le 50 -and $allGroupsCrit.Count -gt 0 -and $allGroupsFiltered.Count -gt 0) {
         $critTarget = $allGroupsCrit | Get-Random
         $sourceGroup = $allGroupsFiltered | Get-Random
-        try {
-            Add-ADGroupMember -Identity $critTarget -Members $sourceGroup -Server $setDC -ErrorAction Stop
-            Write-Host "    [!] Nested '$($sourceGroup.Name)' into '$($critTarget.Name)' (intentional attack path)" -ForegroundColor Yellow
-        } catch {}
+        Add-BBGroupMember -Group $critTarget -Member $sourceGroup -Purpose 'critical nested-group attack path'
+        Write-Host "    [!] Nested '$($sourceGroup.Name)' into '$($critTarget.Name)' (intentional attack path)" -ForegroundColor Yellow
     }
 }

@@ -16,6 +16,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Groups on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Groups on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -42,6 +43,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Groups on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Groups on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -66,6 +68,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Groups on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Rename Groups on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -88,6 +91,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify Group Properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Modify Group Properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -110,6 +114,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the members of a group on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the members of a group on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -133,6 +138,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the members of a group on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify the members of a group on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

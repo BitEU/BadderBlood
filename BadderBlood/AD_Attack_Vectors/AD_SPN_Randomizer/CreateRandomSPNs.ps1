@@ -28,9 +28,9 @@ Function CreateRandomSPNs {
     $serviceAccounts = $allUsers | Where-Object { $_.SamAccountName -like "*SA" -or $_.SamAccountName -like "svc_*" -or $_.SamAccountName -like "svc-*" }
     $regularUsers = $allUsers | Where-Object { $_.SamAccountName -notlike "*SA" -and $_.SamAccountName -notlike "svc_*" -and $_.SamAccountName -notlike "svc-*" }
 
-    # If no service accounts found, use random users
-    if (!$serviceAccounts -or $serviceAccounts.Count -eq 0) {
-        $serviceAccounts = $allUsers | Get-Random -Count ([Math]::Min(10, $allUsers.Count))
+    # Service accounts are the required Kerberoasting targets - fail hard if none exist
+    if (!$serviceAccounts -or @($serviceAccounts).Count -eq 0) {
+        throw "CreateRandomSPNs requires service accounts (SamAccountName like '*SA', 'svc_*', or 'svc-*') to assign Kerberoastable SPNs, but none were found among $(@($allUsers).Count) users. Ensure service accounts were created before running this vector."
     }
 
     # Realistic SPN service types
@@ -49,33 +49,37 @@ Function CreateRandomSPNs {
         @{Service = 'HTTP'; Port = '8443'; Desc = 'Management Console'}
     )
 
-    $i = 0
-    Do {
-        $spnTemplate = $realisticSPNs | Get-Random
-        $computer = $computers | Get-Random
+    # Build every candidate SPN once, drop any already registered in the domain, and
+    # draw without replacement - so the same SPN can never be generated twice (AD
+    # rejects duplicate SPNs). BadderBlood computers have no dNSHostName, so the FQDN
+    # is built explicitly from the computer name and the domain DNS root.
+    $dnsRoot = (Get-ADDomain -ErrorAction Stop).DNSRoot
+    $existingSpns = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    Get-ADObject -LDAPFilter "(servicePrincipalName=*)" -Properties servicePrincipalName -ErrorAction Stop |
+        ForEach-Object { foreach ($s in $_.servicePrincipalName) { [void]$existingSpns.Add($s) } }
 
+    $candidates = foreach ($computer in $computers) {
+        $fqdn = "$($computer.Name).$dnsRoot"
+        foreach ($t in $realisticSPNs) {
+            $spn = if ($t.Port) { "$($t.Service)/${fqdn}:$($t.Port)" } else { "$($t.Service)/$fqdn" }
+            if (-not $existingSpns.Contains($spn)) { [pscustomobject]@{ Spn = $spn; Desc = $t.Desc } }
+        }
+    }
+    $candidates = @($candidates)
+    if ($candidates.Count -lt $SPNCount) {
+        throw "CreateRandomSPNs needs $SPNCount unique SPNs but only $($candidates.Count) unused combinations exist ($(@($computers).Count) computers x $($realisticSPNs.Count) service types, minus SPNs already in the domain). Lower -SPNCount or create more computers."
+    }
+
+    foreach ($pick in ($candidates | Get-Random -Count $SPNCount)) {
         # 80% on service accounts, 20% on regular users (the misconfiguration)
         $targetRoll = Get-Random -Minimum 1 -Maximum 101
-        if ($targetRoll -le 80 -and $serviceAccounts.Count -gt 0) {
-            $user = $serviceAccounts | Get-Random
-        } else {
-            $user = $regularUsers | Get-Random
-        }
-
-        $cn = $computer.DNSHostName
-        if (!$cn) { $cn = $computer.Name }
-
-        if ($spnTemplate.Port -and $spnTemplate.Port -ne '') {
-            $spn = "$($spnTemplate.Service)/${cn}:$($spnTemplate.Port)"
-        } else {
-            $spn = "$($spnTemplate.Service)/$cn"
-        }
+        $user = if ($targetRoll -le 80) { $serviceAccounts | Get-Random } else { $regularUsers | Get-Random }
 
         Try {
-            $user | Set-ADUser -ServicePrincipalNames @{Add = $spn } -ErrorAction Stop
-            Write-Host "    [+] SPN '$spn' -> $($user.SamAccountName) ($($spnTemplate.Desc))" -ForegroundColor Gray
-        } Catch { $i-- }
-
-        $i++
-    } While ($i -lt $SPNCount)
+            $user | Set-ADUser -ServicePrincipalNames @{Add = $pick.Spn } -ErrorAction Stop
+            Write-Host "    [+] SPN '$($pick.Spn)' -> $($user.SamAccountName) ($($pick.Desc))" -ForegroundColor Gray
+        } Catch {
+            throw "Failed to assign SPN '$($pick.Spn)' to $($user.SamAccountName): $($_.Exception.Message)"
+        }
+    }
 }

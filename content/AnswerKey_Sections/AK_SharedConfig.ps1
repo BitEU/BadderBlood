@@ -42,19 +42,6 @@ $AdminOUPatterns = @(
     "*T2-*"
 )
 
-# Description patterns that identify BadderBlood-created objects
-$BadderBloodDescPatterns = @(
-    "*secframe.com/badblood*"
-    "*Badblood github.com*"
-    "*davidprowe/badblood*"
-    "*Created with secframe*"
-    "*User Group Created by Badblood*"
-    "*Created with BadderBlood*"
-    "*Created by BadderBlood*"
-    "*Service Account*Created by BadderBlood*"
-    "*BadderBlood Corp*"
-    "*BadderBlood*"
-)
 
 # ============================================================================
 # SECURITY KNOWLEDGE BASE - Why each group/setting is dangerous
@@ -316,6 +303,31 @@ function Write-Status {
     }
 }
 
+function Get-AKGPRegistryValueIfSet {
+    <#
+        Returns the GPO registry value, or $null when the GPO simply does not
+        configure that value. Get-GPRegistryValue reports "not configured" as an
+        error, so that ONE error is translated to $null; every other error
+        (GPO not found, access denied, DC unreachable, ...) is rethrown with the
+        GPO/key/value that was being read.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$GpoName,
+        [Parameter(Mandatory)][string]$Key,
+        [Parameter(Mandatory)][string]$ValueName
+    )
+    try {
+        return Get-GPRegistryValue -Name $GpoName -Key $Key -ValueName $ValueName -ErrorAction Stop
+    } catch {
+        $msg = $_.Exception.Message
+        if ($msg -match 'registry setting was not found' -or
+            [string]$_.FullyQualifiedErrorId -like 'UnableToRetrievePolicyRegistryItem*') {
+            return $null
+        }
+        throw "Get-GPRegistryValue failed for GPO '$GpoName', key '$Key', value '$ValueName' (FullyQualifiedErrorId: $($_.FullyQualifiedErrorId)): $msg"
+    }
+}
+
 function Get-UserDepartment {
     param([string]$CanonicalName)
     if ($CanonicalName -match '/People/([^/]+)/') { return $Matches[1] }
@@ -364,6 +376,38 @@ function Write-Finding {
     }
 }
 
+# Parent DN of a DN. Splits on the first comma that is not escaped, so
+# "CN=Smith\, John,OU=Sales,DC=x" -> "OU=Sales,DC=x". $null for a single RDN.
+function Get-AKParentDN {
+    param([Parameter(Mandatory)][string]$DistinguishedName)
+    # Instance Split: the static [regex]::Split's third argument is RegexOptions, not a count.
+    $parts = ([regex]'(?<!\\),').Split($DistinguishedName, 2)
+    if ($parts.Count -lt 2) { return $null }
+    $parts[1]
+}
+
+# Plain-English propagation scope of an explicit ACE, so the grader can see
+# how far one grant reaches without the key listing every inherited copy.
+# Used by the ACL (Section 6) and LAPS (Section 14) audits.
+function Get-AKAceScopeText {
+    param(
+        [Parameter(Mandatory)][string]$InheritanceType,
+        [string]$InheritedObjectTypeName
+    )
+    $scope = switch ($InheritanceType) {
+        'None'            { 'this object only (not inherited by child objects)' }
+        'All'             { 'this object AND every descendant object below it (children, grandchildren, ...)' }
+        'Descendents'     { 'every descendant object below it (children, grandchildren, ...), not the object itself' }
+        'SelfAndChildren' { 'this object and its immediate child objects only' }
+        'Children'        { 'immediate child objects only, not the object itself' }
+        default { throw "Get-AKAceScopeText: unknown ActiveDirectorySecurityInheritance value '$InheritanceType'." }
+    }
+    if ($InheritanceType -ne 'None' -and $InheritedObjectTypeName) {
+        $scope += "; inherited only by '$InheritedObjectTypeName' objects"
+    }
+    $scope
+}
+
 # Objects BadderBlood created are tagged on an attribute rather than in their
 # Description. Descriptions are meant to look like a real company wrote them,
 # so identifying objects by a tell-tale description string meant that once
@@ -372,25 +416,23 @@ function Write-Finding {
 # 1 and 2 already carry hire date and employee ID).
 $BadderBloodTagAttribute = "msDS-cloudExtensionAttribute3"
 $BadderBloodTagValue     = "BadderBlood"
-
-function Test-IsBadderBloodObject {
-    param(
-        [string]$Description,
-        [string]$Tag
-    )
-    # The tag is authoritative when present.
-    if ($Tag -and $Tag -eq $BadderBloodTagValue) { return $true }
-    # Fall back to the description patterns so the answer key still works
-    # against a domain built before the tag existed.
-    if (-not $Description) { return $false }
-    ($BadderBloodDescPatterns | ForEach-Object { $Description -like $_ }) -contains $true
-}
+# Groups can't hold msDS-cloudExtensionAttribute3 (the schema only allows it on
+# user and its subclasses such as computer), so CreateGroup.ps1 tags groups in
+# adminDescription, which every class allows.
+$BadderBloodGroupTagAttribute = "adminDescription"
 
 function Test-IsBadderBloodADObject {
-    <# Convenience wrapper: hand it the AD object and it works out the rest. #>
+    <#
+        True only if the object carries the BadderBlood tag for its class. The tag is
+        the ONLY way objects are identified - no description matching.
+        Callers MUST fetch the tag attribute (-Properties msDS-cloudExtensionAttribute3
+        / adminDescription). AD objects omit unset attributes whether or not they were
+        requested, so a missing -Properties can't be detected per object; instead
+        Invoke-AKIdentifyObjects throws if it finds zero tagged users or groups.
+    #>
     param($ADObject)
+    # $null = the lookup found no AD object at all, so it cannot be a BadderBlood object.
     if (-not $ADObject) { return $false }
-    $tagValue = $null
-    try { $tagValue = $ADObject.$BadderBloodTagAttribute } catch { }
-    return (Test-IsBadderBloodObject -Description $ADObject.Description -Tag $tagValue)
+    $attr = if ($ADObject.ObjectClass -eq 'group') { $BadderBloodGroupTagAttribute } else { $BadderBloodTagAttribute }
+    return ($ADObject.$attr -eq $BadderBloodTagValue)
 }

@@ -67,7 +67,11 @@ Write-Log "Checking for Web-Server (IIS) role..." "INFO"
 $iisFeature = Get-WindowsFeature -Name Web-Server
 if (!$iisFeature.Installed) {
     Write-Log "Installing Web-Server role..." "INFO"
-    Install-WindowsFeature -name Web-Server -IncludeManagementTools | Out-Null
+    $installResult = Install-WindowsFeature -name Web-Server -IncludeManagementTools
+    if (-not $installResult.Success) {
+        Write-Log "Install-WindowsFeature Web-Server -IncludeManagementTools reported Success=False (ExitCode: $($installResult.ExitCode)). Check C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log." "ERROR"
+        throw "BadIIS: Install-WindowsFeature Web-Server failed (ExitCode: $($installResult.ExitCode))"
+    }
     Write-Log "Web-Server role installed." "SUCCESS"
 } else {
     Write-Log "Web-Server role is already installed." "SUCCESS"
@@ -77,8 +81,14 @@ Write-Log "Checking for Basic Authentication feature..." "INFO"
 $basicAuthFeature = Get-WindowsFeature -Name Web-Basic-Auth
 if (!$basicAuthFeature.Installed) {
     Write-Log "Installing Web-Basic-Auth feature..." "INFO"
-    Install-WindowsFeature -name Web-Basic-Auth | Out-Null
+    $installResult = Install-WindowsFeature -name Web-Basic-Auth
+    if (-not $installResult.Success) {
+        Write-Log "Install-WindowsFeature Web-Basic-Auth reported Success=False (ExitCode: $($installResult.ExitCode)). Check C:\Windows\Logs\DISM\dism.log and C:\Windows\Logs\CBS\CBS.log." "ERROR"
+        throw "BadIIS: Install-WindowsFeature Web-Basic-Auth failed (ExitCode: $($installResult.ExitCode))"
+    }
     Write-Log "Web-Basic-Auth role installed." "SUCCESS"
+} else {
+    Write-Log "Web-Basic-Auth feature is already installed." "SUCCESS"
 }
 
 Import-Module WebAdministration
@@ -98,29 +108,41 @@ $PDC          = $Domain.PDCEmulator                # e.g. DC01.springfield.local
 # --- Domain Controllers ---
 $AllDCs = Get-ADDomainController -Filter * | Sort-Object Name
 $PrimaryDC = $AllDCs | Where-Object { $_.OperationMasterRoles -contains 'PDCEmulator' } | Select-Object -First 1
-if (-not $PrimaryDC) { $PrimaryDC = $AllDCs | Select-Object -First 1 }
+if (-not $PrimaryDC) {
+    $dcNames = ($AllDCs | ForEach-Object { $_.HostName }) -join ', '
+    Write-Log "No domain controller holds the PDCEmulator role. Get-ADDomainController -Filter * returned: [$dcNames]; Get-ADDomain reports PDCEmulator='$PDC'. Check FSMO roles with 'netdom query fsmo'." "ERROR"
+    throw "BadIIS: no DC with the PDCEmulator FSMO role found in Get-ADDomainController -Filter * (DCs: [$dcNames])"
+}
 
 # --- Subnet/IP estimation (from DC IPs) ---
-$DCIPs = $AllDCs | ForEach-Object { $_.IPv4Address } | Where-Object { $_ }
-$PrimarySubnet = if ($DCIPs) {
-    $firstIP = $DCIPs | Select-Object -First 1
-    $octets = $firstIP.Split('.')
-    "$($octets[0]).$($octets[1]).$($octets[2]).0/24"
-} else { "10.10.0.0/24" }
+foreach ($dc in $AllDCs) {
+    if (-not $dc.IPv4Address) {
+        Write-Log "Domain controller '$($dc.HostName)' has no IPv4Address (Get-ADDomainController resolves it from DNS). Check the DC's A record in DNS." "ERROR"
+        throw "BadIIS: domain controller '$($dc.HostName)' has no IPv4Address from Get-ADDomainController"
+    }
+}
+$DCIPs = $AllDCs | ForEach-Object { $_.IPv4Address }
+$firstIP = $DCIPs | Select-Object -First 1
+$octets = $firstIP.Split('.')
+$PrimarySubnet = "$($octets[0]).$($octets[1]).$($octets[2]).0/24"
 
 # --- Leadership: Pull C-suite and VP-level users from AD ---
 # ---- EMPLOYEE MASTER RECORD -------------------------------------------------
 # Same file BadFS and BadSQL read, so the public directory agrees with the
 # file share and the HR database about who has worked here since when.
-$EmployeeMaster = @()
 $EmployeeBySam  = @{}
-$MasterCsvPath = Join-Path $PSScriptRoot "..\content\employee_master.csv"
-if (-not (Test-Path $MasterCsvPath)) { $MasterCsvPath = "C:\content\employee_master.csv" }
-if (Test-Path $MasterCsvPath) {
-    $EmployeeMaster = @(Import-Csv $MasterCsvPath)
-    foreach ($emp in $EmployeeMaster) { $EmployeeBySam[$emp.SamAccountName] = $emp }
-    Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people" "SUCCESS"
+$MasterCsvPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\content\employee_master.csv"))
+if (-not (Test-Path -LiteralPath $MasterCsvPath -PathType Leaf)) {
+    Write-Log "Employee master record not found at '$MasterCsvPath'. It is written by Invoke-BadderBlood.ps1 (New-EmployeeMasterSet in BadderBlood\AD_Users_Create\CreateUsers.ps1). Run BadderBlood first." "ERROR"
+    throw "BadIIS: employee master record missing: $MasterCsvPath"
 }
+$EmployeeMaster = @(Import-Csv -LiteralPath $MasterCsvPath)
+if ($EmployeeMaster.Count -eq 0) {
+    Write-Log "Employee master record '$MasterCsvPath' contains no rows." "ERROR"
+    throw "BadIIS: employee master record is empty: $MasterCsvPath"
+}
+foreach ($emp in $EmployeeMaster) { $EmployeeBySam[$emp.SamAccountName] = $emp }
+Write-Log "Loaded employee master record: $($EmployeeMaster.Count) people from $MasterCsvPath" "SUCCESS"
 
 $LeadershipTitles = @('Chief Executive Officer','Chief Operating Officer','Chief Financial Officer',
     'Chief Information Security Officer','Chief Information Officer','General Counsel',
@@ -129,45 +151,64 @@ $LeadershipTitles = @('Chief Executive Officer','Chief Operating Officer','Chief
 
 $LeadershipUsers = @()
 foreach ($ltitle in $LeadershipTitles) {
-    $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department,Office,SamAccountName -ErrorAction SilentlyContinue |
+    $found = Get-ADUser -Filter { Title -eq $ltitle } -Properties DisplayName,Title,Department,Office,SamAccountName -ErrorAction Stop |
              Select-Object -First 1
-    if ($found) { $LeadershipUsers += $found }
+    if (-not $found) {
+        # CreateUsers always seats the full executive team (every level 1-3 title) and
+        # every manager seat someone reports to, so a missing leader means the build is broken.
+        Write-Log "No AD user holds the leadership title '$ltitle' (Get-ADUser -Filter { Title -eq '$ltitle' }). CreateUsers.ps1 guarantees every executive seat - check the Invoke-BadderBlood log." "ERROR"
+        throw "BadIIS: no AD user with leadership title '$ltitle'"
+    }
+    $LeadershipUsers += $found
+}
+if ($LeadershipUsers.Count -eq 0) {
+    Write-Log "No AD user holds any leadership title ($($LeadershipTitles -join '; ')). The About page and IT docs are built from these users. Run BadderBlood (Invoke-BadderBlood.ps1) first." "ERROR"
+    throw "BadIIS: no leadership users found in AD for titles: $($LeadershipTitles -join '; ')"
 }
 
 # --- Extract IT Director's first name for dynamic reference ---
 $ITDirector = $LeadershipUsers | Where-Object { $_.Title -eq 'IT Director' } | Select-Object -First 1
-$ITDirectorFirstName = if ($ITDirector) { $ITDirector.DisplayName.Split()[0] } else { "Gus" }
+if (-not $ITDirector) {
+    Write-Log "No AD user holds the title 'IT Director'; the site content names this person. Check BadderBlood\AD_Data\jobtitles.csv and the generated users." "ERROR"
+    throw "BadIIS: no AD user with Title 'IT Director' (Get-ADUser -Filter { Title -eq 'IT Director' })"
+}
+if (-not $ITDirector.DisplayName) {
+    Write-Log "IT Director '$($ITDirector.SamAccountName)' has no DisplayName in AD." "ERROR"
+    throw "BadIIS: IT Director '$($ITDirector.SamAccountName)' has an empty DisplayName"
+}
+$ITDirectorFirstName = $ITDirector.DisplayName.Split()[0]
 
 # --- Service Accounts ---
-$ServiceAccounts = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Description,ServicePrincipalNames,departmentNumber -ErrorAction SilentlyContinue |
+$ServiceAccounts = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Description,ServicePrincipalNames,departmentNumber -ErrorAction Stop |
                    Where-Object { $_.SamAccountName -like '*SA' -or $_.SamAccountName -like 'svc_*' -or $_.SamAccountName -like 'svc-*' } |
                    Select-Object -First 25
 
 # --- Kerberoastable accounts (have SPNs) ---
-$KerberoastableAccounts = Get-ADUser -Filter { ServicePrincipalName -like '*' } -Properties ServicePrincipalNames,Title,Department -ErrorAction SilentlyContinue |
+$KerberoastableAccounts = Get-ADUser -Filter { ServicePrincipalName -like '*' } -Properties ServicePrincipalNames,Title,Department -ErrorAction Stop |
                            Where-Object { $_.ServicePrincipalNames.Count -gt 0 }
 
 # --- Computers: Servers vs Workstations ---
-$AllComputers = Get-ADComputer -Filter * -Properties OperatingSystem,Description,IPv4Address -ErrorAction SilentlyContinue
+$AllComputers = Get-ADComputer -Filter * -Properties OperatingSystem,Description,IPv4Address -ErrorAction Stop
 $Servers      = $AllComputers | Where-Object { $_.OperatingSystem -like '*Server*' } | Select-Object -First 15
 $Workstations = $AllComputers | Where-Object { $_.OperatingSystem -notlike '*Server*' } | Select-Object -First 10
 
 # --- Groups of interest ---
 $PrivilegedGroups = @('Domain Admins','Enterprise Admins','Schema Admins','Administrators') |
                     ForEach-Object {
-                        $g = Get-ADGroup $_ -Properties Members -ErrorAction SilentlyContinue
-                        if ($g) { $g }
+                        Get-ADGroup $_ -Properties Members -ErrorAction Stop
                     }
 
 # --- LAPS: detect if installed ---
+# An LDAP search that matches nothing returns no objects (not an error), so any
+# exception here is a real failure and is allowed to propagate.
 $LAPSInstalled = $false
-try {
-    $lapsAttr = Get-ADObject -SearchBase $DomainDN -LDAPFilter "(attributeID=1.2.840.113556.1.6.44.1.1)" -ErrorAction Stop
-    if ($lapsAttr) { $LAPSInstalled = $true }
-} catch { }
+# Schema attributes live in the Schema partition, not the domain partition. The lab
+# installs legacy LAPS (AD_LAPS_Install), whose password attribute is ms-Mcs-AdmPwd.
+$lapsAttr = Get-ADObject -SearchBase (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext -LDAPFilter "(lDAPDisplayName=ms-Mcs-AdmPwd)" -ErrorAction Stop
+if ($lapsAttr) { $LAPSInstalled = $true }
 
 # --- AS-REP Roastable accounts ---
-$ASREPAccounts = Get-ADUser -Filter { DoesNotRequirePreAuth -eq $true } -Properties Title,Department -ErrorAction SilentlyContinue |
+$ASREPAccounts = Get-ADUser -Filter { DoesNotRequirePreAuth -eq $true } -Properties Title,Department -ErrorAction Stop |
                  Select-Object -First 10
 
 Write-Log "AD query complete. Found $($AllDCs.Count) DCs, $($ServiceAccounts.Count) service accounts, $($AllComputers.Count) computers." "SUCCESS"
@@ -394,7 +435,7 @@ $htmlYear    = Get-Date -Format 'yyyy'
 $htmlMonth   = Get-Date -Format 'MMMM yyyy'
 $htmlDate    = Get-Date -Format 'MM/dd/yyyy'
 $htmlDCNames = $DCIPs -join ' and '
-$htmlDCShort = if ($PrimaryDC) { $PrimaryDC.Name } else { $PDC.Split('.')[0] }
+$htmlDCShort = $PrimaryDC.Name
 
 function Set-HtmlTokens {
     param([string]$Html)
@@ -539,23 +580,28 @@ Write-Log "Generating dynamic About page from AD leadership data..." "INFO"
 
 # Build leadership table rows from actual AD users
 $leadershipRows = ""
-if ($LeadershipUsers.Count -gt 0) {
-    foreach ($leader in $LeadershipUsers) {
-        $displayName = if ($leader.DisplayName) { $leader.DisplayName } else { $leader.Name -replace '_',' ' }
-        $title       = if ($leader.Title) { $leader.Title } else { "Executive" }
-        $dept        = if ($leader.Department) { $leader.Department } else { "Corporate" }
-        $office      = if ($leader.Office) { $leader.Office } else { "HQ" }
-
-        # Years of service from the master record, not invented here.
-        $since = "&mdash;"
-        $rec = $EmployeeBySam[$leader.SamAccountName]
-        if ($rec -and $rec.HireDate) {
-            $since = "{0} ({1} yrs)" -f ([datetime]$rec.HireDate).Year, [int][double]$rec.ServiceYears
+# $LeadershipUsers is guaranteed non-empty by the check in section 3.
+foreach ($leader in $LeadershipUsers) {
+    $lsam = $leader.SamAccountName
+    foreach ($attr in @('DisplayName','Title','Department','Office')) {
+        if (-not $leader.$attr) {
+            Write-Log "Leadership user '$lsam' (Title '$($leader.Title)') has no '$attr' attribute in AD. CreateUsers.ps1 (New-ADUserFromRecord) should have set it from the master record." "ERROR"
+            throw "BadIIS: leadership user '$lsam' is missing AD attribute '$attr'"
         }
-        $leadershipRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f $displayName,$title,$dept,$office,$since) + "`n"
     }
-} else {
-    $leadershipRows = ('            <tr><td colspan="5"><em>Directory data not available. Contact helpdesk@{0}</em></td></tr>' -f $DomainDNS) + "`n"
+
+    # Years of service from the master record, not invented here.
+    $rec = $EmployeeBySam[$lsam]
+    if (-not $rec) {
+        Write-Log "Leadership user '$lsam' (Title '$($leader.Title)') exists in AD but not in the employee master record '$MasterCsvPath'. AD and the master record are out of sync - rebuild users from the master record." "ERROR"
+        throw "BadIIS: leadership user '$lsam' not found in $MasterCsvPath"
+    }
+    if (-not $rec.HireDate -or -not $rec.ServiceYears) {
+        Write-Log "Master record row for '$lsam' in '$MasterCsvPath' has HireDate='$($rec.HireDate)' ServiceYears='$($rec.ServiceYears)'; both are required." "ERROR"
+        throw "BadIIS: master record row for '$lsam' is missing HireDate or ServiceYears ($MasterCsvPath)"
+    }
+    $since = "{0} ({1} yrs)" -f ([datetime]$rec.HireDate).Year, [int][double]$rec.ServiceYears
+    $leadershipRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f $leader.DisplayName,$leader.Title,$leader.Department,$leader.Office,$since) + "`n"
 }
 
 # Department headcount summary
@@ -577,16 +623,20 @@ $deptCodes = @{
     'TST' = 'QA / Testing'
 }
 foreach ($code in ($deptCodes.Keys | Sort-Object)) {
-    $count = (Get-ADUser -Filter { departmentNumber -eq $code } -ErrorAction SilentlyContinue | Measure-Object).Count
+    $count = (Get-ADUser -Filter { departmentNumber -eq $code } -ErrorAction Stop | Measure-Object).Count
     $deptRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td></tr>' -f $deptCodes[$code],$code,$count) + "`n"
 }
 
 $dcRows = ""
 foreach ($dc in $AllDCs) {
-    $ip    = if ($dc.IPv4Address) { $dc.IPv4Address } else { "N/A" }
-    $site  = if ($dc.Site) { $dc.Site } else { "Default-First-Site-Name" }
+    # IPv4Address is verified non-empty for every DC in section 3.
+    if (-not $dc.Site) {
+        Write-Log "Domain controller '$($dc.HostName)' has no Site from Get-ADDomainController. Check AD Sites and Services." "ERROR"
+        throw "BadIIS: domain controller '$($dc.HostName)' has no Site"
+    }
+    # A DC holding no FSMO role is normal; '-' is the display for an empty list.
     $roles = if ($dc.OperationMasterRoles) { $dc.OperationMasterRoles -join ', ' } else { "-" }
-    $dcRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td></tr>' -f $dc.HostName,$ip,$site,$roles) + "`n"
+    $dcRows += ('            <tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td></tr>' -f $dc.HostName,$dc.IPv4Address,$dc.Site,$roles) + "`n"
 }
 
 $aboutHtml = @'
@@ -761,8 +811,8 @@ $topologyLines += "    +------+------+"
 # DC column
 $dcList = $AllDCs | Select-Object -First 3
 $dcLabels = $dcList | ForEach-Object {
-    $ip = if ($_.IPv4Address) { $_.IPv4Address } else { "?.?.?.?" }
-    "[$($_.Name) / $ip]"
+    # IPv4Address is verified non-empty for every DC in section 3.
+    "[$($_.Name) / $($_.IPv4Address)]"
 }
 $topologyLines += "    $($dcLabels -join '    ')"
 $topologyLines += "    (AD/DNS/LDAP)"
@@ -772,10 +822,12 @@ $topologyLines += ""
 if ($Servers.Count -gt 0) {
     $topologyLines += "SERVERS:"
     foreach ($srv in ($Servers | Select-Object -First 8)) {
+        # BadderBlood's computer objects have no DNS A record, so IPv4Address is
+        # normally empty; '?.?.?.?' is the displayed "unknown" marker, not a guess.
         $ip  = if ($srv.IPv4Address) { $srv.IPv4Address } else { "?.?.?.?" }
-        $os  = if ($srv.OperatingSystem) { $srv.OperatingSystem } else { "Windows Server" }
+        # $Servers is filtered on OperatingSystem -like '*Server*', so it is never empty here.
         $dsc = if ($srv.Description) { " - $($srv.Description)" } else { "" }
-        $topologyLines += "  $($srv.Name.PadRight(20)) $($ip.PadRight(18)) $os$dsc"
+        $topologyLines += "  $($srv.Name.PadRight(20)) $($ip.PadRight(18)) $($srv.OperatingSystem)$dsc"
     }
 }
 $topologyLines += ""
@@ -820,10 +872,10 @@ $domainInfoLines += ""
 $domainInfoLines += "DOMAIN CONTROLLERS"
 $domainInfoLines += "------------------"
 foreach ($dc in $AllDCs) {
-    $ip    = if ($dc.IPv4Address) { $dc.IPv4Address } else { "N/A" }
+    # IPv4Address is verified non-empty for every DC in section 3.
     $roles = if ($dc.OperationMasterRoles) { $dc.OperationMasterRoles -join ', ' } else { "None" }
     $domainInfoLines += "$($dc.HostName)"
-    $domainInfoLines += "  IP:         $ip"
+    $domainInfoLines += "  IP:         $($dc.IPv4Address)"
     $domainInfoLines += "  Site:       $($dc.Site)"
     $domainInfoLines += "  FSMO:       $roles"
     $domainInfoLines += "  OS:         $($dc.OperatingSystemVersion)"
@@ -848,10 +900,15 @@ $svcCsvLines += "SAMAccountName,DisplayName,Department,Description,HasSPN,Notes"
 
 foreach ($svc in $ServiceAccounts) {
     $hasSPN  = if ($svc.ServicePrincipalNames -and $svc.ServicePrincipalNames.Count -gt 0) { "YES - KERBEROASTABLE" } else { "No" }
-    $desc    = if ($svc.Description) { $svc.Description -replace ',',';' } else { "Service account" }
-    $dept    = if ($svc.departmentNumber) { $svc.departmentNumber } else { "ITS" }
-    $display = if ($svc.DisplayName) { $svc.DisplayName } else { $svc.SamAccountName }
-    $svcCsvLines += "$($svc.SamAccountName),$display,$dept,$desc,$hasSPN,Review before decommission"
+    # Description is optional in AD (CreateUsers deliberately leaves some blank); export what AD holds.
+    $desc    = "$($svc.Description)" -replace ',',';'
+    foreach ($attr in @('departmentNumber','DisplayName')) {
+        if (-not $svc.$attr) {
+            Write-Log "Service account '$($svc.SamAccountName)' has no '$attr' in AD. New-BBServiceAccount (BadderBlood\AD_Users_Create\CreateUsers.ps1) sets both; this account was created some other way or the attribute was cleared." "ERROR"
+            throw "BadIIS: service account '$($svc.SamAccountName)' is missing AD attribute '$attr'"
+        }
+    }
+    $svcCsvLines += "$($svc.SamAccountName),$($svc.DisplayName),$($svc.departmentNumber),$desc,$hasSPN,Review before decommission"
 }
 
 # Inject a few plausible-looking hardcoded service entries that match the real domain
@@ -983,9 +1040,10 @@ Contact: helpdesk@$DomainDNS | IT Director: see AD group "IT Directors"
 Set-Content -Path "$basePath\legacy_backups\README_DO_NOT_DELETE.txt" -Value $backupReadme
 
 # --- /legacy_backups/web_config_backup.xml ---
-# Uses the real domain name and a plausible SQL server (first non-DC server or the PDC)
-$sqlServer = if ($Servers.Count -gt 0) { $Servers[0].DNSHostName } else { $PDC }
-if (-not $sqlServer) { $sqlServer = $PDC }
+# Uses the real domain name and the real SQL host.
+# BadSQL installs its instance on this same host (the DC, per README step 11),
+# so the connection strings name the PDC - the host the SQL instance really runs on.
+$sqlServer = $PDC
 
 $webConfigBackup = @"
 <?xml version="1.0" encoding="utf-8"?>
@@ -1026,13 +1084,16 @@ $weakPasswords = @('Password1','Welcome1','Summer2024!','Spring2024!','January20
 $adExportLines = @()
 $adExportLines += "SamAccountName,DisplayName,Department,Title,Office,EmailAddress,Notes"
 
-$exportUsers = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Department,Title,Office,EmailAddress,departmentNumber -ResultSetSize 50 -ErrorAction SilentlyContinue
+$exportUsers = Get-ADUser -Filter { Enabled -eq $true } -Properties DisplayName,Department,Title,Office,EmailAddress,departmentNumber -ResultSetSize 50 -ErrorAction Stop
 foreach ($eu in $exportUsers) {
-    $display = if ($eu.DisplayName) { $eu.DisplayName -replace ',','' } else { $eu.SamAccountName }
-    $dept    = if ($eu.Department) { $eu.Department -replace ',','' } else { "" }
-    $title   = if ($eu.Title) { $eu.Title -replace ',','' } else { "" }
-    $office  = if ($eu.Office) { $eu.Office } else { "HQ" }
-    $email   = if ($eu.EmailAddress) { $eu.EmailAddress } else { "$($eu.SamAccountName)@$DomainDNS" }
+    # A faithful export of what AD holds. The slice includes built-in and
+    # service accounts that legitimately have no department, title, office or
+    # mail, so an empty attribute is exported as an empty field, never a guess.
+    $display = "$($eu.DisplayName)" -replace ',',''
+    $dept    = "$($eu.Department)" -replace ',',''
+    $title   = "$($eu.Title)" -replace ',',''
+    $office  = "$($eu.Office)"
+    $email   = "$($eu.EmailAddress)"
     # 10% chance: annotate with a "temp password" note (simulating a real-world mistake)
     $roll = Get-Random -Minimum 1 -Maximum 11
     $note = if ($roll -eq 1) { "Temp pwd: $($weakPasswords | Get-Random) - user to change on login" } else { "" }
@@ -1084,16 +1145,16 @@ $gpoNotes += "Domain: $DomainDNS  |  Exported: $(Get-Date -Format 'yyyy-MM-dd')"
 $gpoNotes += "These notes were created during the GPO audit for the annual security review."
 $gpoNotes += "Full GPO backups are stored on \\$($PrimaryDC.Name)\SYSVOL\$DomainDNS\Policies"
 $gpoNotes += ""
-$allGPOs = Get-GPO -All -ErrorAction SilentlyContinue | Select-Object -First 20
-if ($allGPOs) {
-    $gpoNotes += "GPO NAME                                    STATUS"
-    $gpoNotes += "--------                                    ------"
-    foreach ($gpo in $allGPOs) {
-        $status = "$($gpo.GpoStatus)"
-        $gpoNotes += "$($gpo.DisplayName.PadRight(44)) $status"
-    }
-} else {
-    $gpoNotes += "(GPO list unavailable - run with domain admin privileges)"
+$allGPOs = @(Get-GPO -All -ErrorAction Stop | Select-Object -First 20)
+if ($allGPOs.Count -eq 0) {
+    Write-Log "Get-GPO -All returned no GPOs for $DomainDNS. Every domain has at least the Default Domain Policy; check the GroupPolicy module and SYSVOL on $PDC." "ERROR"
+    throw "BadIIS: Get-GPO -All returned no GPOs for $DomainDNS"
+}
+$gpoNotes += "GPO NAME                                    STATUS"
+$gpoNotes += "--------                                    ------"
+foreach ($gpo in $allGPOs) {
+    $status = "$($gpo.GpoStatus)"
+    $gpoNotes += "$($gpo.DisplayName.PadRight(44)) $status"
 }
 $gpoNotes += ""
 $gpoNotes += "FINDINGS FROM LAST AUDIT:"
@@ -1111,9 +1172,12 @@ Set-Content -Path "$basePath\legacy_backups\gpo_export_notes.txt" -Value ($gpoNo
 Write-Log "Configuring IIS Sites and Bindings..." "INFO"
 
 # Remove Default Web Site to free up Port 80
-if (Get-Website -Name "Default Web Site" -ErrorAction SilentlyContinue) {
+$defaultSite = @(Get-Website -ErrorAction Stop | Where-Object { $_.Name -eq "Default Web Site" })
+if ($defaultSite.Count -gt 0) {
     Write-Log "Removing 'Default Web Site'..." "INFO"
-    Remove-WebSite -Name "Default Web Site" -Confirm:$false
+    Remove-WebSite -Name "Default Web Site" -Confirm:$false -ErrorAction Stop
+} else {
+    Write-Log "'Default Web Site' not present - nothing to remove." "INFO"
 }
 
 # Create Springfield Box Factory Site
@@ -1121,7 +1185,13 @@ Write-Log "Creating IIS Site: $siteName on Port 80..." "INFO"
 New-WebSite -Name $siteName -Port 80 -PhysicalPath $basePath -ApplicationPool DefaultAppPool -Force | Out-Null
 
 # Ensure DefaultAppPool is running
-Start-WebAppPool -Name "DefaultAppPool" -ErrorAction SilentlyContinue
+$poolState = (Get-WebAppPoolState -Name "DefaultAppPool" -ErrorAction Stop).Value
+if ($poolState -eq 'Started') {
+    Write-Log "DefaultAppPool already running." "INFO"
+} else {
+    Write-Log "DefaultAppPool is '$poolState' - starting it..." "INFO"
+    Start-WebAppPool -Name "DefaultAppPool" -ErrorAction Stop
+}
 
 # ==============================================================================
 # 13. APPLYING INTENTIONAL SECURITY MISCONFIGURATIONS
@@ -1143,7 +1213,12 @@ Set-WebConfigurationProperty -Filter /system.webServer/directoryBrowse -Name ena
 # Credentials sent over Port 80 are Base64 encoded, not encrypted.
 # Trivially captured via Wireshark or any MITM tool.
 Write-Log "Applying Misconfig: Enabling Basic Authentication globally over HTTP" "VULN"
-& "$env:windir\system32\inetsrv\appcmd.exe" unlock config -section:system.webServer/security/authentication/basicAuthentication | Out-Null
+$appcmdPath = "$env:windir\system32\inetsrv\appcmd.exe"
+$appcmdOut = & $appcmdPath unlock config -section:system.webServer/security/authentication/basicAuthentication
+if ($LASTEXITCODE -ne 0) {
+    Write-Log "'$appcmdPath unlock config -section:system.webServer/security/authentication/basicAuthentication' exited $LASTEXITCODE. Output: $($appcmdOut -join ' ')" "ERROR"
+    throw "BadIIS: appcmd unlock of basicAuthentication section failed (exit $LASTEXITCODE)"
+}
 Set-WebConfigurationProperty -Filter /system.webServer/security/authentication/basicAuthentication -Name enabled -Value True -PSPath "IIS:\Sites\$siteName"
 
 # Optional: Uncomment to force Basic Auth everywhere (no anonymous browsing at all)

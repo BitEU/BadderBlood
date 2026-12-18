@@ -15,6 +15,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Site Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Site Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -41,6 +42,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Site Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Site Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -64,6 +66,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify site properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify site properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -91,6 +94,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Subnet Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create Subnet Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -117,6 +121,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Subnet Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete Subnet Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -140,6 +145,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify subnet properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify subnet properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -166,6 +172,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create SiteLink Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Create SiteLink Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -192,6 +199,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete SiteLink Objects on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to Delete SiteLink Objects on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {
@@ -215,6 +223,7 @@ try
 catch
 {
     Write-Host -ForegroundColor Red ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify SiteLink properties on the OU " + $objOU)
+    throw ("ERROR: Unable to grant the group " + $objGroup.Name + " permissions to modify SiteLink properties on the OU " + $objOU + ": " + $_.Exception.Message)
 }
 If(!$error)
 {

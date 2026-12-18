@@ -9,9 +9,7 @@ Generates realistic AD/network noise so Blue Team defenders have authentic telem
 Run the orchestrator on the **DC** to deploy all phases in order:
 
 ```powershell
-.\Invoke-ContinuousActivitySimulator.ps1 `
-    -HMailAdminPassword (Read-Host "hMailServer admin password" -AsSecureString) `
-    -LabSubnet "192.168.10.0/24"
+.\Invoke-ContinuousActivitySimulator.ps1 -LabSubnet "192.168.10.0/24"
 ```
 
 Skip phases you've already deployed with `-SkipPhase1` through `-SkipPhase6`.
@@ -193,9 +191,9 @@ Stored procedures: `usp_SubmitTicket`, `usp_GetOpenTickets`, `usp_ResolveTicket`
 
 ```
 1.  Invoke-BadderBlood.ps1          (DC)       — base AD environment
-2.  BadSQL.ps1                      (SQL host) — NailInventoryDB + BoxArchive2019
-3.  BadIIS.ps1                      (IIS host) — Springfield Box Factory site
-4.  BadFS.ps1                       (DC/FS)    — CorpData SMB share
+2.  BadFS.ps1                       (DC)       — CorpData SMB share
+3.  BadIIS.ps1                      (DC)       — Springfield Box Factory site
+4.  BadSQL.ps1                      (DC)       — NailInventoryDB + BoxArchive2019 (must run LAST: reads BadFS's roster/reviews and BadIIS's web_config_backup.xml, and stops if they're missing)
     [Install hMailServer on DC/mail host before Phase 6]
 5.  Deploy-BlackTeamAccounts.ps1    (DC)       — Phase 1
 6.  Deploy-SupplierDeliveryJob.ps1  (SQL host) — Phase 2

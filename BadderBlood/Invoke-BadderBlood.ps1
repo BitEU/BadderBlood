@@ -100,10 +100,36 @@ param
     [switch]$IncludeDecoyGPOs
 )
 
+# No fallbacks: any error anywhere in the build - including in the scripts
+# dot-sourced or invoked below, which inherit this preference - stops it.
+# A half-built lab whose summary claims success is worse than a failed build.
+$ErrorActionPreference = 'Stop'
+
 function Get-ScriptDirectory {
     Split-Path -Parent $PSCommandPath
 }
 $basescriptPath = Get-ScriptDirectory
+
+# Counts what actually exists in AD. Summaries print these, never the
+# requested numbers: a swallowed New-ADGroup failure once produced
+# "Groups created: 500" with 0 groups in the directory.
+function Get-BBADCount {
+    param(
+        [Parameter(Mandatory)][ValidateSet('User','Group','Computer')][string]$Class,
+        [Parameter(Mandatory)][string]$LDAPFilter,
+        [Parameter(Mandatory)][string]$Server
+    )
+    try {
+        switch ($Class) {
+            'User'     { $objs = @(Get-ADUser     -LDAPFilter $LDAPFilter -Server $Server -ResultSetSize $null -ErrorAction Stop) }
+            'Group'    { $objs = @(Get-ADGroup    -LDAPFilter $LDAPFilter -Server $Server -ResultSetSize $null -ErrorAction Stop) }
+            'Computer' { $objs = @(Get-ADComputer -LDAPFilter $LDAPFilter -Server $Server -ResultSetSize $null -ErrorAction Stop) }
+        }
+    } catch {
+        throw "Counting $Class objects with LDAP filter '$LDAPFilter' on $Server failed: $($_.Exception.Message)"
+    }
+    return $objs.Count
+}
 
 # =========================================================================
 # BANNER
@@ -211,12 +237,16 @@ if ($badderblood -eq 'badderblood') {
     # =====================================================================
     $phase++
     Write-Host ""
-        Write-Host "  [$phase/$totalPhases] Creating $UserCount users..." -ForegroundColor Green
+        Write-Host "  [$phase/$totalPhases] Creating users ($UserCount requested, plus one per vacant manager seat)..." -ForegroundColor Green
     . ($basescriptPath + '\AD_Users_Create\CreateUsers.ps1')
     $createuserscriptpath = $basescriptPath + '\AD_Users_Create\'
+    # content\ sits next to BadderBlood\ (C:\BadderBlood + C:\content per the
+    # README). BadFS/BadSQL/BadIIS read employee_master.csv from there and the
+    # answer key script lives there, so it must exist - no substitute location.
     $ContentPath = Join-Path (Split-Path $basescriptPath -Parent) 'content'
-    if (-not (Test-Path $ContentPath)) { $ContentPath = 'C:\content' }
-    if (-not (Test-Path $ContentPath)) { New-Item -Path $ContentPath -ItemType Directory -Force | Out-Null }
+    if (-not (Test-Path $ContentPath -PathType Container)) {
+        throw "Content folder '$ContentPath' not found. Copy the repo's content\ folder next to '$basescriptPath' (README step 7: C:\BadderBlood and C:\content)."
+    }
 
     function Format-BBProgressDuration {
         param([TimeSpan]$Duration)
@@ -235,26 +265,29 @@ if ($badderblood -eq 'badderblood') {
     $userStartTime = Get-Date
     $masterPath = Join-Path $ContentPath 'employee_master.csv'
 
-    Write-Host "    Building employee master record ($UserCount people)..." -ForegroundColor Gray
+    Write-Host "    Building employee master record ($UserCount requested; every vacant manager seat is filled on top)..." -ForegroundColor Gray
     $EmployeeMaster = New-EmployeeMasterSet -Count $UserCount `
         -DepartmentList $DepartmentList -JobTitleList $JobTitleList -OfficeList $OfficeList `
         -ScriptPath $createuserscriptpath `
         -DomainDN $Domain.distinguishedname -DomainDnsRoot $Domain.dnsroot `
         -DriftPercent $DriftPercent -OutputPath $masterPath
 
+    # The master set can hold MORE than -UserCount (one extra person per
+    # vacant manager seat), so progress is measured against its real size.
+    $masterCount = @($EmployeeMaster).Count
     $completedUsers = 0
     foreach ($rec in $EmployeeMaster) {
         New-ADUserFromRecord -Record $rec -SetDC $setDC `
             -DomainDN $Domain.distinguishedname -DnsRoot $Domain.dnsroot -OfficeList $OfficeList
 
         $completedUsers++
-        if ($completedUsers % 25 -eq 0 -or $completedUsers -eq 1 -or $completedUsers -eq $UserCount) {
+        if ($completedUsers % 25 -eq 0 -or $completedUsers -eq 1 -or $completedUsers -eq $masterCount) {
             $elapsed = (Get-Date) - $userStartTime
             $avgSecondsPerUser = $elapsed.TotalSeconds / [Math]::Max(1, $completedUsers)
-            $remainingUsers = [Math]::Max(0, $UserCount - $completedUsers)
+            $remainingUsers = [Math]::Max(0, $masterCount - $completedUsers)
             $eta = [TimeSpan]::FromSeconds($avgSecondsPerUser * $remainingUsers)
-            $status = "Phase ${phase}: Creating users ($completedUsers/$UserCount) | Elapsed $(Format-BBProgressDuration $elapsed) | ETA $(Format-BBProgressDuration $eta)"
-            Write-Progress -Activity "BadderBlood Deployment" -Status $status -PercentComplete (($completedUsers / $UserCount) * 100)
+            $status = "Phase ${phase}: Creating users ($completedUsers/$masterCount) | Elapsed $(Format-BBProgressDuration $elapsed) | ETA $(Format-BBProgressDuration $eta)"
+            Write-Progress -Activity "BadderBlood Deployment" -Status $status -PercentComplete (($completedUsers / $masterCount) * 100)
         }
     }
 
@@ -271,7 +304,12 @@ if ($badderblood -eq 'badderblood') {
     # Manager DNs can only be linked once every account exists.
     $linked = Set-ADManagersFromRecords -Records $EmployeeMaster -SetDC $setDC
 
-    Write-Host "    Created $UserCount users + $serviceCount service accounts (drift: $DriftPercent%)" -ForegroundColor Gray
+    $actualEmployees = Get-BBADCount -Class User -Server $setDC -LDAPFilter '(&(msDS-cloudExtensionAttribute3=BadderBlood)(employeeType=Employee))'
+    $actualServiceAccts = Get-BBADCount -Class User -Server $setDC -LDAPFilter '(&(msDS-cloudExtensionAttribute3=BadderBlood)(employeeType=Service))'
+    if ($actualEmployees -eq 0) {
+        throw "Phase ${phase}: 0 users tagged msDS-cloudExtensionAttribute3=BadderBlood (employeeType=Employee) exist on $setDC after user creation ($($EmployeeMaster.Count) master records)."
+    }
+    Write-Host "    In AD: $actualEmployees tagged employees (requested $UserCount, master record $masterCount incl. filled manager seats) + $actualServiceAccts tagged service accounts (requested $serviceCount) (drift: $DriftPercent%)" -ForegroundColor Gray
     Write-Host "    Linked $linked manager relationships from the master record" -ForegroundColor Gray
     Write-Host "    Master record: $masterPath" -ForegroundColor Gray
 
@@ -288,10 +326,28 @@ if ($badderblood -eq 'badderblood') {
     $phase++
     $AllUsers = Get-ADUser -Filter * -Properties Department,departmentNumber -Server $setDC -ResultSetSize $null
     Write-Host ""
-        Write-Host "  [$phase/$totalPhases] Creating $GroupCount groups..." -ForegroundColor Green
+        Write-Host "  [$phase/$totalPhases] Creating $GroupCount random groups + required named groups..." -ForegroundColor Green
     . ($basescriptPath + '\AD_Groups_Create\CreateGroup.ps1')
     $createGroupScriptPath = $basescriptPath + '\AD_Groups_Create\'
     $groupStartTime = Get-Date
+
+    # Groups that later scripts look up BY NAME are created here on purpose,
+    # in addition to the -GroupCount random ones (which only produce a given
+    # name by chance). Same creation path, OU logic and adminDescription tag.
+    #   ROLE-Helpdesk-PasswordReset -> GPO 22 'IT-Helpdesk-Rights' in
+    #   Invoke-BadderBloodGPO.ps1, which looks it up with this same filter.
+    $requiredRoleGroups = @(
+        @{ Role = 'Helpdesk-PasswordReset'; LDAPFilter = '(&(adminDescription=BadderBlood)(|(name=ROLE-Helpdesk-PasswordReset)(name=ROLE-Helpdesk-PasswordReset-*)))' }
+    )
+    foreach ($req in $requiredRoleGroups) {
+        CreateGroup -Domain $Domain -OUList $OUsAll -UserList $AllUsers -ScriptDir $createGroupScriptPath `
+            -DepartmentList $DepartmentList -RequiredRoleName $req.Role
+        $reqFound = @(Get-ADGroup -LDAPFilter $req.LDAPFilter -Server $setDC -ErrorAction Stop | Sort-Object Name)
+        if ($reqFound.Count -eq 0) {
+            throw "Phase ${phase}: required group 'ROLE-$($req.Role)' was just created by CreateGroup -RequiredRoleName '$($req.Role)', but LDAP filter $($req.LDAPFilter) finds nothing on $setDC."
+        }
+        Write-Host "    Required group: $($reqFound[0].Name) (looked up by name later)" -ForegroundColor Gray
+    }
 
     $x = 1
     do {
@@ -309,7 +365,11 @@ if ($badderblood -eq 'badderblood') {
         $x++
     } while ($x -le $GroupCount)
     Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: Creating groups complete" -Completed
-    Write-Host "    Created $GroupCount groups" -ForegroundColor Gray
+    $actualGroups = Get-BBADCount -Class Group -Server $setDC -LDAPFilter '(adminDescription=BadderBlood)'
+    if ($actualGroups -eq 0) {
+        throw "Phase ${phase}: 0 groups tagged adminDescription=BadderBlood exist on $setDC after creating $GroupCount groups."
+    }
+    Write-Host "    In AD: $actualGroups tagged groups (requested $GroupCount random + $($requiredRoleGroups.Count) required)" -ForegroundColor Gray
 
     $GroupList = Get-ADGroup -Filter { GroupCategory -eq "Security" -and GroupScope -eq "Global" } -Properties isCriticalSystemObject -Server $setDC
     $LocalGroupList = Get-ADGroup -Filter { GroupScope -eq "domainlocal" } -Properties isCriticalSystemObject -Server $setDC
@@ -332,7 +392,11 @@ if ($badderblood -eq 'badderblood') {
         }
         $x++
     } while ($x -le $ComputerCount)
-    Write-Host "    Created $ComputerCount computers" -ForegroundColor Gray
+    $actualComputers = Get-BBADCount -Class Computer -Server $setDC -LDAPFilter '(msDS-cloudExtensionAttribute3=BadderBlood)'
+    if ($ComputerCount -gt 0 -and $actualComputers -eq 0) {
+        throw "Phase ${phase}: 0 computers tagged msDS-cloudExtensionAttribute3=BadderBlood exist on $setDC after creating $ComputerCount computers."
+    }
+    Write-Host "    In AD: $actualComputers tagged computers (requested $ComputerCount)" -ForegroundColor Gray
 
     $CompList = Get-ADComputer -Filter * -Server $setDC
 
@@ -386,20 +450,23 @@ if ($badderblood -eq 'badderblood') {
         $OriginalMinLength = (Get-ADDefaultDomainPasswordPolicy).MinPasswordLength
         Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain).DistinguishedName -ComplexityEnabled $false -MinPasswordLength 1
         
-        $WeakCandidates = $AllUsers | Get-Random -Count ([Math]::Min($WeakPasswordCount, $AllUsers.Count))
-        . ($basescriptPath + '\AD_Attack_Vectors\WeakUserPasswords.ps1')
-        WeakUserPasswords -UserList $WeakCandidates
-        
-        # Restore original password policy
-        Write-Host "    [*] Restoring password complexity settings..." -ForegroundColor Yellow
-        Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain).DistinguishedName -ComplexityEnabled $OriginalComplexity -MinPasswordLength $OriginalMinLength
+        # try/finally only guarantees the policy is put back; the error still
+        # propagates and stops the build.
+        try {
+            $WeakCandidates = $AllUsers | Get-Random -Count ([Math]::Min($WeakPasswordCount, $AllUsers.Count))
+            . ($basescriptPath + '\AD_Attack_Vectors\WeakUserPasswords.ps1')
+            WeakUserPasswords -UserList $WeakCandidates
+        } finally {
+            # Restore original password policy
+            Write-Host "    [*] Restoring password complexity settings..." -ForegroundColor Yellow
+            Set-ADDefaultDomainPasswordPolicy -Identity (Get-ADDomain).DistinguishedName -ComplexityEnabled $OriginalComplexity -MinPasswordLength $OriginalMinLength
+        }
     }
 
-    # --- SID History (if DSInternals available) ---
-    if (Get-Module -ListAvailable -Name DSInternals) {
-        Write-Host "    DSInternals found - applying SID History attacks..." -ForegroundColor Cyan
-        . ($basescriptPath + '\AD_Attack_Vectors\SIDHistory_dsinternals.ps1')
-    }
+    # --- SID History (requires the DSInternals module - README prerequisite step) ---
+    # SIDHistory_dsinternals.ps1 throws with install instructions if the module is missing.
+    Write-Host "    Applying SID History attacks (DSInternals)..." -ForegroundColor Cyan
+    . ($basescriptPath + '\AD_Attack_Vectors\SIDHistory_dsinternals.ps1')
 
     # --- RBCD Misconfiguration ---
     if ($RBCDCount -gt 0) {
@@ -453,13 +520,12 @@ if ($badderblood -eq 'badderblood') {
         Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: GPO Misconfigurations" -PercentComplete ($phase / $totalPhases * 100)
 
         $gpoScript = $basescriptPath + '\Invoke-BadderBloodGPO.ps1'
-        if (Test-Path $gpoScript) {
-            $gpoArgs = @{ SkipLinking = $false }
-            if ($IncludeDecoyGPOs) { $gpoArgs['IncludeDecoyGPOs'] = $true }
-            & $gpoScript @gpoArgs
-        } else {
-            Write-Warning "  Invoke-BadderBloodGPO.ps1 not found at '$gpoScript'. Skipping GPO phase."
+        if (-not (Test-Path $gpoScript)) {
+            throw "Phase ${phase}: Invoke-BadderBloodGPO.ps1 not found at '$gpoScript'. Restore it from the repo, or pass -SkipGPODeployment to deliberately skip this phase."
         }
+        $gpoArgs = @{ SkipLinking = $false }
+        if ($IncludeDecoyGPOs) { $gpoArgs['IncludeDecoyGPOs'] = $true }
+        & $gpoScript @gpoArgs
     } else {
         Write-Host ""
         Write-Host "  [$phase/$totalPhases] Skipping GPO deployment..." -ForegroundColor Gray
@@ -478,20 +544,19 @@ if ($badderblood -eq 'badderblood') {
         Write-Host "  [$phase/$totalPhases] Generating answer key and org chart..." -ForegroundColor Green
         Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: Answer Key" -PercentComplete ($phase / $totalPhases * 100)
 
-        $contentRoot = Join-Path (Split-Path $basescriptPath -Parent) 'content'
-        if (-not (Test-Path $contentRoot)) { $contentRoot = 'C:\content' }
+        # Same content folder phase 4 already required to exist.
+        $contentRoot = $ContentPath
         $answerKeyScript = Join-Path $contentRoot 'BadderBloodAnswerKey.ps1'
 
-        if (Test-Path $answerKeyScript) {
-            try {
-                & $answerKeyScript -OutputPath (Join-Path $contentRoot "AnswerKey_$(Get-Date -Format 'yyyyMMdd_HHmmss')") `
-                    -IncludeGPOAnalysis $true -IncludeGPORemediation $true
-            } catch {
-                Write-Warning "  Answer key generation failed: $_"
-                Write-Warning "  Run it manually: $answerKeyScript -IncludeGPOAnalysis"
-            }
-        } else {
-            Write-Warning "  BadderBloodAnswerKey.ps1 not found at '$answerKeyScript'. Skipping."
+        if (-not (Test-Path $answerKeyScript)) {
+            throw "Phase ${phase}: BadderBloodAnswerKey.ps1 not found at '$answerKeyScript'. Restore it from the repo's content\ folder, or pass -SkipAnswerKey to deliberately skip this phase."
+        }
+        try {
+            & $answerKeyScript -OutputPath (Join-Path $contentRoot "AnswerKey_$(Get-Date -Format 'yyyyMMdd_HHmmss')") `
+                -IncludeGPOAnalysis $true -IncludeGPORemediation $true
+        } catch {
+            Write-Host "  [X] Answer key generation failed. Re-run it manually after fixing: $answerKeyScript -IncludeGPOAnalysis" -ForegroundColor Red
+            throw "Phase ${phase}: answer key generation ($answerKeyScript) failed: $($_.Exception.Message)"
         }
     } else {
         Write-Host ""
@@ -508,19 +573,27 @@ if ($badderblood -eq 'badderblood') {
     Write-Host '                     DEPLOYMENT COMPLETE                          ' -ForegroundColor Green
     Write-Host '  ================================================================' -ForegroundColor Green
     Write-Host ""
-    Write-Host "  Summary:" -ForegroundColor White
-    Write-Host "    Users created:      $UserCount ($DriftPercent% drifted)" -ForegroundColor Cyan
-    Write-Host "    Groups created:     $GroupCount" -ForegroundColor Cyan
-    Write-Host "    Computers created:  $ComputerCount" -ForegroundColor Cyan
-    Write-Host "    Kerberoast targets: $SPNCount" -ForegroundColor Cyan
-    Write-Host "    AS-REP targets:     $ASREPCount" -ForegroundColor Cyan
-    Write-Host "    Weak passwords:     $WeakPasswordCount" -ForegroundColor Cyan
-    Write-Host "    RBCD misconfigs:    $RBCDCount" -ForegroundColor Cyan
-    Write-Host "    Shadow Creds:       $ShadowCredCount" -ForegroundColor Cyan
-    Write-Host "    ADCS templates:     $ADCSCount" -ForegroundColor Cyan
-    Write-Host "    gMSA misconfigs:    $GMSACount" -ForegroundColor Cyan
-    Write-Host "    Stale DNS records:  $StaleRecordCount" -ForegroundColor Cyan
-    Write-Host "    LAPS bypasses:      $LAPSBypassCount" -ForegroundColor Cyan
+    # Queried from AD now, not echoed from the parameters.
+    $sumEmployees = Get-BBADCount -Class User     -Server $setDC -LDAPFilter '(&(msDS-cloudExtensionAttribute3=BadderBlood)(employeeType=Employee))'
+    $sumService   = Get-BBADCount -Class User     -Server $setDC -LDAPFilter '(&(msDS-cloudExtensionAttribute3=BadderBlood)(employeeType=Service))'
+    $sumGroups    = Get-BBADCount -Class Group    -Server $setDC -LDAPFilter '(adminDescription=BadderBlood)'
+    $sumComputers = Get-BBADCount -Class Computer -Server $setDC -LDAPFilter '(msDS-cloudExtensionAttribute3=BadderBlood)'
+    $sumSPN       = Get-BBADCount -Class User     -Server $setDC -LDAPFilter '(&(servicePrincipalName=*)(!(sAMAccountName=krbtgt)))'
+    $sumASREP     = Get-BBADCount -Class User     -Server $setDC -LDAPFilter '(userAccountControl:1.2.840.113556.1.4.803:=4194304)'
+
+    Write-Host "  Summary (counted in AD; 'requested' = what was asked for):" -ForegroundColor White
+    Write-Host "    Users in AD:        $sumEmployees tagged employees (requested $UserCount, master record $masterCount incl. filled manager seats, $DriftPercent% drift) + $sumService service accounts" -ForegroundColor Cyan
+    Write-Host "    Groups in AD:       $sumGroups tagged (requested $GroupCount random + $($requiredRoleGroups.Count) required)" -ForegroundColor Cyan
+    Write-Host "    Computers in AD:    $sumComputers tagged (requested $ComputerCount)" -ForegroundColor Cyan
+    Write-Host "    Kerberoastable:     $sumSPN user accounts with an SPN (requested $SPNCount SPNs)" -ForegroundColor Cyan
+    Write-Host "    AS-REP roastable:   $sumASREP user accounts without pre-auth (requested $ASREPCount)" -ForegroundColor Cyan
+    Write-Host "    Weak passwords:     requested $WeakPasswordCount (not countable from AD)" -ForegroundColor Cyan
+    Write-Host "    RBCD misconfigs:    requested $RBCDCount (see phase output above)" -ForegroundColor Cyan
+    Write-Host "    Shadow Creds:       requested $ShadowCredCount (see phase output above)" -ForegroundColor Cyan
+    Write-Host "    ADCS templates:     requested $ADCSCount (see phase output above)" -ForegroundColor Cyan
+    Write-Host "    gMSA misconfigs:    requested $GMSACount (see phase output above)" -ForegroundColor Cyan
+    Write-Host "    Stale DNS records:  requested $StaleRecordCount (see phase output above)" -ForegroundColor Cyan
+    Write-Host "    LAPS bypasses:      requested $LAPSBypassCount (see phase output above)" -ForegroundColor Cyan
     Write-Host ""
     Write-Host "  Attack vectors injected:" -ForegroundColor White
     Write-Host "    - Overly broad helpdesk delegation" -ForegroundColor Yellow
@@ -542,10 +615,14 @@ if ($badderblood -eq 'badderblood') {
     Write-Host "    - LAPS password read by non-admin groups" -ForegroundColor Yellow
     Write-Host ""
     if ($PSBoundParameters.ContainsKey('SkipGPODeployment') -eq $false) {
-        Write-Host "    GPO misconfigs:     deployed (18-20 insecure GPOs)" -ForegroundColor Cyan
+        Write-Host "    GPO misconfigs:     deployed (count in the GPO companion summary above)" -ForegroundColor Cyan
     }
     Write-Host ""
-    Write-Host "  Answer key and org chart were generated as part of this run (see above)." -ForegroundColor White
+    if (-not $SkipAnswerKey) {
+        Write-Host "  Answer key and org chart were generated as part of this run (see above)." -ForegroundColor White
+    } else {
+        Write-Host "  Answer key and org chart were SKIPPED (-SkipAnswerKey)." -ForegroundColor White
+    }
     Write-Host "  Re-run them any time with: BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis" -ForegroundColor White
     Write-Host ""
 }

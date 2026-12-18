@@ -18,11 +18,11 @@ function Invoke-AKNestedGroupAudit {
 
     foreach ($groupName in $PrivilegedGroups) {
         try {
-            $directMembers = Get-ADGroupMember $groupName -ErrorAction SilentlyContinue
+            $directMembers = Get-ADGroupMember $groupName -ErrorAction Stop
             $nestedGroups = $directMembers | Where-Object { $_.objectClass -eq "group" }
 
             foreach ($nestedGroup in $nestedGroups) {
-                $ngObj  = Get-ADGroup $nestedGroup.SamAccountName -Properties Description, msDS-cloudExtensionAttribute3 -ErrorAction SilentlyContinue
+                $ngObj  = Get-ADGroup $nestedGroup.SamAccountName -Properties Description, msDS-cloudExtensionAttribute3, adminDescription -ErrorAction Stop
                 $ngDesc = $ngObj.Description
                 $isBB = Test-IsBadderBloodADObject -ADObject $ngObj
 
@@ -34,7 +34,9 @@ function Invoke-AKNestedGroupAudit {
                     -ObjectDN $nestedGroup.distinguishedName))
             }
         }
-        catch {}
+        catch {
+            throw "Nested group audit failed for privileged group '$groupName' (Get-ADGroupMember / Get-ADGroup on nested members): $($_.Exception.Message)"
+        }
     }
 
     $Findings

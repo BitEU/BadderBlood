@@ -39,14 +39,14 @@ function Set-ADCSMisconfiguration {
     $enrollmentServices = $null
     try {
         $enrollmentServices = Get-ADObject -SearchBase "CN=Enrollment Services,CN=Public Key Services,CN=Services,$configNC" -Filter * -Server $setDC -ErrorAction Stop
-    } catch {}
+    } catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] {
+        $enrollmentServices = $null
+    }
 
     $adcsInstalled = ($null -ne $enrollmentServices -and @($enrollmentServices).Count -gt 0)
 
     if (-not $adcsInstalled) {
-        Write-Host "    [*] ADCS not installed - creating ACL-based attack paths on PKI containers instead" -ForegroundColor Cyan
-        Set-ADCSACLMisconfigurations -ConfigNC $configNC -SetDC $setDC
-        return
+        throw "ADCS misconfiguration requires AD CS to be installed (an Enrollment Services entry under 'CN=Enrollment Services,CN=Public Key Services,CN=Services,$configNC'), but none was found on $setDC. Install AD CS as described in the README before running this vector."
     }
 
     Write-Host "    [*] ADCS detected - creating vulnerable certificate templates..." -ForegroundColor Cyan
@@ -64,9 +64,10 @@ function Set-ADCSMisconfiguration {
         $templateDN = "CN=$templateName,$templateBaseDN"
 
         try {
-            # Check if template already exists
+            # Check if template already exists (non-erroring existence test; real errors surface)
             $existing = $null
-            try { $existing = Get-ADObject $templateDN -Server $setDC -ErrorAction Stop } catch {}
+            try { $existing = Get-ADObject $templateDN -Server $setDC -ErrorAction Stop }
+            catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] { $existing = $null }
 
             if (-not $existing) {
                 # Clone from a base template - use WebServer if available
@@ -108,6 +109,7 @@ function Set-ADCSMisconfiguration {
             }
         } catch {
             Write-Host "    [X] ESC1 template creation failed: $_" -ForegroundColor Red
+            throw "ESC1 template '$templateName' creation failed: $($_.Exception.Message)"
         }
     }
 
@@ -118,7 +120,8 @@ function Set-ADCSMisconfiguration {
 
         try {
             $existing = $null
-            try { $existing = Get-ADObject $templateDN -Server $setDC -ErrorAction Stop } catch {}
+            try { $existing = Get-ADObject $templateDN -Server $setDC -ErrorAction Stop }
+            catch [Microsoft.ActiveDirectory.Management.ADIdentityNotFoundException] { $existing = $null }
 
             if (-not $existing) {
                 $templateOID = "1.3.6.1.4.1.311.21.8." + (Get-Random -Minimum 1000000 -Maximum 9999999) + "." + (Get-Random -Minimum 1000 -Maximum 9999)
@@ -153,6 +156,7 @@ function Set-ADCSMisconfiguration {
             }
         } catch {
             Write-Host "    [X] ESC2 template creation failed: $_" -ForegroundColor Red
+            throw "ESC2 template '$templateName' creation failed: $($_.Exception.Message)"
         }
     }
 
@@ -184,6 +188,7 @@ function Set-ADCSMisconfiguration {
             }
         } catch {
             Write-Host "    [X] ESC4 misconfiguration failed: $_" -ForegroundColor Red
+            throw "ESC4 WriteProperty misconfiguration failed: $($_.Exception.Message)"
         }
     }
 
@@ -209,70 +214,9 @@ function Set-ADCSMisconfiguration {
             }
         } catch {
             Write-Host "    [X] ESC4 WriteDACL misconfiguration failed: $_" -ForegroundColor Red
+            throw "ESC4 WriteDACL misconfiguration failed: $($_.Exception.Message)"
         }
     }
 
     Write-Host "    [+] Created $configured ADCS misconfigurations" -ForegroundColor Green
-}
-
-function Set-ADCSACLMisconfigurations {
-    <#
-        .SYNOPSIS
-            When ADCS is not installed, creates ACL misconfigurations on the
-            PKI containers in Configuration NC for training purposes.
-    #>
-    param(
-        [string]$ConfigNC,
-        [string]$SetDC
-    )
-
-    $dom = Get-ADDomain
-    $allGroups = Get-ADGroup -Filter { GroupCategory -eq "Security" -and GroupScope -eq "Global" } -Properties isCriticalSystemObject -Server $SetDC -ResultSetSize $null
-    $nonCritGroups = @($allGroups | Where-Object { $_.isCriticalSystemObject -ne $true })
-
-    if ($nonCritGroups.Count -eq 0) {
-        Write-Host "    [X] No non-critical groups found for ADCS ACL misconfigs" -ForegroundColor Red
-        return
-    }
-
-    $pkiContainerDN = "CN=Public Key Services,CN=Services,$ConfigNC"
-    $configured = 0
-
-    # Grant a group write access to the PKI container itself
-    try {
-        $attackerGroup = $nonCritGroups | Get-Random
-        $groupSID = New-Object System.Security.Principal.SecurityIdentifier $attackerGroup.SID
-
-        Set-Location AD:
-        $acl = Get-Acl "AD:\$pkiContainerDN"
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
-            $groupSID, "WriteProperty", "Allow", "Descendents"
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -AclObject $acl -Path "AD:\$pkiContainerDN"
-
-        Write-Host "    [!] ADCS-ACL: Group '$($attackerGroup.Name)' has WriteProperty on Public Key Services container" -ForegroundColor Yellow
-        $configured++
-    } catch {}
-
-    # Grant another group WriteDACL on the NTAuthCertificates container
-    try {
-        $ntAuthDN = "CN=NTAuthCertificates,CN=Public Key Services,CN=Services,$ConfigNC"
-        $ntAuth = Get-ADObject $ntAuthDN -Server $SetDC -ErrorAction Stop
-
-        $attackerGroup2 = $nonCritGroups | Get-Random
-        $groupSID2 = New-Object System.Security.Principal.SecurityIdentifier $attackerGroup2.SID
-
-        $acl = Get-Acl "AD:\$ntAuthDN"
-        $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
-            $groupSID2, "WriteDacl", "Allow"
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -AclObject $acl -Path "AD:\$ntAuthDN"
-
-        Write-Host "    [!] ADCS-ACL: Group '$($attackerGroup2.Name)' has WriteDACL on NTAuthCertificates" -ForegroundColor Yellow
-        $configured++
-    } catch {}
-
-    Write-Host "    [+] Created $configured ADCS ACL misconfigurations (ADCS not installed)" -ForegroundColor Green
 }

@@ -67,28 +67,42 @@ param(
 # ============================================================================
 # DOT-SOURCE ALL MODULAR SECTIONS
 # ============================================================================
+# Every failure is fatal. A partial answer key that silently skipped a section
+# is worse than no answer key.
+$ErrorActionPreference = 'Stop'
+
 $SectionsPath = Join-Path $PSScriptRoot "AnswerKey_Sections"
 
-. (Join-Path $SectionsPath "AK_SharedConfig.ps1")
-. (Join-Path $SectionsPath "AK_OrgChart.ps1")
-. (Join-Path $SectionsPath "AK_IdentifyObjects.ps1")
-. (Join-Path $SectionsPath "AK_PrivilegedGroups.ps1")
-. (Join-Path $SectionsPath "AK_AccountSettings.ps1")
-. (Join-Path $SectionsPath "AK_OUDrift.ps1")
-. (Join-Path $SectionsPath "AK_NestedGroups.ps1")
-. (Join-Path $SectionsPath "AK_OUStructure.ps1")
-. (Join-Path $SectionsPath "AK_ACLAnalysis.ps1")
-. (Join-Path $SectionsPath "AK_GPOAnalysis.ps1")
-. (Join-Path $SectionsPath "AK_SIDHistory.ps1")
-. (Join-Path $SectionsPath "AK_Computers.ps1")
-. (Join-Path $SectionsPath "AK_RBCD.ps1")
-. (Join-Path $SectionsPath "AK_ShadowCredentials.ps1")
-. (Join-Path $SectionsPath "AK_ADCS.ps1")
-. (Join-Path $SectionsPath "AK_GMSA.ps1")
-. (Join-Path $SectionsPath "AK_ADIDNS.ps1")
-. (Join-Path $SectionsPath "AK_LAPSBypass.ps1")
-. (Join-Path $SectionsPath "AK_GPORemediation.ps1")
-. (Join-Path $SectionsPath "AK_ReportGeneration.ps1")
+$SectionFiles = @(
+    "AK_SharedConfig.ps1"
+    "AK_OrgChart.ps1"
+    "AK_IdentifyObjects.ps1"
+    "AK_PrivilegedGroups.ps1"
+    "AK_AccountSettings.ps1"
+    "AK_OUDrift.ps1"
+    "AK_NestedGroups.ps1"
+    "AK_OUStructure.ps1"
+    "AK_ACLAnalysis.ps1"
+    "AK_GPOAnalysis.ps1"
+    "AK_SIDHistory.ps1"
+    "AK_Computers.ps1"
+    "AK_RBCD.ps1"
+    "AK_ShadowCredentials.ps1"
+    "AK_ADCS.ps1"
+    "AK_GMSA.ps1"
+    "AK_ADIDNS.ps1"
+    "AK_LAPSBypass.ps1"
+    "AK_GPORemediation.ps1"
+    "AK_ReportGeneration.ps1"
+)
+$missingSections = @($SectionFiles | Where-Object { -not (Test-Path -LiteralPath (Join-Path $SectionsPath $_) -PathType Leaf) })
+if ($missingSections.Count -gt 0) {
+    Write-Host "[!] Answer key section file(s) missing from ${SectionsPath}: $($missingSections -join ', ')" -ForegroundColor Red
+    exit 1
+}
+foreach ($sectionFile in $SectionFiles) {
+    . (Join-Path $SectionsPath $sectionFile)
+}
 
 # ============================================================================
 # SETUP
@@ -135,7 +149,7 @@ $AllUsers = Get-ADUser -Filter * -Properties Description, MemberOf, Enabled, `
     msDS-cloudExtensionAttribute3, `
     Title, Department, departmentNumber, Manager, DisplayName, Office, OfficePhone
 
-$AllGroups = Get-ADGroup -Filter * -Properties Description, Members, MemberOf, CanonicalName, WhenCreated, SIDHistory, msDS-cloudExtensionAttribute3
+$AllGroups = Get-ADGroup -Filter * -Properties Description, Members, MemberOf, CanonicalName, WhenCreated, SIDHistory, msDS-cloudExtensionAttribute3, adminDescription
 
 $identifyResult = Invoke-AKIdentifyObjects -AllUsers $AllUsers -AllGroups $AllGroups
 $BadderBloodUsers  = $identifyResult.BadderBloodUsers
@@ -192,7 +206,7 @@ foreach ($f in @($ouFindings)) { $AllFindings.Add($f) }
 Write-Status "SECTION 6: Analyzing ACL delegations on OUs and objects..."
 
 $AllOUs = Get-ADOrganizationalUnit -Filter * -Properties DistinguishedName
-$aclFindings = Invoke-AKACLAudit -DomainDN $DomainDN -AllOUs $AllOUs -BadderBloodUsers $BadderBloodUsers -BadderBloodGroups $BadderBloodGroups
+$aclFindings = Invoke-AKACLAudit -DomainDN $DomainDN -AllOUs $AllOUs -AllUsers $AllUsers -AllGroups $AllGroups -BadderBloodUsers $BadderBloodUsers -BadderBloodGroups $BadderBloodGroups
 foreach ($f in @($aclFindings)) { $AllFindings.Add($f) }
 
 # ============================================================================
@@ -238,7 +252,7 @@ $AllComputers = $rbcdResult.AllComputers
 # ============================================================================
 Write-Status "SECTION 10: Checking for Shadow Credentials ACLs..."
 
-$shadowFindings = Invoke-AKShadowCredentialsAudit -BadderBloodUsers $BadderBloodUsers
+$shadowFindings = Invoke-AKShadowCredentialsAudit -AllUsers $AllUsers
 foreach ($f in @($shadowFindings)) { $AllFindings.Add($f) }
 
 # ============================================================================
@@ -270,7 +284,7 @@ foreach ($f in @($adidnsFindings)) { $AllFindings.Add($f) }
 # ============================================================================
 Write-Status "SECTION 14: Checking for LAPS bypass opportunities..."
 
-$lapsFindings = Invoke-AKLAPSBypassAudit -AllComputers $AllComputers -BadderBloodUsers $BadderBloodUsers -BadderBloodGroups $BadderBloodGroups
+$lapsFindings = Invoke-AKLAPSBypassAudit -DomainDN $DomainDN -AllComputers $AllComputers -BadderBloodUsers $BadderBloodUsers -BadderBloodGroups $BadderBloodGroups
 foreach ($f in @($lapsFindings)) { $AllFindings.Add($f) }
 
 # ============================================================================
@@ -303,7 +317,7 @@ if (-not $SkipOrgChart) {
         -CompanyName $OrgChartCompanyName `
         -MaxDepth $OrgChartMaxDepth `
         -SkipOrphans:$OrgChartSkipOrphans
-    if ($orgChartFile) { Write-Status "  Org chart: $(Split-Path $orgChartFile -Leaf)" "Green" }
+    Write-Status "  Org chart: $(Split-Path $orgChartFile -Leaf)" "Green"
 
     # Per-department charts. The company-wide one is too dense to read at
     # 1200 people; these are the ones an instructor actually opens.
@@ -323,7 +337,7 @@ if (-not $SkipOrgChart) {
             -CompanyName $OrgChartCompanyName `
             -MaxDepth $OrgChartMaxDepth `
             -SkipOrphans:$OrgChartSkipOrphans
-        if ($deptFile) { Write-Status "  Org chart: $(Split-Path $deptFile -Leaf)" "Green" }
+        Write-Status "  Org chart: $(Split-Path $deptFile -Leaf)" "Green"
     }
 }
 

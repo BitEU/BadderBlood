@@ -25,7 +25,13 @@ Function CreateGroup {
         [Parameter(Mandatory = $false)]
         [string]$ScriptDir,
         [Parameter(Mandatory = $false)]
-        [Object[]]$DepartmentList
+        [Object[]]$DepartmentList,
+        # Forces a ROLE- group with exactly this role name instead of a random
+        # group. Invoke-BadderBlood.ps1 uses it for groups that other scripts
+        # look up by name (e.g. 'Helpdesk-PasswordReset' for GPO 22 in
+        # Invoke-BadderBloodGPO.ps1). Must be one of the ROLE names below.
+        [Parameter(Mandatory = $false)]
+        [string]$RequiredRoleName
     )
 
     # ----- Resolve parameters -----
@@ -39,7 +45,7 @@ Function CreateGroup {
     } else { $OUsAll = $OUList }
 
     if (!$PSBoundParameters.ContainsKey('UserList')) {
-        $UserList = Get-ADUser -ResultSetSize 1500 -Server $setDC -Filter *
+        $UserList = Get-ADUser -ResultSetSize $null -Server $setDC -Filter *
     }
 
     if (!$PSBoundParameters.ContainsKey('ScriptDir')) {
@@ -76,6 +82,7 @@ Function CreateGroup {
 
     # ----- Decide group type -----
     $groupType = Get-Random -Minimum 1 -Maximum 101
+    if ($RequiredRoleName) { $groupType = 81 }   # the ROLE-based branch below
     $dept = ($DepartmentList | Where-Object { $_.Acronym -ne 'TST' } | Get-Random)
     $deptCode = $dept.Acronym
     $ownerinfo = $UserList | Get-Random
@@ -130,7 +137,14 @@ Function CreateGroup {
             'Backup-Operators','Patch-Approvers','Software-Deployers',
             'Service-Desk-Agents','Change-Advisory-Board','IT-On-Call'
         )
-        $roleName = $roleNames | Get-Random
+        if ($RequiredRoleName) {
+            if ($roleNames -notcontains $RequiredRoleName) {
+                throw "CreateGroup: -RequiredRoleName '$RequiredRoleName' is not one of the ROLE group names CreateGroup.ps1 generates: $($roleNames -join ', ')."
+            }
+            $roleName = $RequiredRoleName
+        } else {
+            $roleName = $roleNames | Get-Random
+        }
         $groupName = "ROLE-$roleName"
         $description = "Role-based access: $roleName"
         $groupCategory = 'Security'
@@ -160,21 +174,31 @@ Function CreateGroup {
             $i++
         }
     } while ($null -ne $checkAcct -and $i -lt 20)
+    if ($null -ne $checkAcct) {
+        throw "CreateGroup: could not find a free name for '$origName' - '$origName' and suffixes -1 through -$($i - 1) all exist on $setDC. Reduce -GroupCount or clean out old BadderBlood groups (adminDescription=BadderBlood)."
+    }
 
     # ----- OU Placement -----
+    # The OU is required. CreateOUStructure.ps1 builds OU=Groups under every
+    # department in Tier 1 and Tier 2; if it is missing, that phase failed.
     $targetOU = "OU=Groups,OU=$deptCode,OU=$targetTier,$dn"
     $safeTargetDn = $targetOU.Replace("'", "''")
     if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safeTargetDn'" -Server $setDC)) {
-        # Try Grouper-Groups OU
-        $targetOU = "OU=Grouper-Groups,$dn"
-        $safeGrouperDn = $targetOU.Replace("'", "''")
-        if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$safeGrouperDn'" -Server $setDC)) {
-            $targetOU = $dn
-        }
+        throw "CreateGroup: target OU '$targetOU' for group '$groupName' does not exist on $setDC. It should have been created by AD_OU_CreateStructure\CreateOUStructure.ps1 (department '$deptCode' from AD_Data\AD_Departments.csv must also be in AD_OU_CreateStructure\3lettercodes.csv)."
     }
 
     # ----- Create the group -----
     $groupMail = "$($groupName.ToLower())@$domainDNS"
+    # Tag in adminDescription: msDS-cloudExtensionAttribute3 (used for users and
+    # computers) is not legal on the group class, and passing it made every
+    # New-ADGroup fail - 0 of 500 groups were created on the 2026-12-18 test build.
+    $groupAttrs = @{ mail = $groupMail; adminDescription = 'BadderBlood' }
+    if (-not $ownerinfo -or -not $ownerinfo.DistinguishedName) {
+        throw "CreateGroup: no owner for group '$groupName' - the -UserList passed in is empty or its objects have no DistinguishedName. User creation (phase 4) must succeed before groups are created."
+    }
+    # One attempt, all attributes. A failure stops the build: a second attempt
+    # with fewer parameters used to hide the real error, and a swallowed
+    # warning let the summary claim 500 groups when 0 existed.
     try {
         New-ADGroup -Server $setDC `
             -Name $groupName `
@@ -183,12 +207,8 @@ Function CreateGroup {
             -GroupCategory $groupCategory `
             -GroupScope $groupScope `
             -ManagedBy $ownerinfo.DistinguishedName `
-            -OtherAttributes @{ mail = $groupMail; 'msDS-cloudExtensionAttribute3' = 'BadderBlood' }
+            -OtherAttributes $groupAttrs -ErrorAction Stop
     } catch {
-        try {
-            New-ADGroup -Server $setDC -Name $groupName -Description $description `
-                -Path $targetOU -GroupCategory $groupCategory -GroupScope $groupScope `
-                -OtherAttributes @{ mail = $groupMail; 'msDS-cloudExtensionAttribute3' = 'BadderBlood' }
-        } catch {}
+        throw "CreateGroup: New-ADGroup failed for '$groupName' (Path='$targetOU', Category=$groupCategory, Scope=$groupScope, ManagedBy='$($ownerinfo.DistinguishedName)', OtherAttributes: mail='$groupMail', adminDescription='BadderBlood') on ${setDC}: $($_.Exception.Message)"
     }
 }

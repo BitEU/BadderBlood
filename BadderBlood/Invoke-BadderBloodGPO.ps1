@@ -43,6 +43,10 @@ param(
     [switch]$IncludeDecoyGPOs
 )
 
+# Every failure is fatal. A GPO the manifest and answer key describe but AD
+# does not actually have is a broken lab, so nothing below warns and carries on.
+$ErrorActionPreference = 'Stop'
+
 # ============================================================================
 # PREFLIGHT CHECKS
 # ============================================================================
@@ -59,8 +63,9 @@ try {
     Import-Module ActiveDirectory -ErrorAction Stop
     Import-Module GroupPolicy -ErrorAction Stop
 } catch {
-    Write-Error "Required modules not available. Run on a DC with RSAT installed."
-    exit 1
+    # throw, not exit: Invoke-BadderBlood runs this script with '&', where
+    # 'exit 1' only sets $LASTEXITCODE and lets the build carry on.
+    throw "Invoke-BadderBloodGPO: required modules ActiveDirectory and GroupPolicy could not be imported - run on a DC with RSAT installed. Error: $($_.Exception.Message)"
 }
 
 $DomainInfo = Get-ADDomain
@@ -71,49 +76,22 @@ $DomainNetBIOS = $DomainInfo.NetBIOSName
 Write-Host "[*] Domain: $DomainDNS" -ForegroundColor Cyan
 Write-Host "[*] Domain DN: $DomainDN" -ForegroundColor Cyan
 
-# Verify BadderBlood has run - look for BadderBlood-created users/groups
-# These patterns match what BadderBlood actually writes to Description fields.
-# Original BadBlood patterns are also included for compatibility.
-$BBDescPatterns = @(
-    "*Created with BadderBlood*"
-    "*Created by BadderBlood*"
-    "*Service Account*Created by BadderBlood*"
-    "*BadderBlood*"
-    # Original BadBlood patterns (backwards compat)
-    "*secframe.com/badblood*"
-    "*Badblood github.com*"
-    "*davidprowe/badblood*"
-    "*Created with secframe*"
-    "*User Group Created by Badblood*"
-)
-$SampleBBUsers = Get-ADUser -Filter * -Properties Description -ResultSetSize 20 | Where-Object {
-    $desc = $_.Description
-    ($BBDescPatterns | ForEach-Object { $desc -like $_ }) -contains $true
+# BadderBlood objects are identified ONLY by their tag: users and computers in
+# msDS-cloudExtensionAttribute3, groups in adminDescription (the group class can't
+# hold msDS-cloudExtensionAttribute3). No description matching. This script runs
+# inside Invoke-BadderBlood right after those objects were created, so finding none
+# means creation or tagging failed - stop instead of skipping the GPO delegation.
+$BBUsers  = @(Get-ADUser  -LDAPFilter "(msDS-cloudExtensionAttribute3=BadderBlood)" -Properties SamAccountName -ErrorAction Stop)
+$BBGroups = @(Get-ADGroup -LDAPFilter "(adminDescription=BadderBlood)" -ErrorAction Stop)
+if ($BBUsers.Count -lt 5) {
+    throw "Found $($BBUsers.Count) users tagged msDS-cloudExtensionAttribute3=BadderBlood; GPO delegation needs at least 5. User creation or tagging failed - check the Invoke-BadderBlood log."
 }
-
-if (-not $SampleBBUsers) {
-    Write-Warning "No BadderBlood-created users found. Run Invoke-BadderBlood.ps1 first!"
-    Write-Warning "Continuing anyway, but GPO permission delegation will be skipped."
-    $BadderBloodPresent = $false
-} else {
-    Write-Host "[*] BadderBlood users detected ($($SampleBBUsers.Count) sampled). Proceeding." -ForegroundColor Green
-    $BadderBloodPresent = $true
+if ($BBGroups.Count -lt 2) {
+    throw "Found $($BBGroups.Count) groups tagged adminDescription=BadderBlood; GPO delegation needs at least 2. Group creation failed - check the Invoke-BadderBlood log for 'Could not create group'."
 }
-
-# Collect BadderBlood users/groups for GPO permission delegation
-$BBUsers = @()
-$BBGroups = @()
-if ($BadderBloodPresent) {
-    $BBUsers = Get-ADUser -Filter * -Properties Description, SamAccountName | Where-Object {
-        $desc = $_.Description
-        ($BBDescPatterns | ForEach-Object { $desc -like $_ }) -contains $true
-    } | Select-Object -First 50
-
-    $BBGroups = Get-ADGroup -Filter * -Properties Description | Where-Object {
-        $desc = $_.Description
-        ($BBDescPatterns | ForEach-Object { $desc -like $_ }) -contains $true
-    } | Select-Object -First 20
-}
+Write-Host "[*] BadderBlood objects: $($BBUsers.Count) tagged users, $($BBGroups.Count) tagged groups" -ForegroundColor Green
+$BBUsers  = $BBUsers  | Get-Random -Count ([Math]::Min(50, $BBUsers.Count))
+$BBGroups = $BBGroups | Get-Random -Count ([Math]::Min(20, $BBGroups.Count))
 
 # ============================================================================
 # HELPER FUNCTIONS
@@ -126,22 +104,67 @@ function New-InsecureGPO {
         [switch]$LinkToDomain
     )
 
-    # Check if GPO already exists
-    $existing = Get-GPO -Name $Name -ErrorAction SilentlyContinue
+    # Check if GPO already exists (explicit, non-erroring lookup; real errors still surface)
+    $existing = Get-BBGPOByName -Name $Name
     if ($existing) {
         Write-Host "  [!] GPO '$Name' already exists, skipping creation." -ForegroundColor Yellow
         return $existing
     }
 
-    $gpo = New-GPO -Name $Name -Comment $Comment
+    try {
+        $gpo = New-GPO -Name $Name -Comment $Comment -ErrorAction Stop
+    } catch {
+        throw "New-GPO failed for '$Name': $($_.Exception.Message)"
+    }
     Write-Host "  [+] Created GPO: $Name" -ForegroundColor Green
 
     if ($LinkToDomain -and -not $SkipLinking) {
-        New-GPLink -Name $Name -Target $DomainDN -LinkEnabled Yes -ErrorAction SilentlyContinue | Out-Null
+        Add-BBGPLink -GPOName $Name -Target $DomainDN
         Write-Host "    -> Linked to domain root" -ForegroundColor Gray
     }
 
     return $gpo
+}
+
+function Get-BBGPOByName {
+    param([string]$Name)
+    return (Get-GPO -All -ErrorAction Stop | Where-Object { $_.DisplayName -eq $Name } | Select-Object -First 1)
+}
+
+function Test-BBGPLink {
+    # True when GPO $GPOName is linked directly at $Target.
+    param([string]$GPOName, [string]$Target)
+    $links = (Get-GPInheritance -Target $Target -ErrorAction Stop).GpoLinks
+    return [bool]($links | Where-Object { $_.DisplayName -eq $GPOName })
+}
+
+function Add-BBGPLink {
+    # Links $GPOName at $Target. An existing link is an idempotent skip (logged);
+    # any other failure stops the run.
+    param([string]$GPOName, [string]$Target)
+    if (Test-BBGPLink -GPOName $GPOName -Target $Target) {
+        Write-Host "    [skip] '$GPOName' is already linked to $Target" -ForegroundColor DarkGray
+        return
+    }
+    try {
+        New-GPLink -Name $GPOName -Target $Target -LinkEnabled Yes -ErrorAction Stop | Out-Null
+    } catch {
+        throw "New-GPLink failed linking GPO '$GPOName' to '$Target': $($_.Exception.Message)"
+    }
+}
+
+function Wait-BBGPOSysvolFolder {
+    # New-GPO returns before the GPO's SYSVOL folder is always visible over the
+    # DFS path. Wait up to 30s for it; if it never appears, stop rather than
+    # creating the folder by hand (which would leave a GPO with no real GPT).
+    param([string]$GPOName, [guid]$GPOId)
+    $gpoPath = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$GPOId}"
+    $waited = 0
+    while (-not (Test-Path $gpoPath) -and $waited -lt 30) { Start-Sleep -Seconds 1; $waited++ }
+    if (-not (Test-Path $gpoPath)) {
+        throw "SYSVOL folder for GPO '$GPOName' did not appear at '$gpoPath' within 30 seconds. Check that \\$DomainDNS\SYSVOL is reachable from this host and that SYSVOL (DFSR) is healthy (dcdiag /test:sysvolcheck)."
+    }
+    return $gpoPath
 }
 
 function Set-GPORegistryValue {
@@ -155,7 +178,7 @@ function Set-GPORegistryValue {
     try {
         Set-GPRegistryValue -Name $GPOName -Key $Key -ValueName $ValueName -Type $Type -Value $Value -ErrorAction Stop | Out-Null
     } catch {
-        Write-Warning "    Failed to set $Key\$ValueName on '$GPOName': $_"
+        throw "Set-GPRegistryValue failed on GPO '$GPOName' for $Key\$ValueName ($Type = '$Value'): $($_.Exception.Message)"
     }
 }
 
@@ -171,14 +194,8 @@ $gpo1 = New-InsecureGPO -Name "IT-PasswordPolicy-Standard" `
 
 # Password policy via Security Template (GptTmpl.inf)
 # We need to write directly to SYSVOL for security settings
-$gpo1Path = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo1.Id)}"
+$gpo1Path = Wait-BBGPOSysvolFolder -GPOName "IT-PasswordPolicy-Standard" -GPOId $gpo1.Id
 $machPath = "$gpo1Path\Machine\Microsoft\Windows NT\SecEdit"
-$sysvolTimeout = 30
-$sysvolElapsed = 0
-while (-not (Test-Path $gpo1Path) -and $sysvolElapsed -lt $sysvolTimeout) {
-    Start-Sleep -Seconds 1
-    $sysvolElapsed++
-}
 [System.IO.Directory]::CreateDirectory($machPath) | Out-Null
 
 $pwPolicyInf = @"
@@ -215,7 +232,7 @@ try {
         -Replace @{ gPCMachineExtensionNames = $securityCSE } -ErrorAction Stop
     Write-Host "    -> Registered Security CSE (gPCMachineExtensionNames)" -ForegroundColor Gray
 } catch {
-    Write-Host "    [!] Could not register Security CSE: $_" -ForegroundColor Yellow
+    throw "Registering the Security CSE (gPCMachineExtensionNames) on GPO 'IT-PasswordPolicy-Standard' (CN={$($gpo1.Id)},CN=Policies,CN=System,$DomainDN) failed - without it GptTmpl.inf is inert: $($_.Exception.Message)"
 }
 
 # Account policy (password age/length/complexity/lockout) only ever applies
@@ -228,12 +245,12 @@ if (-not $SkipLinking) {
         Set-GPLink -Name "IT-PasswordPolicy-Standard" -Target $DomainDN -Order 1 -ErrorAction Stop | Out-Null
         Write-Host "    -> Link order 1 (ahead of Default Domain Policy)" -ForegroundColor Gray
     } catch {
-        Write-Host "    [!] Could not set link order: $_" -ForegroundColor Yellow
+        throw "Set-GPLink -Order 1 for 'IT-PasswordPolicy-Standard' on '$DomainDN' failed - without it Default Domain Policy wins and the weak account policy never applies: $($_.Exception.Message)"
     }
 }
 
 # Bump the GPO version counter so clients re-process on next refresh.
-Set-GPRegistryValue -Name "IT-PasswordPolicy-Standard" -Key "HKLM\Software\Policies\BadderBloodGPO" -ValueName "Marker1" -Type String -Value "deployed" -ErrorAction SilentlyContinue | Out-Null
+Set-GPORegistryValue -GPOName "IT-PasswordPolicy-Standard" -Key "HKLM\Software\Policies\BadderBloodGPO" -ValueName "Marker1" -Type String -Value "deployed"
 
 $CreatedGPOs.Add([PSCustomObject]@{
     Name = "IT-PasswordPolicy-Standard"
@@ -710,14 +727,8 @@ $gpo17 = New-InsecureGPO -Name "IT-LocalAdmin-Deploy" `
 # We simulate the classic MS14-025 GPP password vulnerability by writing a
 # Groups.xml to SYSVOL with a cpassword field. The AES key is public
 # (Microsoft published it in MSDN), so any domain user can decrypt it.
-$gpo17Path = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo17.Id)}"
+$gpo17Path = Wait-BBGPOSysvolFolder -GPOName "IT-LocalAdmin-Deploy" -GPOId $gpo17.Id
 $prefPath = "$gpo17Path\Machine\Preferences\Groups"
-$sysvolTimeout = 30
-$sysvolElapsed = 0
-while (-not (Test-Path $gpo17Path) -and $sysvolElapsed -lt $sysvolTimeout) {
-    Start-Sleep -Seconds 1
-    $sysvolElapsed++
-}
 [System.IO.Directory]::CreateDirectory($prefPath) | Out-Null
 
 # This is the classic cpassword value - AES-256 encrypted with the publicly-known
@@ -778,33 +789,16 @@ $CreatedGPOs.Add([PSCustomObject]@{
 # ============================================================================
 Write-Host "[*] Creating GPO 19: LAPS Backdoor..." -ForegroundColor Cyan
 
-# Check if LAPS schema is present (ms-Mcs-AdmPwd attribute exists)
-$LAPSSchemaPresent = $false
-try {
-    $schemaPath = "CN=ms-Mcs-AdmPwd,CN=Schema,CN=Configuration,$DomainDN"
-    $null = Get-ADObject -Identity $schemaPath -ErrorAction Stop
-    $LAPSSchemaPresent = $true
-    Write-Host "    LAPS schema (legacy ms-Mcs-AdmPwd) detected." -ForegroundColor Gray
-} catch {
-    Write-Host "    Legacy LAPS schema not found, checking Windows LAPS..." -ForegroundColor Gray
+# The legacy LAPS schema (ms-Mcs-AdmPwd) is required: Phase 1 of Invoke-BadderBlood
+# installs it (AD_LAPS_Install\InstallLAPSSchema.ps1), and the passwords seeded
+# below - the point of this finding - live in that attribute. Without it the
+# finding is empty, so stop instead of deploying a hollow "simulated" version.
+$schemaNC = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
+$lapsAttr = Get-ADObject -SearchBase $schemaNC -LDAPFilter "(lDAPDisplayName=ms-Mcs-AdmPwd)" -ErrorAction Stop
+if (-not $lapsAttr) {
+    throw "Legacy LAPS schema attribute 'ms-Mcs-AdmPwd' not found in $schemaNC. Phase 1 of Invoke-BadderBlood (AD_LAPS_Install\InstallLAPSSchema.ps1, Update-AdmPwdADSchema) installs it - was the build run with -SkipLapsInstall, or did that phase fail?"
 }
-
-# Also check for Windows LAPS (2023+) schema attribute
-$WinLAPSPresent = $false
-if (-not $LAPSSchemaPresent) {
-    try {
-        $schemaPath = "CN=ms-LAPS-Password,CN=Schema,CN=Configuration,$DomainDN"
-        $null = Get-ADObject -Identity $schemaPath -ErrorAction Stop
-        $WinLAPSPresent = $true
-        Write-Host "    Windows LAPS schema (ms-LAPS-Password) detected." -ForegroundColor Gray
-    } catch {
-        Write-Host "    No LAPS schema found. Installing schema extension..." -ForegroundColor Gray
-    }
-}
-
-# If no LAPS schema exists, we simulate by creating the OU structure and
-# the GPO that would be misconfigured in a real LAPS deployment.
-# The vulnerability here is the ACL on the OU, not the schema itself.
+Write-Host "    LAPS schema (legacy ms-Mcs-AdmPwd) detected." -ForegroundColor Gray
 
 # Linked to the LAPS OU only. It used to be linked at the domain root as well,
 # which meant the policy applied to everything including the DC while the OU it
@@ -814,69 +808,46 @@ $gpo19 = New-InsecureGPO -Name "SEC-LAPS-Deployment" `
 
 # Create a target OU for "LAPS-managed workstations" if it doesn't exist
 $LAPSTargetOU = "OU=LAPS-ManagedWorkstations,$DomainDN"
-try {
-    Get-ADOrganizationalUnit -Identity $LAPSTargetOU -ErrorAction Stop | Out-Null
+if (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$LAPSTargetOU'" -ErrorAction Stop) {
     Write-Host "    OU '$LAPSTargetOU' already exists." -ForegroundColor Gray
-} catch {
-    New-ADOrganizationalUnit -Name "LAPS-ManagedWorkstations" -Path $DomainDN `
-        -Description "Workstations managed by LAPS - local admin passwords rotated via GPO" `
-        -ProtectedFromAccidentalDeletion $false
+} else {
+    try {
+        New-ADOrganizationalUnit -Name "LAPS-ManagedWorkstations" -Path $DomainDN `
+            -Description "Workstations managed by LAPS - local admin passwords rotated via GPO" `
+            -ProtectedFromAccidentalDeletion $false -ErrorAction Stop
+    } catch {
+        throw "Creating OU '$LAPSTargetOU' failed: $($_.Exception.Message)"
+    }
     Write-Host "    [+] Created OU: LAPS-ManagedWorkstations" -ForegroundColor Green
 }
 
 # Link this GPO to the LAPS OU as well (in addition to domain if linked there)
 if (-not $SkipLinking) {
-    New-GPLink -Name "SEC-LAPS-Deployment" -Target $LAPSTargetOU -LinkEnabled Yes -ErrorAction SilentlyContinue | Out-Null
+    Add-BBGPLink -GPOName "SEC-LAPS-Deployment" -Target $LAPSTargetOU
     Write-Host "    -> Linked to $LAPSTargetOU" -ForegroundColor Gray
 }
 
-# Configure LAPS-like settings via registry
-if ($LAPSSchemaPresent) {
-    # Legacy LAPS CSE settings
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "AdmPwdEnabled" -Type DWord -Value 1
+# Legacy LAPS CSE settings
+Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
+    -ValueName "AdmPwdEnabled" -Type DWord -Value 1
 
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "PwdExpirationProtectionEnabled" -Type DWord -Value 0
+Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
+    -ValueName "PwdExpirationProtectionEnabled" -Type DWord -Value 0
 
-    # Weak password settings for LAPS-managed password
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "PasswordLength" -Type DWord -Value 8
+# Weak password settings for LAPS-managed password
+Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
+    -ValueName "PasswordLength" -Type DWord -Value 8
 
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "PasswordComplexity" -Type DWord -Value 1
+Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
+    -ValueName "PasswordComplexity" -Type DWord -Value 1
 
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "PasswordAgeDays" -Type DWord -Value 365
-} elseif ($WinLAPSPresent) {
-    # Windows LAPS settings
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
-        -ValueName "BackupDirectory" -Type DWord -Value 2
-
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
-        -ValueName "PasswordLength" -Type DWord -Value 8
-
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Microsoft\Policies\LAPS" `
-        -ValueName "PasswordAgeDays" -Type DWord -Value 365
-} else {
-    # No LAPS schema at all - deploy settings that would activate if LAPS were installed
-    # This is still a finding because the ACL misconfiguration exists regardless
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "AdmPwdEnabled" -Type DWord -Value 1
-
-    Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
-        -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
-        -ValueName "PasswordLength" -Type DWord -Value 8
-}
+Set-GPORegistryValue -GPOName "SEC-LAPS-Deployment" `
+    -Key "HKLM\SOFTWARE\Policies\Microsoft Services\AdmPwd" `
+    -ValueName "PasswordAgeDays" -Type DWord -Value 365
 
 # *** THE ACTUAL VULNERABILITY: Grant Domain Users ExtendedRights on the OU ***
 # In a proper LAPS deployment, only helpdesk/admin groups should be able to read
@@ -884,12 +855,11 @@ if ($LAPSSchemaPresent) {
 # every LAPS-managed local admin password in the OU.
 
 try {
-    $DomainUsersGroup = Get-ADGroup "Domain Users"
-    $LAPSOU = Get-ADOrganizationalUnit -Identity $LAPSTargetOU
+    $DomainUsersGroup = Get-ADGroup "Domain Users" -ErrorAction Stop
 
     # Get the OU's ACL
     $OUPath = "AD:\$LAPSTargetOU"
-    $acl = Get-Acl $OUPath
+    $acl = Get-Acl $OUPath -ErrorAction Stop
 
     # Build the ACE: ExtendedRight (All) for Domain Users
     # This grants read access to ALL confidential attributes, including ms-Mcs-AdmPwd
@@ -910,7 +880,7 @@ try {
     )
 
     $acl.AddAccessRule($ace)
-    Set-Acl -Path $OUPath -AclObject $acl
+    Set-Acl -Path $OUPath -AclObject $acl -ErrorAction Stop
 
     Write-Host "    [+] BACKDOOR: Granted 'Domain Users' ExtendedRight (All) on $LAPSTargetOU" -ForegroundColor Yellow
     Write-Host "         -> ANY domain user can now read LAPS passwords in this OU" -ForegroundColor Yellow
@@ -925,18 +895,13 @@ try {
         $ComputerSchemaGUID
     )
     $acl.AddAccessRule($readAce)
-    Set-Acl -Path $OUPath -AclObject $acl
+    Set-Acl -Path $OUPath -AclObject $acl -ErrorAction Stop
 
 } catch {
-    Write-Warning "  Failed to set LAPS OU permissions: $_"
-    Write-Warning "  The GPO was created but the ACL backdoor may not be in place."
+    throw "Setting the LAPS OU ACL backdoor (Domain Users ExtendedRight + ReadProperty on computer objects) on '$LAPSTargetOU' failed - the GPO exists but the finding does not: $($_.Exception.Message)"
 }
 
-$lapsIssue = if ($LAPSSchemaPresent -or $WinLAPSPresent) {
-    "LAPS deployed but 'Domain Users' has ExtendedRight (All) on target OU. ANY user can read local admin passwords. Password policy also weak (length 8, 365-day rotation)"
-} else {
-    "LAPS-style GPO with 'Domain Users' granted ExtendedRight (All) on target OU. If LAPS is installed, any user can read all local admin passwords. Even without LAPS, the overpermissioned OU ACL is a finding"
-}
+$lapsIssue = "LAPS deployed but 'Domain Users' has ExtendedRight (All) on target OU. ANY user can read local admin passwords. Password policy also weak (length 8, 365-day rotation)"
 
 # --------------------------------------------------------------------------
 # Populate the OU and seed passwords.
@@ -946,53 +911,56 @@ $lapsIssue = if ($LAPSSchemaPresent -or $WinLAPSPresent) {
 # concluded the lab was broken.
 # --------------------------------------------------------------------------
 $lapsWordlist = Join-Path $PSScriptRoot "AD_Data\rockyou-sample.txt"
-$lapsPasswords = @()
-if (Test-Path $lapsWordlist) {
-    $lapsPasswords = @(Get-Content $lapsWordlist | Where-Object { $_.Trim() })
-    Write-Host "    Loaded $($lapsPasswords.Count) candidate passwords from rockyou sample." -ForegroundColor Gray
-} else {
-    Write-Host "    [!] rockyou-sample.txt not found - LAPS passwords will be random." -ForegroundColor Yellow
+if (-not (Test-Path $lapsWordlist)) {
+    throw "LAPS password wordlist not found at '$lapsWordlist'. The seeded LAPS passwords are meant to be crackable rockyou entries; restore AD_Data\rockyou-sample.txt from the repo."
 }
-
-try {
-    # Move a slice of real workstations into the managed OU.
-    $wsPool = @(Get-ADComputer -Filter { OperatingSystem -notlike "*Server*" } -ResultSetSize 400 -ErrorAction Stop)
-    if ($wsPool.Count -eq 0) {
-        $wsPool = @(Get-ADComputer -Filter * -ResultSetSize 400 -ErrorAction SilentlyContinue |
-                    Where-Object { $_.DistinguishedName -notlike "*OU=Domain Controllers*" })
-    }
-    $lapsManaged = @($wsPool | Get-Random -Count ([Math]::Min(40, $wsPool.Count)))
-
-    $moved = 0
-    foreach ($c in $lapsManaged) {
-        try { Move-ADObject -Identity $c.DistinguishedName -TargetPath $LAPSTargetOU -ErrorAction Stop; $moved++ } catch { }
-    }
-    Write-Host "    [+] Moved $moved workstations into $LAPSTargetOU" -ForegroundColor Green
-
-    # Seed ms-Mcs-AdmPwd. Real LAPS generates a long random string; these are
-    # straight out of rockyou, so a student who reads one can also crack it,
-    # and an instructor can show why password source matters.
-    $seeded = 0
-    if ($LAPSSchemaPresent) {
-        foreach ($c in $lapsManaged) {
-            $pw = if ($lapsPasswords.Count -gt 0) { $lapsPasswords | Get-Random } else { [guid]::NewGuid().ToString('N').Substring(0,14) }
-            $expiry = ([DateTime]::UtcNow.AddDays((Get-Random -Minimum -45 -Maximum 30))).ToFileTimeUtc()
-            try {
-                Set-ADComputer -Identity $c.DistinguishedName -Replace @{
-                    'ms-Mcs-AdmPwd'               = $pw
-                    'ms-Mcs-AdmPwdExpirationTime' = [string]$expiry
-                } -ErrorAction Stop
-                $seeded++
-            } catch { }
-        }
-        Write-Host "    [+] Seeded ms-Mcs-AdmPwd on $seeded computers (rockyou-sourced)" -ForegroundColor Green
-    } else {
-        Write-Host "    [!] Legacy LAPS schema absent - no passwords seeded." -ForegroundColor Yellow
-    }
-} catch {
-    Write-Host "    [!] Could not populate LAPS OU: $_" -ForegroundColor Yellow
+$lapsPasswords = @(Get-Content $lapsWordlist -ErrorAction Stop | Where-Object { $_.Trim() })
+if ($lapsPasswords.Count -eq 0) {
+    throw "LAPS password wordlist '$lapsWordlist' contains no passwords."
 }
+Write-Host "    Loaded $($lapsPasswords.Count) candidate passwords from rockyou sample." -ForegroundColor Gray
 
+# Move a slice of real workstations into the managed OU.
+$wsPool = @(Get-ADComputer -Filter { OperatingSystem -notlike "*Server*" } -ResultSetSize $null -ErrorAction Stop)
+if ($wsPool.Count -eq 0) {
+    throw "No workstation computer objects (OperatingSystem not like '*Server*') found to move into '$LAPSTargetOU'. Computer creation (CreateComputers.ps1) must have failed - check for computers tagged msDS-cloudExtensionAttribute3=BadderBlood."
+}
+$lapsManaged = @($wsPool | Get-Random -Count ([Math]::Min(40, $wsPool.Count)))
+
+$moved = 0
+foreach ($c in $lapsManaged) {
+    if ($c.DistinguishedName -like "*,$LAPSTargetOU") {
+        Write-Host "    [skip] $($c.Name) is already in $LAPSTargetOU" -ForegroundColor DarkGray
+        continue
+    }
+    try {
+        Move-ADObject -Identity $c.ObjectGUID -TargetPath $LAPSTargetOU -ErrorAction Stop
+    } catch {
+        throw "Moving computer '$($c.DistinguishedName)' into '$LAPSTargetOU' failed: $($_.Exception.Message)"
+    }
+    $moved++
+}
+Write-Host "    [+] Moved $moved workstations into $LAPSTargetOU" -ForegroundColor Green
+
+# Seed ms-Mcs-AdmPwd. Real LAPS generates a long random string; these are
+# straight out of rockyou, so a student who reads one can also crack it,
+# and an instructor can show why password source matters.
+# Addressed by ObjectGUID: the DN captured above is stale once the object moved.
+$seeded = 0
+foreach ($c in $lapsManaged) {
+    $pw = $lapsPasswords | Get-Random
+    $expiry = ([DateTime]::UtcNow.AddDays((Get-Random -Minimum -45 -Maximum 30))).ToFileTimeUtc()
+    try {
+        Set-ADComputer -Identity $c.ObjectGUID -Replace @{
+            'ms-Mcs-AdmPwd'               = $pw
+            'ms-Mcs-AdmPwdExpirationTime' = [string]$expiry
+        } -ErrorAction Stop
+    } catch {
+        throw "Seeding ms-Mcs-AdmPwd on computer '$($c.Name)' (ObjectGUID $($c.ObjectGUID)) failed: $($_.Exception.Message)"
+    }
+    $seeded++
+}
+Write-Host "    [+] Seeded ms-Mcs-AdmPwd on $seeded computers (rockyou-sourced)" -ForegroundColor Green
 $CreatedGPOs.Add([PSCustomObject]@{
     Name = "SEC-LAPS-Deployment"
     GUID = $gpo19.Id
@@ -1057,10 +1025,11 @@ Write-Host "    [+] Created script: $SharePath\$ScriptName" -ForegroundColor Gre
 # Step 2: Create the SMB share with WEAK permissions
 # THIS IS THE VULNERABILITY: Domain Users get Change (Write) access
 try {
-    # Remove existing share if present
-    $existingShare = Get-SmbShare -Name "ITScripts" -ErrorAction SilentlyContinue
+    # Remove existing share if present (explicit, non-erroring lookup)
+    $existingShare = Get-SmbShare -ErrorAction Stop | Where-Object { $_.Name -eq "ITScripts" }
     if ($existingShare) {
-        Remove-SmbShare -Name "ITScripts" -Force -ErrorAction SilentlyContinue
+        Write-Host "    Existing share 'ITScripts' ($($existingShare.Path)) found - removing and recreating." -ForegroundColor Gray
+        Remove-SmbShare -Name "ITScripts" -Force -ErrorAction Stop
     }
 
     New-SmbShare -Name "ITScripts" -Path $SharePath `
@@ -1086,33 +1055,15 @@ try {
     Write-Host "         -> ANY domain user can replace the maintenance script" -ForegroundColor Yellow
 
 } catch {
-    Write-Warning "  Failed to create SMB share: $_"
-    Write-Warning "  Falling back to NTFS permissions only..."
-
-    # At minimum set NTFS even if share creation fails
-    try {
-        $acl = Get-Acl $SharePath
-        $DomainUsersSID = (Get-ADGroup "Domain Users").SID
-        $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
-            $DomainUsersSID, "Modify", "ContainerInherit,ObjectInherit", "None", "Allow"
-        )
-        $acl.AddAccessRule($rule)
-        Set-Acl -Path $SharePath -AclObject $acl
-    } catch {
-        Write-Warning "  Also failed to set NTFS permissions: $_"
-    }
+    # No "NTFS only" fallback: the scheduled task below runs the script over
+    # \\<DC>\ITScripts, so without the share the finding does not exist.
+    throw "Creating the writable ITScripts share / NTFS ACL for GPO 'IT-Maintenance-Tasks' failed (share 'ITScripts' -> '$SharePath', Everyone=FullAccess, Domain Users=Modify): $($_.Exception.Message)"
 }
 
 # Step 3: Deploy the Scheduled Task via GPO using ScheduledTasks.xml in SYSVOL
 # This creates an Immediate Scheduled Task that runs as SYSTEM
-$gpo20Path = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo20.Id)}"
+$gpo20Path = Wait-BBGPOSysvolFolder -GPOName "IT-Maintenance-Tasks" -GPOId $gpo20.Id
 $taskPrefPath = "$gpo20Path\Machine\Preferences\ScheduledTasks"
-$sysvolTimeout = 30
-$sysvolElapsed = 0
-while (-not (Test-Path $gpo20Path) -and $sysvolElapsed -lt $sysvolTimeout) {
-    Start-Sleep -Seconds 1
-    $sysvolElapsed++
-}
 [System.IO.Directory]::CreateDirectory($taskPrefPath) | Out-Null
 
 # Generate unique task GUID
@@ -1258,11 +1209,9 @@ function Set-GPOSecurityTemplate {
         [Parameter(Mandatory)][string]$TemplateBody
     )
 
-    $gpoPath  = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$GPOId}"
+    $gpoPath  = Wait-BBGPOSysvolFolder -GPOName $GPOName -GPOId $GPOId
     $secPath  = "$gpoPath\Machine\Microsoft\Windows NT\SecEdit"
 
-    $waited = 0
-    while (-not (Test-Path $gpoPath) -and $waited -lt 30) { Start-Sleep -Seconds 1; $waited++ }
     [System.IO.Directory]::CreateDirectory($secPath) | Out-Null
 
     [System.IO.File]::WriteAllText("$secPath\GptTmpl.inf", $TemplateBody, [System.Text.Encoding]::Unicode)
@@ -1272,12 +1221,12 @@ function Set-GPOSecurityTemplate {
         Set-ADObject -Identity "CN={$GPOId},CN=Policies,CN=System,$DomainDN" `
             -Replace @{ gPCMachineExtensionNames = $securityCSE } -ErrorAction Stop
     } catch {
-        Write-Host "    [!] Could not register Security CSE on ${GPOName}: $_" -ForegroundColor Yellow
+        throw "Registering the Security CSE (gPCMachineExtensionNames) on GPO '$GPOName' (CN={$GPOId},CN=Policies,CN=System,$DomainDN) failed - without it GptTmpl.inf is inert: $($_.Exception.Message)"
     }
 
     # Bump the version counter so clients re-process.
-    Set-GPRegistryValue -Name $GPOName -Key "HKLM\Software\Policies\BadderBloodGPO" `
-        -ValueName "SecEditMarker" -Type String -Value "deployed" -ErrorAction SilentlyContinue | Out-Null
+    Set-GPORegistryValue -GPOName $GPOName -Key "HKLM\Software\Policies\BadderBloodGPO" `
+        -ValueName "SecEditMarker" -Type String -Value "deployed"
 }
 
 Write-Host "`n[*] Creating GPO 21: Restricted Groups (local Administrators)..." -ForegroundColor Cyan
@@ -1321,9 +1270,19 @@ $gpo22 = New-InsecureGPO -Name "IT-Helpdesk-Rights" `
 # SeDebugPrivilege lets the holder open any process, including LSASS, so it is
 # credential theft by design. SeBackupPrivilege bypasses file ACLs entirely,
 # which on a DC means reading ntds.dit. Either is Domain Admin by another name.
-$helpdeskGroup = "Helpdesk-PasswordReset"
-$helpdeskSid = $null
-try { $helpdeskSid = (Get-ADGroup $helpdeskGroup -ErrorAction Stop).SID.Value } catch { }
+#
+# Invoke-BadderBlood.ps1 (phase 5) always creates this group with
+# CreateGroup -RequiredRoleName 'Helpdesk-PasswordReset', before the random
+# groups, and verifies it with this exact LDAP filter. CreateGroup names it
+# ROLE-Helpdesk-PasswordReset, or ROLE-Helpdesk-PasswordReset-N when the name
+# was already taken; random groups may add more -N copies. Sorting by name
+# picks the unsuffixed (guaranteed) one when it exists.
+$helpdeskMatches = @(Get-ADGroup -LDAPFilter "(&(adminDescription=BadderBlood)(|(name=ROLE-Helpdesk-PasswordReset)(name=ROLE-Helpdesk-PasswordReset-*)))" -ErrorAction Stop | Sort-Object Name)
+if ($helpdeskMatches.Count -eq 0) {
+    throw "GPO 22 'IT-Helpdesk-Rights' needs the BadderBlood group 'ROLE-Helpdesk-PasswordReset' (adminDescription=BadderBlood), but none exists. Invoke-BadderBlood.ps1 phase 5 creates it unconditionally (CreateGroup -RequiredRoleName 'Helpdesk-PasswordReset') and stops if it is missing, so either group creation has not run on this domain or the group was deleted/renamed since."
+}
+$helpdeskGroup = $helpdeskMatches[0].Name
+$helpdeskSid = $helpdeskMatches[0].SID.Value
 
 if ($helpdeskSid) {
     $rightsInf = @"
@@ -1348,8 +1307,6 @@ Revision=1
         Issue    = "'$helpdeskGroup' is granted SeDebugPrivilege, SeBackupPrivilege, SeRestorePrivilege and SeTakeOwnershipPrivilege. SeDebug allows opening LSASS and harvesting credentials; SeBackup ignores file ACLs, which on a domain controller means reading ntds.dit. Both are Domain Admin equivalent."
         Fix      = "Remove these privileges from the helpdesk group. SeDebug and SeBackup belong to Administrators and backup operators on dedicated hosts only, never to a password-reset role."
     })
-} else {
-    Write-Host "  [!] Group '$helpdeskGroup' not found - skipping user rights GPO." -ForegroundColor Yellow
 }
 
 Write-Host "`n[*] Creating GPO 23: AlwaysInstallElevated..." -ForegroundColor Cyan
@@ -1401,10 +1358,8 @@ Machine Name,Policy Target,Subcategory,Subcategory GUID,Inclusion Setting,Exclus
 "@
 
 try {
-    $gpo24Path  = "\\$DomainDNS\SYSVOL\$DomainDNS\Policies\{$($gpo24.Id)}"
+    $gpo24Path  = Wait-BBGPOSysvolFolder -GPOName "IT-Audit-Baseline" -GPOId $gpo24.Id
     $auditPath  = "$gpo24Path\Machine\Microsoft\Windows NT\Audit"
-    $waited = 0
-    while (-not (Test-Path $gpo24Path) -and $waited -lt 30) { Start-Sleep -Seconds 1; $waited++ }
     [System.IO.Directory]::CreateDirectory($auditPath) | Out-Null
     [System.IO.File]::WriteAllText("$auditPath\audit.csv", $auditCsv, (New-Object System.Text.UTF8Encoding $false))
 
@@ -1420,7 +1375,7 @@ try {
 
     Write-Host "    [+] audit.csv written and Audit CSE registered" -ForegroundColor Green
 } catch {
-    Write-Host "    [!] Could not configure audit suppression: $_" -ForegroundColor Yellow
+    throw "Configuring audit suppression on GPO 'IT-Audit-Baseline' (audit.csv in SYSVOL + Audit CSE on CN={$($gpo24.Id)},CN=Policies,CN=System,$DomainDN) failed: $($_.Exception.Message)"
 }
 
 $CreatedGPOs.Add([PSCustomObject]@{
@@ -1435,39 +1390,34 @@ $CreatedGPOs.Add([PSCustomObject]@{
 # ============================================================================
 # GPO PERMISSION DELEGATION TO BADBLOOD OBJECTS
 # ============================================================================
-if ($BadderBloodPresent -and $BBUsers.Count -ge 5) {
-    Write-Host "`n[*] Delegating GPO edit permissions to random BadderBlood users..." -ForegroundColor Cyan
+Write-Host "`n[*] Delegating GPO edit permissions to BadderBlood users and groups..." -ForegroundColor Cyan
 
-    # Pick 3-5 random BadderBlood users to grant GPO edit rights to random GPOs
-    $DelegationTargets = $BBUsers | Get-Random -Count ([Math]::Min(5, $BBUsers.Count))
-    $GPOsToDelegate = $CreatedGPOs | Get-Random -Count ([Math]::Min(5, $CreatedGPOs.Count))
-
-    foreach ($i in 0..([Math]::Min($DelegationTargets.Count, $GPOsToDelegate.Count) - 1)) {
-        $targetUser = $DelegationTargets[$i]
-        $targetGPO = $GPOsToDelegate[$i]
-        try {
-            Set-GPPermission -Name $targetGPO.Name -TargetName $targetUser.SamAccountName `
-                -TargetType User -PermissionLevel GpoEditDeleteModifySecurity -ErrorAction Stop
-            Write-Host "  [+] Granted GpoEditDeleteModifySecurity on '$($targetGPO.Name)' to '$($targetUser.SamAccountName)'" -ForegroundColor Yellow
-        } catch {
-            Write-Warning "  Failed to delegate on '$($targetGPO.Name)' to '$($targetUser.SamAccountName)': $_"
-        }
+# 5 users get GpoEditDeleteModifySecurity on 5 GPOs, 2 groups get GpoEdit on 2 GPOs.
+# Counts were enforced when $BBUsers/$BBGroups were collected. A failed grant stops
+# the run: a delegation the answer key expects but AD doesn't have is a broken lab.
+$DelegationTargets = @($BBUsers | Get-Random -Count 5)
+$GPOsToDelegate    = @($CreatedGPOs | Get-Random -Count 5)
+for ($i = 0; $i -lt 5; $i++) {
+    $targetUser = $DelegationTargets[$i]; $targetGPO = $GPOsToDelegate[$i]
+    try {
+        Set-GPPermission -Name $targetGPO.Name -TargetName $targetUser.SamAccountName `
+            -TargetType User -PermissionLevel GpoEditDeleteModifySecurity -ErrorAction Stop | Out-Null
+    } catch {
+        throw "Granting GpoEditDeleteModifySecurity on '$($targetGPO.Name)' to user '$($targetUser.SamAccountName)' failed: $($_.Exception.Message)"
     }
+    Write-Host "  [+] Granted GpoEditDeleteModifySecurity on '$($targetGPO.Name)' to '$($targetUser.SamAccountName)'" -ForegroundColor Yellow
+}
 
-    # Also grant a couple BadderBlood groups
-    if ($BBGroups.Count -ge 2) {
-        $GroupDelegates = $BBGroups | Get-Random -Count 2
-        $GPOsForGroups = $CreatedGPOs | Get-Random -Count 2
-        foreach ($i in 0..1) {
-            try {
-                Set-GPPermission -Name $GPOsForGroups[$i].Name -TargetName $GroupDelegates[$i].SamAccountName `
-                    -TargetType Group -PermissionLevel GpoEdit -ErrorAction Stop
-                Write-Host "  [+] Granted GpoEdit on '$($GPOsForGroups[$i].Name)' to group '$($GroupDelegates[$i].SamAccountName)'" -ForegroundColor Yellow
-            } catch {
-                Write-Warning "  Failed to delegate on '$($GPOsForGroups[$i].Name)' to group '$($GroupDelegates[$i].SamAccountName)': $_"
-            }
-        }
+$GroupDelegates = @($BBGroups | Get-Random -Count 2)
+$GPOsForGroups  = @($CreatedGPOs | Get-Random -Count 2)
+for ($i = 0; $i -lt 2; $i++) {
+    try {
+        Set-GPPermission -Name $GPOsForGroups[$i].Name -TargetName $GroupDelegates[$i].SamAccountName `
+            -TargetType Group -PermissionLevel GpoEdit -ErrorAction Stop | Out-Null
+    } catch {
+        throw "Granting GpoEdit on '$($GPOsForGroups[$i].Name)' to group '$($GroupDelegates[$i].SamAccountName)' failed: $($_.Exception.Message)"
     }
+    Write-Host "  [+] Granted GpoEdit on '$($GPOsForGroups[$i].Name)' to group '$($GroupDelegates[$i].SamAccountName)'" -ForegroundColor Yellow
 }
 
 # ============================================================================
@@ -1569,19 +1519,23 @@ if (-not $SkipLinking) {
 
     foreach ($pair in @(@{ OU = $WorkstationOU; List = $WorkstationPolicies },
                         @{ OU = $ServerOU;      List = $ServerPolicies })) {
-        if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$($pair.OU)'" -ErrorAction SilentlyContinue)) {
-            Write-Host "    [!] $($pair.OU) not found - leaving those policies at the root." -ForegroundColor Yellow
-            continue
+        if (-not (Get-ADOrganizationalUnit -Filter "DistinguishedName -eq '$($pair.OU)'" -ErrorAction Stop)) {
+            throw "Tiered OU '$($pair.OU)' not found - cannot move $($pair.List -join ', ') off the domain root. It should have been created by AD_OU_CreateStructure\CreateOUStructure.ps1."
         }
         foreach ($name in $pair.List) {
-            if (-not (Get-GPO -Name $name -ErrorAction SilentlyContinue)) { continue }
-            try {
-                New-GPLink -Name $name -Target $pair.OU -LinkEnabled Yes -ErrorAction Stop | Out-Null
-                Remove-GPLink -Name $name -Target $DomainDN -ErrorAction SilentlyContinue | Out-Null
-                Write-Host "    -> $name linked to $($pair.OU)" -ForegroundColor Gray
-            } catch {
-                Write-Host "    [!] Could not re-link ${name}: $_" -ForegroundColor Yellow
+            # Every policy in these lists is created above; a missing one is a bug.
+            if (-not (Get-BBGPOByName -Name $name)) {
+                throw "GPO '$name' (listed for re-linking to $($pair.OU)) does not exist - it should have been created earlier in this script."
             }
+            Add-BBGPLink -GPOName $name -Target $pair.OU
+            if (Test-BBGPLink -GPOName $name -Target $DomainDN) {
+                try {
+                    Remove-GPLink -Name $name -Target $DomainDN -ErrorAction Stop | Out-Null
+                } catch {
+                    throw "Remove-GPLink failed unlinking '$name' from the domain root '$DomainDN': $($_.Exception.Message)"
+                }
+            }
+            Write-Host "    -> $name linked to $($pair.OU)" -ForegroundColor Gray
         }
     }
     Write-Host "    Domain root retains: $($DomainWidePolicies -join ', ')" -ForegroundColor Gray
@@ -1592,7 +1546,7 @@ Write-Host "  BADDERBLOOD GPO COMPANION - DEPLOYMENT COMPLETE" -ForegroundColor 
 Write-Host ("=" * 80) -ForegroundColor Yellow
 Write-Host ""
 Write-Host "  GPOs Created: $($CreatedGPOs.Count)" -ForegroundColor White
-Write-Host "  Domain Links: $(if($SkipLinking){'SKIPPED'}else{'YES - all linked to domain root'})" -ForegroundColor White
+Write-Host "  Domain Links: $(if($SkipLinking){'SKIPPED'}else{'YES - protocol/account policies at domain root, workstation/server policies on Tier 2/Tier 1 OUs'})" -ForegroundColor White
 Write-Host ""
 Write-Host "  SEVERITY BREAKDOWN:" -ForegroundColor White
 Write-Host "    CRITICAL: $(($CreatedGPOs | Where-Object Severity -eq 'CRITICAL').Count)" -ForegroundColor Red

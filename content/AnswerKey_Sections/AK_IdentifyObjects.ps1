@@ -31,6 +31,16 @@ function Invoke-AKIdentifyObjects {
         Test-IsBadderBloodADObject -ADObject $_
     })
 
+    # A BadderBlood build always creates tagged users and groups. Zero of either means
+    # creation or tagging failed - an answer key built on that would silently omit every
+    # finding involving those objects, so stop here instead.
+    if ($BadderBloodUsers.Count -eq 0) {
+        throw "Found 0 users tagged $BadderBloodTagAttribute=$BadderBloodTagValue (out of $(@($AllUsers).Count) users). Either BadderBlood has not run on this domain or user tagging failed - check the Invoke-BadderBlood log."
+    }
+    if ($BadderBloodGroups.Count -eq 0) {
+        throw "Found 0 groups tagged $BadderBloodGroupTagAttribute=$BadderBloodTagValue (out of $(@($AllGroups).Count) groups). Group creation or tagging failed - check the Invoke-BadderBlood log for 'Could not create group'."
+    }
+
     Write-Status "Found $($BadderBloodUsers.Count) BadderBlood-created users" "Green"
     Write-Status "Found $($BadderBloodGroups.Count) BadderBlood-created security groups" "Green"
 

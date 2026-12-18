@@ -6,20 +6,22 @@
     Deployment script that runs once on the DC / mail server host as Domain Admin.
     Performs the following setup steps:
 
-    1.  Verifies hMailServer is installed (COM object check); aborts with instructions if not.
+    1.  Verifies hMailServer is installed (hMailServer.Application COM object); aborts with
+        instructions if not.
     2.  Connects to the hMailServer COM API and authenticates.
     3.  Creates the mail domain matching the AD DNS root (e.g. springfield.local).
     4.  Provisions hMailServer accounts for enabled AD users (all of them unless -MaxMailboxes caps it).
-    5.  Configures SMTP relay from 127.0.0.1 and $LabSubnet.
-    6.  Verifies SMTP is listening on port 25.
+    5.  Configures SMTP relay (hMailServer 5.6+ SecurityRanges) from 127.0.0.1, ::1 and $LabSubnet.
+    6.  Verifies SMTP is accepting TCP connections on 127.0.0.1:25.
     7.  Creates the BlackTeam_MailBot relay account in hMailServer.
     8.  Updates the smtp section of C:\Simulator\credentials.json with the SMTP host.
-    9.  Adds a DNS MX record for the mail domain (best-effort; requires DNS Server role).
+    9.  Adds a DNS MX record for the mail domain (required; needs the DNS Server role and a
+        DNS zone named after the mail domain on this host).
     10. Prints a summary log.
 
-.PARAMETER HMailAdminPassword
-    hMailServer administrator password (set during hMailServer install wizard).
-    Required. Will be prompted interactively unless -NonInteractive is set.
+    There are no fallbacks or best-effort steps: every step above is required, and any
+    failure logs an ERROR naming what failed and exits 1.
+
 
 .PARAMETER SharedPassword
     Password applied to all provisioned mailboxes and the BlackTeam_MailBot account.
@@ -33,8 +35,8 @@
     Override the mail domain name. Auto-detected from AD DNSRoot if blank.
 
 .PARAMETER LabSubnet
-    CIDR subnet allowed to relay through hMailServer.
-    Default: 192.168.0.0/16
+    IPv4 CIDR subnet allowed to relay through hMailServer (a.b.c.d/N, N = 1-32).
+    Default: 192.168.0.0/16. An unparseable value fails the script.
 
 .PARAMETER MaxMailboxes
     Optional cap on provisioned user mailboxes. Default: 0 = every enabled user, which is
@@ -62,7 +64,6 @@
 
 param(
     [string]$SqlInstance                  = "localhost\BADSQL",
-    [string]$HMailAdminPassword            = "",
     [SecureString]$SharedPassword         = $null,
     [string]$SimulatorPath                = "C:\Simulator",
     [string]$LabSubnet                    = "192.168.0.0/16",
@@ -120,36 +121,26 @@ Write-Log "=================================================================" "I
 
 Write-Log "Checking for hMailServer installation..." "STEP"
 
+# Single check: the COM API this script drives. (No registry-then-COM two-way detection.)
 $hmsInstalled = $false
-
-# Check registry key first (faster than COM instantiation)
+$hmsComError  = $null
 try {
-    $regKey = Get-ItemProperty -Path "HKLM:\SOFTWARE\hMailServer" -ErrorAction Stop
-    Write-Log "hMailServer registry key found: $($regKey.InstallLocation)" "SUCCESS"
+    $testCom = New-Object -ComObject hMailServer.Application -ErrorAction Stop
+    [System.Runtime.InteropServices.Marshal]::ReleaseComObject($testCom) | Out-Null
+    Write-Log "hMailServer COM object (hMailServer.Application) found." "SUCCESS"
     $hmsInstalled = $true
 } catch {
-    Write-Log "hMailServer registry key not found - attempting COM object check." "INFO"
+    $hmsComError = $_.Exception.Message
 }
 
 if (-not $hmsInstalled) {
-    try {
-        $testCom = New-Object -ComObject hMailServer.Application -ErrorAction Stop
-        [System.Runtime.InteropServices.Marshal]::ReleaseComObject($testCom) | Out-Null
-        Write-Log "hMailServer COM object found." "SUCCESS"
-        $hmsInstalled = $true
-    } catch {
-        Write-Log "hMailServer COM object not available." "WARNING"
-    }
-}
-
-if (-not $hmsInstalled) {
-    Write-Log "hMailServer is NOT installed on this machine." "ERROR"
+    Write-Log "hMailServer is NOT installed on this machine (or its COM server is not registered): New-Object -ComObject hMailServer.Application failed: $hmsComError" "ERROR"
     Write-Log "" "INFO"
     Write-Log "  Please install hMailServer before running this script:" "ERROR"
     Write-Log "    1. Download from https://www.hmailserver.com/download" "ERROR"
     Write-Log "    2. Run the installer and use the default installation options." "ERROR"
-    Write-Log "    3. Note the administrator password you set during the install wizard." "ERROR"
-    Write-Log "    4. Re-run this script and supply that password via -HMailAdminPassword." "ERROR"
+    Write-Log "    3. When the wizard asks for the administrator password, enter MyP@ssw0rd123! (hardcoded in this script)." "ERROR"
+    Write-Log "    4. Re-run this script." "ERROR"
     Write-Log "" "INFO"
     exit 1
 }
@@ -160,16 +151,9 @@ if (-not $hmsInstalled) {
 
 Write-Log "Resolving hMailServer admin credential..." "STEP"
 
-if ([string]::IsNullOrEmpty($HMailAdminPassword)) {
-    if ($NonInteractive) {
-        Write-Log "-HMailAdminPassword is required in NonInteractive mode." "ERROR"
-        exit 1
-    }
-    Write-Log "Prompting for hMailServer administrator password (set during install)." "INFO"
-    $HMailAdminPassword = Read-Host "hMailServer admin password"
-}
-
-$hmsAdminPlain = $HMailAdminPassword
+# Fixed lab-wide hMailServer administrator password. Set it to exactly this during
+# the hMailServer install (README step 13); a mismatch fails loudly at Authenticate below.
+$hmsAdminPlain = 'MyP@ssw0rd123!'
 $sharedPlain   = ConvertFrom-SecureStringPlain $SharedPassword
 
 # ==============================================================================
@@ -210,7 +194,7 @@ try {
     # way, so a wrong password only surfaced later as a confusing COM error.
     $hmsAuth = $hms.Authenticate("Administrator", $hmsAdminPlain)
     if (-not $hmsAuth) {
-        throw "hMailServer rejected the Administrator credentials. Check -HMailAdminPassword matches the password set during hMailServer setup."
+        throw "hMailServer rejected the Administrator credentials. The script uses the hardcoded lab password MyP@ssw0rd123!; set hMailServer's Administrator password to exactly that (hMailServer Administrator > Settings, or reinstall)."
     }
     Write-Log "Authenticated to hMailServer COM API." "SUCCESS"
 } catch {
@@ -257,6 +241,24 @@ try {
 
 $mailboxesCreated = 0
 $mailboxesSkipped = 0
+$mailboxCollisions = 0
+
+# Explicit, non-erroring existence test for hMailServer accounts. Accounts.ItemByAddress
+# signals "not found" by throwing, so swallowing its error would also swallow real COM
+# failures. Instead enumerate the domain's accounts once into a case-insensitive set.
+function Get-HmsAddressSet {
+    param($Accounts)
+    $set = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    try {
+        for ($i = 0; $i -lt $Accounts.Count; $i++) {
+            [void]$set.Add($Accounts.Item($i).Address)
+        }
+    } catch {
+        Write-Log "Failed to enumerate existing hMailServer accounts in domain '$MailDomain': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    return , $set
+}
 
 if ($SkipMailboxProvisioning) {
     Write-Log "Skipping mailbox provisioning (-SkipMailboxProvisioning set)." "INFO"
@@ -277,6 +279,8 @@ if ($SkipMailboxProvisioning) {
     }
 
     $accounts = $hmsDomain.Accounts
+    $existingAddresses = Get-HmsAddressSet -Accounts $accounts
+    $createdAddresses  = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     foreach ($user in $adUsers) {
         # Determine email address
@@ -289,14 +293,15 @@ if ($SkipMailboxProvisioning) {
             $email = "$($user.SamAccountName.ToLower())@$MailDomain"
         }
 
-        # Check if account already exists
-        $existingAcct = $null
-        try {
-            $existingAcct = $accounts.ItemByAddress($email)
-        } catch { }
-
-        if ($existingAcct) {
+        # Check if account already exists (from a previous run)
+        if ($existingAddresses.Contains($email)) {
             $mailboxesSkipped++
+            continue
+        }
+        # Two AD users in this run mapping to the same address share one mailbox - say so
+        if ($createdAddresses.Contains($email)) {
+            $mailboxCollisions++
+            Write-Log "Address collision: AD user '$($user.SamAccountName)' maps to '$email', which was already created for another user in this run - no separate mailbox." "WARNING"
             continue
         }
 
@@ -308,12 +313,14 @@ if ($SkipMailboxProvisioning) {
             $acct.MaxSize   = 256   # MB - enough for lab traffic
             $acct.Save()
             $mailboxesCreated++
+            [void]$createdAddresses.Add($email)
         } catch {
-            Write-Log "Failed to create mailbox for $email : $_" "WARNING"
+            Write-Log "Failed to create hMailServer mailbox '$email' for AD user '$($user.SamAccountName)' (after $mailboxesCreated created): $($_.Exception.Message)" "ERROR"
+            exit 1
         }
     }
 
-    Write-Log "Mailbox provisioning complete. Created: $mailboxesCreated | Skipped (already existed): $mailboxesSkipped" "SUCCESS"
+    Write-Log "Mailbox provisioning complete. Created: $mailboxesCreated | Skipped (already existed): $mailboxesSkipped | Address collisions: $mailboxCollisions" "SUCCESS"
 }
 
 # ==============================================================================
@@ -322,31 +329,28 @@ if ($SkipMailboxProvisioning) {
 
 Write-Log "Configuring SMTP relay IP ranges..." "STEP"
 
-# Cache the IP/Security ranges COM object once.
-# hMailServer 5.6+ uses SecurityRanges; older versions used IPRanges.
+# Cache the Security ranges COM object once. This script targets hMailServer 5.6+
+# (SecurityRanges, with the 5.6.8 relay property names below); the pre-5.6 IPRanges API is
+# not supported and is not tried.
 $hmsIPRanges = $null
 try {
     $hmsIPRanges = $hms.Settings.SecurityRanges
-} catch { }
-if ($null -eq $hmsIPRanges) {
-    try {
-        $hmsIPRanges = $hms.Settings.IPRanges
-    } catch { }
+} catch {
+    Write-Log "Failed to read hMailServer Settings.SecurityRanges via COM: $($_.Exception.Message). hMailServer 5.6 or later is required." "ERROR"
+    exit 1
 }
 if ($null -eq $hmsIPRanges) {
-    Write-Log "Could not access hMailServer SecurityRanges or IPRanges - relay IP ranges will not be configured." "WARNING"
+    Write-Log "hMailServer Settings.SecurityRanges returned null - cannot configure SMTP relay ranges. hMailServer 5.6 or later is required." "ERROR"
+    exit 1
 }
 
+# Adds a relay range; any failure (COM error, unknown property) is fatal.
 function Add-HmsRelayRange {
     param(
         [string]$RangeName,
         [string]$LowerIP,
         [string]$UpperIP
     )
-    if ($null -eq $hmsIPRanges) {
-        Write-Log "Skipping relay range '$RangeName' - IPRanges object not available." "WARNING"
-        return
-    }
     try {
         # Check if range already exists
         for ($i = 0; $i -lt $hmsIPRanges.Count; $i++) {
@@ -364,7 +368,6 @@ function Add-HmsRelayRange {
         # Enable relay/delivery on this range.
         # hMailServer 5.6.8 SecurityRanges use these property names (confirmed via probe).
         # AllowRelay and AllowSMTPRelaying do NOT exist on this version.
-        $relayConfigured = $true
         $relayProps = @{
             AllowDeliveryFromLocalToLocal    = $true
             AllowDeliveryFromLocalToRemote   = $true
@@ -378,19 +381,15 @@ function Add-HmsRelayRange {
         foreach ($kv in $relayProps.GetEnumerator()) {
             try   { $range."$($kv.Key)" = $kv.Value }
             catch {
-                Write-Log "Could not set $($kv.Key) on range '$RangeName': $_" "WARNING"
-                $relayConfigured = $false
+                throw "could not set SecurityRange property '$($kv.Key)' = $($kv.Value) (unsaved; is this hMailServer 5.6.8+?): $($_.Exception.Message)"
             }
         }
 
         $range.Save()
-        if ($relayConfigured) {
-            Write-Log "Added relay IP range '$RangeName': $LowerIP - $UpperIP" "SUCCESS"
-        } else {
-            Write-Log "Added IP range '$RangeName': $LowerIP - $UpperIP (relay properties could not be set - configure manually in hMailServer Admin)" "WARNING"
-        }
+        Write-Log "Added relay IP range '$RangeName': $LowerIP - $UpperIP" "SUCCESS"
     } catch {
-        Write-Log "Failed to add relay range '$RangeName': $_" "WARNING"
+        Write-Log "Failed to add SMTP relay range '$RangeName' ($LowerIP - $UpperIP): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
 }
 
@@ -398,7 +397,12 @@ function Add-HmsRelayRange {
 Add-HmsRelayRange -RangeName "Loopback"      -LowerIP "127.0.0.1"   -UpperIP "127.0.0.1"
 Add-HmsRelayRange -RangeName "Loopback_IPv6" -LowerIP "::1"         -UpperIP "::1"
 
-# Parse the lab subnet CIDR and expand to first/last host (simplified for common masks)
+# Parse the lab subnet CIDR and expand to network/broadcast address. The value must be a
+# well-formed IPv4 CIDR - a missing or malformed prefix is an error, not "/0".
+if ($LabSubnet -notmatch '^(\d{1,3}(\.\d{1,3}){3})/(\d{1,2})$' -or [int]$Matches[3] -lt 1 -or [int]$Matches[3] -gt 32) {
+    Write-Log "-LabSubnet '$LabSubnet' is not a valid IPv4 CIDR (expected a.b.c.d/N with N 1-32, e.g. 192.168.0.0/16). SMTP relay for the lab subnet cannot be configured." "ERROR"
+    exit 1
+}
 try {
     $cidrParts  = $LabSubnet -split "/"
     $baseIP     = $cidrParts[0]
@@ -409,9 +413,10 @@ try {
     $ipInt      = [System.BitConverter]::ToUInt32($ipBytes, 0)
 
     # PowerShell 5.1 parses 0xFFFFFFFF as Int32 (-1), causing overflow in shift/cast.
-    # Build the mask safely from host bits using XOR with UInt32.MaxValue.
+    # Build the mask safely from host bits using XOR with UInt32.MaxValue (UInt64 shift so
+    # short prefixes such as /1 do not overflow Int32).
     $hostBits   = 32 - $prefixLen
-    $hostMask   = [uint32]((1 -shl $hostBits) - 1)              # e.g. /24 -> 0x000000FF (255)
+    $hostMask   = [uint32](([uint64]1 -shl $hostBits) - 1)      # e.g. /24 -> 0x000000FF (255)
     $mask       = [uint32]::MaxValue -bxor $hostMask             # e.g. /24 -> 0xFFFFFF00
     $networkInt = $ipInt -band $mask
     $broadInt   = $networkInt -bor $hostMask
@@ -423,12 +428,12 @@ try {
 
     $lowerIP = [System.Net.IPAddress]::new($networkBytes).ToString()
     $upperIP = [System.Net.IPAddress]::new($broadBytes).ToString()
-
-    Add-HmsRelayRange -RangeName "LabSubnet" -LowerIP $lowerIP -UpperIP $upperIP
-    Write-Log "VULN: Relay is open to $LabSubnet - no authentication required for internal relay." "VULN"
 } catch {
-    Write-Log "Could not parse LabSubnet '$LabSubnet': $_ - skipping subnet relay rule." "WARNING"
+    Write-Log "Could not parse -LabSubnet '$LabSubnet' into an address range: $($_.Exception.Message)" "ERROR"
+    exit 1
 }
+Add-HmsRelayRange -RangeName "LabSubnet" -LowerIP $lowerIP -UpperIP $upperIP
+Write-Log "VULN: Relay is open to $LabSubnet - no authentication required for internal relay." "VULN"
 
 # ==============================================================================
 # 8. VERIFY SMTP PORT 25 IS LISTENING
@@ -436,16 +441,16 @@ try {
 
 Write-Log "Verifying SMTP port 25 is listening..." "STEP"
 
+# Direct TCP connect so the real socket error is reported (Test-NetConnection only says False)
+$tcpClient = New-Object System.Net.Sockets.TcpClient
 try {
-    $tcpTest = Test-NetConnection -ComputerName 127.0.0.1 -Port 25 -InformationLevel Quiet -ErrorAction SilentlyContinue
-    if ($tcpTest) {
-        Write-Log "SMTP port 25 is listening on 127.0.0.1." "SUCCESS"
-    } else {
-        Write-Log "SMTP port 25 does not appear to be listening. Verify hMailServer service and port binding." "WARNING"
-        Write-Log "  Run: Get-Service hMailServer | Start-Service" "WARNING"
-    }
+    $tcpClient.Connect("127.0.0.1", 25)
+    Write-Log "SMTP port 25 is listening on 127.0.0.1." "SUCCESS"
 } catch {
-    Write-Log "Port check failed (non-fatal): $_" "WARNING"
+    Write-Log "SMTP is not accepting connections on 127.0.0.1:25: $($_.Exception.Message). Check the hMailServer service (Get-Service hMailServer) and its SMTP TCP/IP port binding in hMailServer Administrator." "ERROR"
+    exit 1
+} finally {
+    $tcpClient.Close()
 }
 
 # ==============================================================================
@@ -459,9 +464,11 @@ $mailbotAddress = "blackteam_mailbot@$MailDomain"
 try {
     $accounts        = $hmsDomain.Accounts
     $existingMailbot = $null
-    try {
+    # Explicit existence test (see Get-HmsAddressSet) - ItemByAddress is only called for an
+    # address known to exist, so any error it raises is real.
+    if ((Get-HmsAddressSet -Accounts $accounts).Contains($mailbotAddress)) {
         $existingMailbot = $accounts.ItemByAddress($mailbotAddress)
-    } catch { }
+    }
 
     if ($existingMailbot) {
         Write-Log "hMailServer account '$mailbotAddress' already exists - updating password." "INFO"
@@ -499,9 +506,10 @@ try {
 
     $creds = Get-Content $credFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
-    # Ensure smtp node exists
+    # The smtp node is written by Deploy-BlackTeamAccounts.ps1; do not invent an empty one
     if (-not $creds.smtp) {
-        $creds | Add-Member -NotePropertyName smtp -NotePropertyValue ([PSCustomObject]@{}) -Force
+        Write-Log "credentials.json at '$credFile' has no 'smtp' section (it should contain BlackTeam_MailBot's credentials). Re-run Deploy-BlackTeamAccounts.ps1 (Phase 1) to regenerate it." "ERROR"
+        exit 1
     }
 
     $creds.smtp | Add-Member -NotePropertyName smtpHost    -NotePropertyValue $DCHostname  -Force
@@ -522,10 +530,29 @@ try {
 
 Write-Log "Adding DNS MX record for '$MailDomain'..." "STEP"
 
+# Required step (no "best-effort"): the DNS Server role and a zone named $MailDomain must
+# exist on this host. Zone lookup is done explicitly first so a missing zone gets a clear
+# message; listing MX records of an existing zone returns nothing (not an error) when none exist.
 try {
     Import-Module DnsServer -ErrorAction Stop
+} catch {
+    Write-Log "Import-Module DnsServer failed: $($_.Exception.Message). Phase 6 must run on the DC with the DNS Server role (RSAT-DNS-Server tools)." "ERROR"
+    exit 1
+}
+try {
+    $mxZone = Get-DnsServerZone -ErrorAction Stop | Where-Object { $_.ZoneName -ieq $MailDomain }
+} catch {
+    Write-Log "Get-DnsServerZone failed: $($_.Exception.Message). Is the DNS Server service running on this host?" "ERROR"
+    exit 1
+}
+if (-not $mxZone) {
+    Write-Log "No DNS zone named '$MailDomain' on this DNS server - cannot add the MX record. Create the zone or pass a -MailDomain that matches an existing zone." "ERROR"
+    exit 1
+}
+
+try {
     $mxExists = Get-DnsServerResourceRecord -ZoneName $MailDomain -RRType MX `
-                    -ErrorAction SilentlyContinue |
+                    -ErrorAction Stop |
                 Where-Object { $_.RecordData.MailExchange -like "$DCHostname*" }
 
     if ($mxExists) {
@@ -540,8 +567,9 @@ try {
         Write-Log "DNS MX record added: $MailDomain -> $DCHostname.$MailDomain (priority 10)" "SUCCESS"
     }
 } catch {
-    Write-Log "DNS MX record step skipped (non-fatal): $_ " "WARNING"
-    Write-Log "  To add manually: Add-DnsServerResourceRecord -ZoneName $MailDomain -MX -Name '@' -MailExchange '$DCHostname.$MailDomain' -Preference 10" "WARNING"
+    Write-Log "DNS MX record step failed for zone '$MailDomain': $($_.Exception.Message)" "ERROR"
+    Write-Log "  Equivalent manual command: Add-DnsServerResourceRecord -ZoneName $MailDomain -MX -Name '@' -MailExchange '$DCHostname.$MailDomain' -Preference 10" "ERROR"
+    exit 1
 }
 
 # ==============================================================================

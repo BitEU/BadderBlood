@@ -14,9 +14,9 @@
 
     Run this script after:
         1. Invoke-BadderBlood.ps1   (AD infrastructure)
-        2. BadSQL.ps1               (SQL Server + NailInventoryDB + BoxArchive2019)
+        2. BadFS.ps1                (File shares - required for Phase 4)
         3. BadIIS.ps1               (IIS - required for Phase 3+)
-        4. BadFS.ps1                (File shares - required for Phase 4)
+        4. BadSQL.ps1               (SQL Server + NailInventoryDB + BoxArchive2019; LAST - needs BadFS + BadIIS output)
         5. hMailServer installed    (required for Phase 6 - see Deploy-MailServer.ps1)
 
     After deployment, copy the full Simulator\ folder to C:\Simulator\ on the
@@ -58,14 +58,20 @@
 .PARAMETER SkipPhase6
     Skip Deploy-MailServer.ps1.
 
-.PARAMETER HMailAdminPassword
-    hMailServer administrator password (required for Phase 6).
 
 .PARAMETER LabSubnet
     Lab network subnet for SMTP relay allowlist (e.g. "192.168.0.0/16"). Used by Phase 6.
 
 .PARAMETER Force
     Pass -Force to Phase 2/3/5 to recreate resources even if they already exist.
+
+.PARAMETER NonInteractive
+    Never prompt; passed through to the phase scripts.
+
+    Failure policy (all modes): any failed preflight check, missing prerequisite
+    (IIS base path, CorpShares path, password CSV, phase script) or failed phase
+    stops the run with exit 1. Nothing is skipped implicitly - use the
+    -SkipPhaseN switches to skip a phase deliberately.
 
 .EXAMPLE
     # Full deployment (most common)
@@ -81,7 +87,7 @@
 
 .EXAMPLE
     # Deploy all phases including mail server
-    .\Invoke-ContinuousActivitySimulator.ps1 -HMailAdminPassword (Read-Host "hMailServer admin password" -AsSecureString) -LabSubnet "192.168.10.0/24"
+    .\Invoke-ContinuousActivitySimulator.ps1 -LabSubnet "192.168.10.0/24"
 
 .NOTES
     Must be run as Domain Admin (for AD account creation in Phase 1).
@@ -101,7 +107,6 @@ param(
     [string]$SimulatorPath            = "C:\Simulator",
     [string]$IisBasePath              = "C:\inetpub\SpringfieldBoxFactory",
     [string]$PasswordCsvPath          = "C:\all_user_passwords.csv",  # Written by CreateUsers.ps1
-    [string]$HMailAdminPassword        = "",      # Required for Phase 6
     [string]$LabSubnet                = "192.168.0.0/16",
     [switch]$SkipPhase1,
     [switch]$SkipPhase2,
@@ -165,7 +170,13 @@ try {
 }
 
 # 2. Verify Invoke-BadderBlood has run (check for OU=Admin)
-$adminOU = Get-ADOrganizationalUnit -Filter { Name -eq "Admin" } -ErrorAction SilentlyContinue
+# -Filter returns nothing (no error) when the OU is absent; any error is a real AD failure.
+try {
+    $adminOU = Get-ADOrganizationalUnit -Filter { Name -eq "Admin" } -ErrorAction Stop
+} catch {
+    Write-Log "Querying AD for OU=Admin failed: $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 if (-not $adminOU) {
     Write-Log "OU=Admin not found in AD. Run Invoke-BadderBlood.ps1 first." "ERROR"
     exit 1
@@ -193,8 +204,9 @@ if (-not $SkipPhase2) {
         }
         Write-Log "BadSQL.ps1 artifact confirmed (NailInventoryDB exists on $SqlInstance)." "SUCCESS"
     } catch {
-        Write-Log "Cannot connect to $SqlInstance for Phase 2 preflight check: $_" "WARNING"
-        Write-Log "Proceeding anyway - Phase 2 will fail if SQL is unreachable." "WARNING"
+        Write-Log "Cannot connect to $SqlInstance for the Phase 2 preflight check (NailInventoryDB): $($_.Exception.Message)" "ERROR"
+        Write-Log "Fix SQL connectivity (instance name, SQL Browser/port, -SqlSaPassword or Windows auth rights) or pass -SkipPhase2." "ERROR"
+        exit 1
     }
 }
 
@@ -226,13 +238,8 @@ if (-not $SkipPhase1) {
         Write-Log "Phase 1 completed successfully." "SUCCESS"
     } catch {
         Write-Log "Phase 1 failed: $_" "ERROR"
-        if (-not $NonInteractive) {
-            Write-Host ""
-            $continue = Read-Host "Phase 1 failed. Continue to Phase 2 anyway? (y/N)"
-            if ($continue -ne 'y') { exit 1 }
-        } else {
-            exit 1
-        }
+        Write-Log "Later phases depend on Phase 1 (BlackTeam accounts, credentials.json) - stopping. Fix the error above and re-run." "ERROR"
+        exit 1
     }
 } else {
     Write-Log "Skipping Phase 1 (-SkipPhase1 specified)." "WARNING"
@@ -268,36 +275,37 @@ if (-not $SkipPhase2) {
         # so run each one now and report what actually happened.
         $phase2Tasks = @("SBF - Supplier Delivery Simulation", "SBF - Inventory Reorder Check")
         $taskFailures = @()
+        # Explicit existence test (no -ErrorAction SilentlyContinue hiding real errors).
+        $registeredTasks = @(Get-ScheduledTask -ErrorAction Stop | Select-Object -ExpandProperty TaskName)
         foreach ($tn in $phase2Tasks) {
-            $task = Get-ScheduledTask -TaskName $tn -ErrorAction SilentlyContinue
-            if (-not $task) { $taskFailures += "$tn was not registered"; continue }
+            if ($registeredTasks -notcontains $tn) { $taskFailures += "$tn was not registered"; continue }
             try {
                 Start-ScheduledTask -TaskName $tn -ErrorAction Stop
                 $waited = 0
                 do {
                     Start-Sleep -Seconds 2; $waited += 2
-                    $info = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction SilentlyContinue
-                } while ($info -and $info.LastTaskResult -eq 267009 -and $waited -lt 60)   # 267009 = still running
+                    $info = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction Stop
+                } while ($info.LastTaskResult -eq 267009 -and $waited -lt 60)   # 267009 = still running
 
-                if (-not $info) {
-                    $taskFailures += "$tn produced no run information"
+                if ($info.LastTaskResult -eq 267009) {
+                    $taskFailures += "$tn was still running after 60 s"
                 } elseif ($info.LastTaskResult -ne 0) {
                     $taskFailures += "$tn exited with result $($info.LastTaskResult)"
                 } else {
                     Write-Log "  Task '$tn' ran and exited 0." "SUCCESS"
                 }
             } catch {
-                $taskFailures += "$tn could not be started: $($_.Exception.Message)"
+                $taskFailures += "$tn could not be started or queried: $($_.Exception.Message)"
             }
         }
 
         if ($taskFailures.Count -gt 0) {
             Write-Log "Phase 2 deployed but its scheduled tasks are NOT working:" "ERROR"
             foreach ($tf in $taskFailures) { Write-Log "  - $tf" "ERROR" }
-            Write-Log "Phase 2 will generate no SQL activity until these run cleanly. Check the task's Actions tab and the account it runs as." "ERROR"
-        } else {
-            Write-Log "Phase 2 completed successfully." "SUCCESS"
+            Write-Log "Phase 2 would generate no SQL activity. Check the task's Actions tab and the account it runs as, then re-run." "ERROR"
+            exit 1
         }
+        Write-Log "Phase 2 completed successfully." "SUCCESS"
     } catch {
         Write-Log "Phase 2 failed: $_" "ERROR"
         exit 1
@@ -321,17 +329,15 @@ if (-not $SkipPhase3) {
 
     # Phase 3 requires IIS
     if (-not (Test-Path $IisBasePath)) {
-        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 3." "ERROR"
-        if (-not $NonInteractive) {
-            $continue = Read-Host "IIS path missing. Skip Phase 3 and continue? (y/N)"
-            if ($continue -ne 'y') { exit 1 }
-        } else { exit 1 }
+        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 3, pass -IisBasePath, or pass -SkipPhase3 to deliberately skip it." "ERROR"
+        exit 1
     }
 
     $phase3Args = @{
         SqlInstance  = $SqlInstance
         IisBasePath  = $IisBasePath
     }
+    $phase3Args.SharedPassword = $SharedPassword   # HelpdeskAppPool runs as a BlackTeam account; must match Phase 1
     if ($SqlSaPassword)  { $phase3Args.SqlSaPassword = $SqlSaPassword }
     if ($Force)          { $phase3Args.Force = $true }
     if ($NonInteractive) { $phase3Args.NonInteractive = $true }
@@ -357,34 +363,25 @@ if (-not $SkipPhase4) {
 
     # Phase 4 requires BadFS CorpData share
     if (-not (Test-Path $CorpSharePath)) {
-        Write-Log "CorpShares path '$CorpSharePath' not found. Run BadFS.ps1 before Phase 4." "WARNING"
-        if (-not $NonInteractive) {
-            $continue = Read-Host "BadFS share missing. Skip Phase 4 and continue? (y/N)"
-            if ($continue -ne 'y') { exit 1 }
-            Write-Log "Skipping Phase 4 (no BadFS share)." "WARNING"
-        } else {
-            Write-Log "Skipping Phase 4 (no BadFS share, NonInteractive mode)." "WARNING"
-        }
-        $SkipPhase4 = $true
+        Write-Log "CorpShares path '$CorpSharePath' not found. Run BadFS.ps1 before Phase 4, pass -CorpSharePath, or pass -SkipPhase4 to deliberately skip it." "ERROR"
+        exit 1
     }
 
-    if (-not $SkipPhase4) {
-        # CreateUsers.ps1 (run by Invoke-BadderBlood) exports every user's password to a CSV.
-        # Copy it into the Simulator folder so it travels with the folder to the simulator VM.
-        if (-not (Test-Path $PasswordCsvPath)) {
-            Write-Log "Password CSV not found at '$PasswordCsvPath'. Run Invoke-BadderBlood.ps1 first or pass -PasswordCsvPath." "ERROR"
-            exit 1
-        }
+    # CreateUsers.ps1 (run by Invoke-BadderBlood) exports every user's password to a CSV.
+    # Copy it into the Simulator folder so it travels with the folder to the simulator VM.
+    if (-not (Test-Path $PasswordCsvPath)) {
+        Write-Log "Password CSV not found at '$PasswordCsvPath'. Run Invoke-BadderBlood.ps1 first or pass -PasswordCsvPath." "ERROR"
+        exit 1
+    }
 
-        try {
-            if (-not (Test-Path $SimulatorPath)) { New-Item -ItemType Directory -Path $SimulatorPath -Force | Out-Null }
-            Copy-Item -Path $PasswordCsvPath -Destination (Join-Path $SimulatorPath "all_user_passwords.csv") -Force -ErrorAction Stop
-            Write-Log "Copied $PasswordCsvPath to $SimulatorPath\all_user_passwords.csv" "SUCCESS"
-            Write-Log "Phase 4 completed successfully." "SUCCESS"
-        } catch {
-            Write-Log "Phase 4 failed: $_" "ERROR"
-            exit 1
-        }
+    try {
+        if (-not (Test-Path $SimulatorPath)) { New-Item -ItemType Directory -Path $SimulatorPath -Force -ErrorAction Stop | Out-Null }
+        Copy-Item -Path $PasswordCsvPath -Destination (Join-Path $SimulatorPath "all_user_passwords.csv") -Force -ErrorAction Stop
+        Write-Log "Copied $PasswordCsvPath to $SimulatorPath\all_user_passwords.csv" "SUCCESS"
+        Write-Log "Phase 4 completed successfully." "SUCCESS"
+    } catch {
+        Write-Log "Phase 4 failed: $_" "ERROR"
+        exit 1
     }
 } else {
     Write-Log "Skipping Phase 4 (-SkipPhase4 specified)." "WARNING"
@@ -405,32 +402,26 @@ if (-not $SkipPhase5) {
 
     # Phase 5 requires IIS base path
     if (-not (Test-Path $IisBasePath)) {
-        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 5." "ERROR"
-        if (-not $NonInteractive) {
-            $continue = Read-Host "IIS path missing. Skip Phase 5 and continue? (y/N)"
-            if ($continue -ne 'y') { exit 1 }
-            $SkipPhase5 = $true
-        } else { exit 1 }
+        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 5, pass -IisBasePath, or pass -SkipPhase5 to deliberately skip it." "ERROR"
+        exit 1
     }
 
-    if (-not $SkipPhase5) {
-        $phase5Args = @{
-            SqlInstance  = $SqlInstance
-            IisBasePath  = $IisBasePath
-        }
-        if ($SqlSaPassword)  { $phase5Args.SqlSaPassword  = $SqlSaPassword }
-        if ($SharedPassword) { $phase5Args.SharedPassword = $SharedPassword }
-        if ($Force)          { $phase5Args.Force          = $true }
-        if ($NonInteractive) { $phase5Args.NonInteractive = $true }
+    $phase5Args = @{
+        SqlInstance  = $SqlInstance
+        IisBasePath  = $IisBasePath
+    }
+    if ($SqlSaPassword)  { $phase5Args.SqlSaPassword  = $SqlSaPassword }
+    if ($SharedPassword) { $phase5Args.SharedPassword = $SharedPassword }
+    if ($Force)          { $phase5Args.Force          = $true }
+    if ($NonInteractive) { $phase5Args.NonInteractive = $true }
 
-        try {
-            & $phase5Script @phase5Args
-            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 5 script exited with code $LASTEXITCODE" }
-            Write-Log "Phase 5 completed successfully." "SUCCESS"
-        } catch {
-            Write-Log "Phase 5 failed: $_" "ERROR"
-            exit 1
-        }
+    try {
+        & $phase5Script @phase5Args
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 5 script exited with code $LASTEXITCODE" }
+        Write-Log "Phase 5 completed successfully." "SUCCESS"
+    } catch {
+        Write-Log "Phase 5 failed: $_" "ERROR"
+        exit 1
     }
 } else {
     Write-Log "Skipping Phase 5 (-SkipPhase5 specified)." "WARNING"
@@ -449,39 +440,22 @@ if (-not $SkipPhase6) {
         exit 1
     }
 
-    # Phase 6 requires hMailAdminPassword
-    if ([string]::IsNullOrEmpty($HMailAdminPassword)) {
-        if (-not $NonInteractive) {
-            Write-Log "hMailServer admin password required for Phase 6." "WARNING"
-            $HMailAdminPassword = Read-Host "Enter hMailServer administrator password"
-        } else {
-            Write-Log "Phase 6 requires -HMailAdminPassword. Skipping in NonInteractive mode." "WARNING"
-            $SkipPhase6 = $true
-        }
+    # The hMailServer admin password is fixed lab-wide (MyP@ssw0rd123!, see the README
+    # install steps) and hardcoded in Deploy-MailServer.ps1 - nothing to pass.
+    $phase6Args = @{
+        SimulatorPath      = $SimulatorPath
+        LabSubnet          = $LabSubnet
     }
+    if ($SharedPassword) { $phase6Args.SharedPassword = $SharedPassword }
+    if ($NonInteractive) { $phase6Args.NonInteractive = $true }
 
-    if (-not $SkipPhase6) {
-        $phase6Args = @{
-            HMailAdminPassword = $HMailAdminPassword
-            SimulatorPath      = $SimulatorPath
-            LabSubnet          = $LabSubnet
-        }
-        if ($SharedPassword) { $phase6Args.SharedPassword = $SharedPassword }
-        if ($NonInteractive) { $phase6Args.NonInteractive = $true }
-
-        try {
-            & $phase6Script @phase6Args
-            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 6 script exited with code $LASTEXITCODE" }
-            Write-Log "Phase 6 completed successfully." "SUCCESS"
-        } catch {
-            Write-Log "Phase 6 failed: $_" "ERROR"
-            if (-not $NonInteractive) {
-                $continue = Read-Host "Phase 6 failed (mail server). Continue to summary? (y/N)"
-                if ($continue -ne 'y') { exit 1 }
-            } else {
-                exit 1
-            }
-        }
+    try {
+        & $phase6Script @phase6Args
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 6 script exited with code $LASTEXITCODE" }
+        Write-Log "Phase 6 completed successfully." "SUCCESS"
+    } catch {
+        Write-Log "Phase 6 failed: $_" "ERROR"
+        exit 1
     }
 } else {
     Write-Log "Skipping Phase 6 (-SkipPhase6 specified)." "WARNING"

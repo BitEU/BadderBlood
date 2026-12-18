@@ -33,17 +33,14 @@ function Set-ShadowCredentialsMisconfiguration {
 
     # Get the schema GUID for msDS-KeyCredentialLink
     $schemaPath = (Get-ADRootDSE).SchemaNamingContext
+    $schemaObj = Get-ADObject -SearchBase $schemaPath -LDAPFilter "(&(lDAPDisplayName=msDS-KeyCredentialLink)(schemaidguid=*))" -Properties schemaIDGUID -ErrorAction Stop
     $keyCredLinkGuid = $null
-    try {
-        $schemaObj = Get-ADObject -SearchBase $schemaPath -LDAPFilter "(&(lDAPDisplayName=msDS-KeyCredentialLink)(schemaidguid=*))" -Properties schemaIDGUID
-        if ($schemaObj) {
-            $keyCredLinkGuid = [System.GUID]$schemaObj.schemaIDGUID
-        }
-    } catch {}
+    if ($schemaObj) {
+        $keyCredLinkGuid = [System.GUID]$schemaObj.schemaIDGUID
+    }
 
     if (-not $keyCredLinkGuid) {
-        Write-Host "    [X] msDS-KeyCredentialLink schema attribute not found (requires Server 2016+ schema)" -ForegroundColor Red
-        return
+        throw "Shadow Credentials misconfiguration requires the 'msDS-KeyCredentialLink' schema attribute (Server 2016+ schema) in '$schemaPath', but it was not found."
     }
 
     $allUsers = Get-ADUser -Filter * -Server $setDC -ResultSetSize $null
@@ -107,7 +104,9 @@ function Set-ShadowCredentialsMisconfiguration {
             Set-Acl -AclObject $acl -Path $targetDN -ErrorAction Stop
             Write-Host "    [!] Shadow Credentials: $desc" -ForegroundColor Yellow
             $configured++
-        } catch {}
+        } catch {
+            throw "Shadow Credentials: failed to grant WriteProperty on msDS-KeyCredentialLink ($desc): $($_.Exception.Message)"
+        }
     }
 
     Write-Host "    [+] Created $configured Shadow Credential attack paths" -ForegroundColor Green

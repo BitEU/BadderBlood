@@ -73,11 +73,12 @@ function Invoke-AKReportGeneration {
     $reportLines.Add("")
 
     # Summary counts
-    $critical = ($AllFindings | Where-Object { $_.Severity -eq "CRITICAL" }).Count
-    $high     = ($AllFindings | Where-Object { $_.Severity -eq "HIGH" }).Count
-    $medium   = ($AllFindings | Where-Object { $_.Severity -eq "MEDIUM" }).Count
-    $low      = ($AllFindings | Where-Object { $_.Severity -eq "LOW" }).Count
-    $info     = ($AllFindings | Where-Object { $_.Severity -eq "INFO" }).Count
+    # @() so a single match still counts as 1 (PS 5.1 gives $null for .Count on one object)
+    $critical = @($AllFindings | Where-Object { $_.Severity -eq "CRITICAL" }).Count
+    $high     = @($AllFindings | Where-Object { $_.Severity -eq "HIGH" }).Count
+    $medium   = @($AllFindings | Where-Object { $_.Severity -eq "MEDIUM" }).Count
+    $low      = @($AllFindings | Where-Object { $_.Severity -eq "LOW" }).Count
+    $info     = @($AllFindings | Where-Object { $_.Severity -eq "INFO" }).Count
 
     $reportLines.Add("SEVERITY SUMMARY")
     $reportLines.Add("-" * 40)
@@ -162,7 +163,7 @@ function Invoke-AKReportGeneration {
     $reportLines.Add("=" * 80)
 
     foreach ($groupName in $PrivilegedGroups) {
-        $groupEntries = $PrivGroupReport | Where-Object { $_.PrivilegedGroup -eq $groupName }
+        $groupEntries = @($PrivGroupReport | Where-Object { $_.PrivilegedGroup -eq $groupName })
         if ($groupEntries.Count -eq 0) { continue }
 
         $gi = $GroupRiskExplanations[$groupName]
@@ -184,7 +185,7 @@ function Invoke-AKReportGeneration {
             $reportLines.Add("    $marker $($entry.MemberName)$bb ($($entry.MemberType))$deptInfo$ouInfo")
         }
 
-        $removeCount = ($groupEntries | Where-Object { $_.Action -eq "REMOVE" }).Count
+        $removeCount = @($groupEntries | Where-Object { $_.Action -eq "REMOVE" }).Count
         $reportLines.Add("  -> $removeCount member(s) should be REMOVED")
         if ($gi) {
             $reportLines.Add("  -> CLEAN STATE: $($gi.Principle)")
@@ -376,6 +377,9 @@ function Invoke-AKReportGeneration {
     $remLines.Add("[CmdletBinding(SupportsShouldProcess)]")
     $remLines.Add("param()")
     $remLines.Add("")
+    $remLines.Add("# Any failed fix stops the script - a fix that silently did nothing is worse than none.")
+    $remLines.Add("`$ErrorActionPreference = 'Stop'")
+    $remLines.Add("")
     $remLines.Add('Write-Host "=== BadderBlood Remediation Script ===" -ForegroundColor Yellow')
     $remLines.Add('Write-Host "This will fix all identified issues. Use -WhatIf to preview." -ForegroundColor Cyan')
     $remLines.Add("")
@@ -384,8 +388,17 @@ function Invoke-AKReportGeneration {
     $remLines.Add("# --- REMOVE UNAUTHORIZED PRIVILEGED GROUP MEMBERS ---")
     $removals = $PrivGroupReport | Where-Object { $_.Action -eq "REMOVE" }
     foreach ($r in $removals) {
+        if ($r.IsDirectMember -isnot [bool]) {
+            throw "Remediation script: PrivGroupReport entry for '$($r.MemberName)' in '$($r.PrivilegedGroup)' has no IsDirectMember flag (AK_PrivilegedGroups.ps1 must set it)."
+        }
+        if (-not $r.IsDirectMember) {
+            # Remove-ADGroupMember cannot remove an inherited (nested) member; the
+            # nesting itself is the finding to fix (Nested Group Membership section).
+            $remLines.Add("# $($r.MemberName) is in '$($r.PrivilegedGroup)' only through a nested group - remove the nesting (see Nested Group Membership findings).")
+            continue
+        }
         $remLines.Add("Write-Host 'Removing $($r.MemberName) from $($r.PrivilegedGroup)...' -ForegroundColor Yellow")
-        $remLines.Add("Remove-ADGroupMember -Identity '$($r.PrivilegedGroup)' -Members '$($r.MemberName)' -Confirm:`$false -ErrorAction SilentlyContinue")
+        $remLines.Add("Remove-ADGroupMember -Identity '$($r.PrivilegedGroup)' -Members '$($r.MemberName)' -Confirm:`$false -ErrorAction Stop")
     }
 
     $remLines.Add("")
@@ -405,7 +418,7 @@ function Invoke-AKReportGeneration {
             foreach ($fix in $fixes) {
                 $prop = ($fix -split " = ")[0].Trim()
                 $val = ($fix -split " = ")[1].Trim()
-                $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -$prop $val -ErrorAction SilentlyContinue")
+                $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -$prop $val -ErrorAction Stop")
             }
         }
 
@@ -413,20 +426,20 @@ function Invoke-AKReportGeneration {
         if ($user.ServicePrincipalName.Count -gt 0) {
             $remLines.Add("# Remove SPNs from $($user.SamAccountName)")
             foreach ($spn in $user.ServicePrincipalName) {
-                $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -ServicePrincipalNames @{Remove='$spn'} -ErrorAction SilentlyContinue")
+                $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -ServicePrincipalNames @{Remove='$spn'} -ErrorAction Stop")
             }
         }
 
         # Clear AdminCount
         if ($user.AdminCount -eq 1) {
             $remLines.Add("# Clear stale AdminCount on $($user.SamAccountName)")
-            $remLines.Add("Set-ADObject -Identity '$($user.DistinguishedName)' -Clear AdminCount -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADObject -Identity '$($user.DistinguishedName)' -Clear AdminCount -ErrorAction Stop")
         }
 
         # Clear SID History
         if ($user.SIDHistory.Count -gt 0) {
             $remLines.Add("# Clear SID History on $($user.SamAccountName)")
-            $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -Remove @{SIDHistory=@($($user.SIDHistory | ForEach-Object { "'$_'" }) -join ',')} -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -Remove @{SIDHistory=@($($user.SIDHistory | ForEach-Object { "'$_'" }) -join ',')} -ErrorAction Stop")
         }
 
         # Clean password from description
@@ -434,7 +447,7 @@ function Invoke-AKReportGeneration {
             $user.Description -match '(?i)my password is\s+\S+' -or
             $user.Description -match '(?i)dont forget.*(password|pwd)') {
             $remLines.Add("# Remove password from description on $($user.SamAccountName)")
-            $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -Description 'Created with BadderBlood' -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADUser -Identity '$($user.SamAccountName)' -Clear Description -ErrorAction Stop")
         }
     }
 
@@ -443,7 +456,7 @@ function Invoke-AKReportGeneration {
     foreach ($group in $BadderBloodGroups) {
         if ($group.SIDHistory -and $group.SIDHistory.Count -gt 0) {
             $remLines.Add("# Clear SID History on group $($group.SamAccountName)")
-            $remLines.Add("Set-ADGroup -Identity '$($group.SamAccountName)' -Remove @{SIDHistory=@($($group.SIDHistory | ForEach-Object { "'$_'" }) -join ',')} -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADGroup -Identity '$($group.SamAccountName)' -Remove @{SIDHistory=@($($group.SIDHistory | ForEach-Object { "'$_'" }) -join ',')} -ErrorAction Stop")
         }
     }
 
@@ -451,7 +464,7 @@ function Invoke-AKReportGeneration {
     $remLines.Add("# --- FIX COMPUTER DELEGATION ---")
     foreach ($comp in $Computers) {
         if ($comp.TrustedForDelegation -and $comp.Name -notlike "*DC*") {
-            $remLines.Add("Set-ADComputer -Identity '$($comp.Name)' -TrustedForDelegation `$false -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADComputer -Identity '$($comp.Name)' -TrustedForDelegation `$false -ErrorAction Stop")
         }
     }
 
@@ -460,21 +473,23 @@ function Invoke-AKReportGeneration {
     foreach ($comp in $AllComputers) {
         if ($comp.'msDS-AllowedToActOnBehalfOfOtherIdentity') {
             $remLines.Add("# Clear RBCD on $($comp.Name)")
-            $remLines.Add("Set-ADComputer -Identity '$($comp.Name)' -PrincipalsAllowedToDelegateToAccount `$null -ErrorAction SilentlyContinue")
+            $remLines.Add("Set-ADComputer -Identity '$($comp.Name)' -PrincipalsAllowedToDelegateToAccount `$null -ErrorAction Stop")
         }
     }
 
     $remLines.Add("")
     $remLines.Add("# --- REMOVE gMSA MISCONFIGURATIONS ---")
     try {
-        $gmsaRemediate = Get-ADServiceAccount -Filter * -Properties PrincipalsAllowedToRetrieveManagedPassword -ErrorAction SilentlyContinue
-        foreach ($gmsa in $gmsaRemediate) {
-            if ($gmsa.PrincipalsAllowedToRetrieveManagedPassword.Count -gt 0) {
-                $remLines.Add("# Review gMSA $($gmsa.Name) - restrict PrincipalsAllowedToRetrieveManagedPassword to specific computers")
-                $remLines.Add("# Set-ADServiceAccount -Identity '$($gmsa.Name)' -PrincipalsAllowedToRetrieveManagedPassword <specific-computer-accounts>")
-            }
+        $gmsaRemediate = Get-ADServiceAccount -Filter * -Properties PrincipalsAllowedToRetrieveManagedPassword -ErrorAction Stop
+    } catch {
+        throw "Remediation script generation: Get-ADServiceAccount -Filter * failed: $($_.Exception.Message)"
+    }
+    foreach ($gmsa in $gmsaRemediate) {
+        if ($gmsa.PrincipalsAllowedToRetrieveManagedPassword.Count -gt 0) {
+            $remLines.Add("# Review gMSA $($gmsa.Name) - restrict PrincipalsAllowedToRetrieveManagedPassword to specific computers")
+            $remLines.Add("# Set-ADServiceAccount -Identity '$($gmsa.Name)' -PrincipalsAllowedToRetrieveManagedPassword <specific-computer-accounts>")
         }
-    } catch {}
+    }
 
     $remLines.Add("")
     $remLines.Add("# --- REMOVE STALE DNS RECORDS ---")
@@ -483,15 +498,15 @@ function Invoke-AKReportGeneration {
         'print-srv02','decomm-exch01','temp-jump01','poc-server','migration-svc','old-intranet',
         'retired-vpn','unused-proxy','former-ca01','old-wsus','legacy-sccm','prev-adfs','old-radius','decomm-nps')
     foreach ($sn in $staleNames) {
-        $remLines.Add("# Remove-DnsServerResourceRecord -Name '$sn' -ZoneName '$DomainName' -RRType A -Force -ErrorAction SilentlyContinue")
+        $remLines.Add("# Remove-DnsServerResourceRecord -Name '$sn' -ZoneName '$DomainName' -RRType A -Force -ErrorAction Stop")
     }
 
     $remLines.Add("")
     $remLines.Add("# --- REMOVE VULNERABLE ADCS TEMPLATES ---")
     $remLines.Add("# Review and remove BadderBlood-created vulnerable templates:")
     $configNC = "CN=Configuration,$DomainDN"
-    $remLines.Add("# Remove-ADObject 'CN=BB-VulnWebServer,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configNC' -Confirm:`$false -ErrorAction SilentlyContinue")
-    $remLines.Add("# Remove-ADObject 'CN=BB-VulnAnyPurpose,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configNC' -Confirm:`$false -ErrorAction SilentlyContinue")
+    $remLines.Add("# Remove-ADObject 'CN=BB-VulnWebServer,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configNC' -Confirm:`$false -ErrorAction Stop")
+    $remLines.Add("# Remove-ADObject 'CN=BB-VulnAnyPurpose,CN=Certificate Templates,CN=Public Key Services,CN=Services,$configNC' -Confirm:`$false -ErrorAction Stop")
 
     $remLines.Add("")
     $remLines.Add('Write-Host "`n=== Remediation Complete ===" -ForegroundColor Green')

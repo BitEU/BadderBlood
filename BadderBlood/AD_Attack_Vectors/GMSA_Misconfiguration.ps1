@@ -35,8 +35,7 @@ function Set-GMSAMisconfiguration {
     $dnsRoot = $dom.DNSRoot
 
     # Check if KDS root key exists (required for gMSA)
-    $kdsKey = $null
-    try { $kdsKey = Get-KdsRootKey -ErrorAction Stop } catch {}
+    $kdsKey = Get-KdsRootKey -ErrorAction Stop
 
     if (-not $kdsKey) {
         Write-Host "    [*] No KDS root key found. Creating one (effective immediately for lab)..." -ForegroundColor Cyan
@@ -47,7 +46,7 @@ function Set-GMSAMisconfiguration {
         } catch {
             Write-Host "    [X] Failed to create KDS root key: $_" -ForegroundColor Red
             Write-Host "    [X] gMSA creation requires Domain Admin and Server 2012+ functional level" -ForegroundColor Red
-            return
+            throw "Failed to create KDS root key (required for gMSA creation): $($_.Exception.Message)"
         }
     }
 
@@ -74,10 +73,12 @@ function Set-GMSAMisconfiguration {
         $gmsaName = $gmsaTemplate.Name
         $gmsaSam = $gmsaName + '$'
 
-        # Check if already exists
-        $existing = $null
-        try { $existing = Get-ADServiceAccount -Identity $gmsaName -Server $setDC -ErrorAction Stop } catch {}
-        if ($existing) { continue }
+        # Check if already exists (explicit non-erroring existence test so real errors still surface)
+        $existing = Get-ADServiceAccount -Filter "Name -eq '$gmsaName'" -Server $setDC
+        if ($existing) {
+            Write-Host "    [=] gMSA '$gmsaName' already exists - skipping" -ForegroundColor DarkGray
+            continue
+        }
 
         # Decide the misconfiguration scenario
         $scenarioRoll = Get-Random -Minimum 1 -Maximum 101
@@ -97,6 +98,7 @@ function Set-GMSAMisconfiguration {
                 $configured++
             } catch {
                 Write-Host "    [X] Failed to create gMSA '$gmsaName': $_" -ForegroundColor Red
+                throw "Failed to create gMSA '$gmsaName' (group '$($allowedPrincipal.Name)' retrieval): $($_.Exception.Message)"
             }
 
         } elseif ($scenarioRoll -le 65) {
@@ -113,6 +115,7 @@ function Set-GMSAMisconfiguration {
                 $configured++
             } catch {
                 Write-Host "    [X] Failed to create gMSA '$gmsaName': $_" -ForegroundColor Red
+                throw "Failed to create gMSA '$gmsaName' ('Domain Computers' retrieval): $($_.Exception.Message)"
             }
 
         } else {
@@ -145,6 +148,7 @@ function Set-GMSAMisconfiguration {
                     $configured++
                 } catch {
                     Write-Host "    [X] Failed to create gMSA '$gmsaName': $_" -ForegroundColor Red
+                    throw "Failed to create gMSA '$gmsaName' (multiple principals: $($principalNames -join ', ')): $($_.Exception.Message)"
                 }
             }
         }

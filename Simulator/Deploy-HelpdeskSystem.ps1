@@ -19,6 +19,19 @@
     The lockout generator and auto-resolve engine (Invoke-LockoutSimulator.ps1
     and Invoke-HelpdeskAutoResolve.ps1) run separately on the simulator VM.
 
+    There are no fallbacks: AD, SQL, every IIS feature, the WebAdministration module, the
+    app pool/application configuration and the /apps/ index (created by BadSQL.ps1) are all
+    required. Any failure logs an ERROR naming what failed and exits 1.
+
+.PARAMETER DomainNB
+    Domain NetBIOS name override. The domain is always read from AD (Get-ADDomain); this
+    only overrides the NetBIOS name used for the BlackTeam_SQLBot login/pool identity.
+
+.PARAMETER SharedPassword
+    Password of the BlackTeam accounts (as set by Deploy-BlackTeamAccounts.ps1). Used as the
+    HelpdeskAppPool identity password (DOMAIN\BlackTeam_SQLBot). Defaults to the same
+    shared password Phase 1 uses when it is not supplied.
+
 .NOTES
     Run AFTER:
         - Invoke-BadderBlood.ps1
@@ -38,9 +51,15 @@ param(
     [SecureString]$SqlSaPassword = $null,
     [string]$IisBasePath    = "C:\inetpub\SpringfieldBoxFactory",
     [string]$DomainNB       = "",
+    [SecureString]$SharedPassword = $null,  # BlackTeam shared password; Phase 1 default if omitted
     [switch]$Force,
     [switch]$NonInteractive
 )
+
+# Resolve default password when not supplied (same default as Deploy-BlackTeamAccounts.ps1)
+if (-not $SharedPassword) {
+    $SharedPassword = ConvertTo-SecureString "B!ackT3am_Sc0reb0t_2025#" -AsPlainText -Force
+}
 
 $ErrorActionPreference = "Stop"
 
@@ -73,21 +92,21 @@ Write-Log "=================================================================" "I
 
 Write-Log "Resolving domain..." "STEP"
 
-if (-not $DomainNB) {
-    try {
-        Import-Module ActiveDirectory -ErrorAction Stop
-        $Domain   = Get-ADDomain
-        $DomainNB = $Domain.NetBIOSName
-        $DomainDNS = $Domain.DNSRoot
-        Write-Log "Domain: $DomainDNS | NetBIOS: $DomainNB" "SUCCESS"
-    } catch {
-        Write-Log "Cannot reach AD - using environment fallback for domain name." "WARNING"
-        $DomainNB  = $env:USERDOMAIN
-        $DomainDNS = "$($env:USERDOMAIN).local"
-    }
-} else {
-    $DomainDNS = "$DomainNB.local"
+# AD is required (DNS root for the UI, seed users in section 9) - no environment substitute.
+try {
+    Import-Module ActiveDirectory -ErrorAction Stop
+    $Domain = Get-ADDomain -ErrorAction Stop
+} catch {
+    Write-Log "Cannot query Active Directory (Import-Module ActiveDirectory / Get-ADDomain): $($_.Exception.Message). Phase 3 requires AD; run it on the DC or a host with RSAT and domain connectivity." "ERROR"
+    exit 1
 }
+$DomainDNS = $Domain.DNSRoot
+if (-not $DomainNB) { $DomainNB = $Domain.NetBIOSName }
+if (-not $DomainNB -or -not $DomainDNS) {
+    Write-Log "Get-ADDomain returned an empty NetBIOSName ('$($Domain.NetBIOSName)') or DNSRoot ('$DomainDNS')." "ERROR"
+    exit 1
+}
+Write-Log "Domain: $DomainDNS | NetBIOS: $DomainNB" "SUCCESS"
 
 $SqlBotLogin  = "$DomainNB\BlackTeam_SQLBot"
 $HelpdeskYear = Get-Date -Format "yyyy"
@@ -96,10 +115,13 @@ $HelpdeskYear = Get-Date -Format "yyyy"
 # 2. SQL HELPER
 # ==============================================================================
 
-function Invoke-Sql {
+# Invoke-SqlRaw throws on any SQL error (used only where the caller handles the error, e.g.
+# a bounded retry that fails hard after the last attempt). Invoke-Sql is the normal entry
+# point: any SQL failure logs ERROR (instance, DB, auth mode, step, SQL message) and exits 1.
+function Invoke-SqlRaw {
     param([string]$Query, [string]$Database = "master", [switch]$ReturnReader)
+    $conn = New-Object System.Data.SqlClient.SqlConnection
     try {
-        $conn = New-Object System.Data.SqlClient.SqlConnection
         if ($SqlSaPassword) {
             $saPlain = [System.Net.NetworkCredential]::new('', $SqlSaPassword).Password
             $conn.ConnectionString = "Server=$SqlInstance;Database=$Database;User Id=sa;Password=$saPlain;Connection Timeout=15;"
@@ -114,16 +136,25 @@ function Invoke-Sql {
             $adapter = New-Object System.Data.SqlClient.SqlDataAdapter $cmd
             $table   = New-Object System.Data.DataTable
             $null    = $adapter.Fill($table)
-            $conn.Close()
             return , $table
         } else {
             $null = $cmd.ExecuteNonQuery()
-            $conn.Close()
             return $true
         }
+    } finally {
+        $conn.Close()
+    }
+}
+
+function Invoke-Sql {
+    param([string]$Query, [string]$Database = "master", [switch]$ReturnReader, [string]$StepName = "SQL query")
+    $authMode = if ($SqlSaPassword) { "SQL auth (sa)" } else { "Windows auth (SSPI)" }
+    try {
+        $result = Invoke-SqlRaw -Query $Query -Database $Database -ReturnReader:$ReturnReader
+        return , $result   # comma keeps a DataTable from being enumerated into rows
     } catch {
-        Write-Log "SQL Error (DB=$Database): $_" "WARNING"
-        return $false
+        Write-Log "SQL step '$StepName' failed on '$SqlInstance' (DB=$Database, $authMode): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
 }
 
@@ -133,12 +164,8 @@ function Invoke-Sql {
 
 Write-Log "Verifying prerequisites..." "STEP"
 
-# SQL connectivity
-$ping = Invoke-Sql -Query "SELECT 1" -ReturnReader
-if (-not $ping) {
-    Write-Log "Cannot connect to $SqlInstance. Check the instance is running." "ERROR"
-    exit 1
-}
+# SQL connectivity (Invoke-Sql exits 1 with the SQL error if this fails)
+$null = Invoke-Sql -Query "SELECT 1" -ReturnReader -StepName "connectivity check (is the instance running? are the credentials right?)"
 Write-Log "SQL connectivity confirmed." "SUCCESS"
 
 # IIS site path
@@ -163,17 +190,40 @@ $iisFeatures = @(
 )
 
 foreach ($feat in $iisFeatures) {
-    $installed = Get-WindowsFeature -Name $feat -ErrorAction SilentlyContinue
-    if ($installed -and -not $installed.Installed) {
+    try {
+        $installed = Get-WindowsFeature -Name $feat -ErrorAction Stop
+    } catch {
+        Write-Log "Get-WindowsFeature failed for '$feat': $($_.Exception.Message) (ServerManager module required - run on Windows Server)." "ERROR"
+        exit 1
+    }
+    if (-not $installed) {
+        Write-Log "Windows feature '$feat' is not known to Get-WindowsFeature on this OS - cannot install it." "ERROR"
+        exit 1
+    }
+    if (-not $installed.Installed) {
         Write-Log "Installing $feat..." "INFO"
-        Install-WindowsFeature -Name $feat -ErrorAction SilentlyContinue | Out-Null
+        try {
+            $installResult = Install-WindowsFeature -Name $feat -ErrorAction Stop
+        } catch {
+            Write-Log "Install-WindowsFeature '$feat' failed: $($_.Exception.Message)" "ERROR"
+            exit 1
+        }
+        if (-not $installResult.Success) {
+            Write-Log "Install-WindowsFeature '$feat' reported Success=False (ExitCode: $($installResult.ExitCode))." "ERROR"
+            exit 1
+        }
         Write-Log "$feat installed." "SUCCESS"
     } else {
         Write-Log "$feat already present." "INFO"
     }
 }
 
-Import-Module WebAdministration -ErrorAction SilentlyContinue
+try {
+    Import-Module WebAdministration -ErrorAction Stop
+} catch {
+    Write-Log "Import-Module WebAdministration failed: $($_.Exception.Message) (install the IIS management scripting tools: Install-WindowsFeature Web-Scripting-Tools)." "ERROR"
+    exit 1
+}
 
 # ==============================================================================
 # 5. CREATE ITDeskDB
@@ -181,63 +231,46 @@ Import-Module WebAdministration -ErrorAction SilentlyContinue
 
 Write-Log "Creating ITDeskDB database..." "STEP"
 
-$dbExists = Invoke-Sql -ReturnReader -Query "SELECT COUNT(*) AS n FROM sys.databases WHERE name = 'ITDeskDB'"
-$dbAlreadyExists = ($dbExists -is [System.Data.DataTable] -and $dbExists.Rows.Count -gt 0 -and $dbExists.Rows[0].n -gt 0)
-if (-not $dbAlreadyExists) {
-    # Fallback: try connecting directly to ITDeskDB (sys.databases may be hidden due to permissions)
-    $directCheck = Invoke-Sql -Query "SELECT DB_NAME() AS CurrentDB" -Database "ITDeskDB" -ReturnReader
-    if ($directCheck -is [System.Data.DataTable] -and $directCheck.Rows.Count -gt 0) {
-        $dbAlreadyExists = $true
-    }
-}
+$dbExists = Invoke-Sql -ReturnReader -Query "SELECT COUNT(*) AS n FROM sys.databases WHERE name = 'ITDeskDB'" -StepName "check whether ITDeskDB exists"
+$dbAlreadyExists = ($dbExists.Rows[0].n -gt 0)
 if ($dbAlreadyExists -and -not $Force) {
     Write-Log "ITDeskDB already exists - skipping creation (-Force to recreate)." "WARNING"
 } else {
     if ($Force) {
         Write-Log "-Force specified. Dropping and recreating ITDeskDB..." "WARNING"
-        $null = Invoke-Sql "IF EXISTS (SELECT 1 FROM sys.databases WHERE name='ITDeskDB') DROP DATABASE [ITDeskDB]"
+        $null = Invoke-Sql "IF EXISTS (SELECT 1 FROM sys.databases WHERE name='ITDeskDB') DROP DATABASE [ITDeskDB]" -StepName "drop ITDeskDB (-Force; close any open connections to it)"
     }
 
     $createDB = @"
 CREATE DATABASE [ITDeskDB];
 "@
-    if (Invoke-Sql -Query $createDB) {
-        Write-Log "ITDeskDB created." "SUCCESS"
+    $null = Invoke-Sql -Query $createDB -StepName "CREATE DATABASE ITDeskDB"
+    Write-Log "ITDeskDB created." "SUCCESS"
 
-        # Ensure the current Windows login has dbo access to the new database.
-        # On some SQL configurations the creator login is not auto-mapped as dbo.
-        Start-Sleep -Seconds 2  # Brief pause for DB to come fully online
-        $currentLogin = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        $ensureAccess = @"
-USE [ITDeskDB];
-IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$currentLogin')
-BEGIN
-    CREATE USER [$currentLogin] FOR LOGIN [$currentLogin];
-END
-ALTER ROLE db_owner ADD MEMBER [$currentLogin];
-"@
-        $null = Invoke-Sql -Query $ensureAccess
-        # Also try setting ownership at the server level (works if we have sysadmin)
-        $null = Invoke-Sql -Query "ALTER AUTHORIZATION ON DATABASE::[ITDeskDB] TO [$currentLogin]"
-
-        # Verify connectivity to the new database (retry up to 3 times)
-        $retries = 3
-        $connected = $false
-        for ($i = 1; $i -le $retries; $i++) {
-            $testConn = Invoke-Sql -Database "ITDeskDB" -Query "SELECT 1" -ReturnReader
-            if ($testConn) {
-                $connected = $true
-                break
-            }
-            Write-Log "Waiting for ITDeskDB to become accessible (attempt $i/$retries)..." "WARNING"
+    # Verify the new database is reachable and that this connection is db_owner in it (the
+    # creating login is the owner; sysadmins are dbo everywhere). Bounded retry while the DB
+    # comes online, then fail hard with the last error.
+    $authMode = if ($SqlSaPassword) { "SQL auth (sa)" } else { "Windows auth (SSPI) as $([System.Security.Principal.WindowsIdentity]::GetCurrent().Name)" }
+    $retries   = 3
+    $ownerRow  = $null
+    $lastError = $null
+    for ($i = 1; $i -le $retries; $i++) {
+        try {
+            $ownerRow  = Invoke-SqlRaw -Database "ITDeskDB" -Query "SELECT IS_MEMBER('db_owner') AS IsOwner" -ReturnReader
+            $lastError = $null
+            break
+        } catch {
+            $lastError = $_.Exception.Message
+            Write-Log "Waiting for ITDeskDB to become accessible (attempt $i/$retries): $lastError" "WARNING"
             Start-Sleep -Seconds 3
         }
-        if (-not $connected) {
-            Write-Log "Cannot connect to ITDeskDB after creation. Check that '$currentLogin' has access to the BADSQL instance." "ERROR"
-            exit 1
-        }
-    } else {
-        Write-Log "Failed to create ITDeskDB." "ERROR"
+    }
+    if ($lastError) {
+        Write-Log "Cannot connect to ITDeskDB on '$SqlInstance' after creation ($retries attempts, $authMode). Last error: $lastError" "ERROR"
+        exit 1
+    }
+    if ($ownerRow.Rows[0].IsOwner -ne 1) {
+        Write-Log "Connected to ITDeskDB but IS_MEMBER('db_owner') = '$($ownerRow.Rows[0].IsOwner)' for $authMode. Schema creation and grants need db_owner - connect as the database owner or a sysadmin." "ERROR"
         exit 1
     }
 }
@@ -279,7 +312,7 @@ CREATE TABLE TicketHistory (
 );
 "@
 
-if (Invoke-Sql -Database "ITDeskDB" -Query $schema) {
+if (Invoke-Sql -Database "ITDeskDB" -Query $schema -StepName "create Tickets/TicketHistory tables") {
     Write-Log "Tables created." "SUCCESS"
 }
 
@@ -293,7 +326,7 @@ $grantLogin = @"
 IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$SqlBotLogin')
     CREATE LOGIN [$SqlBotLogin] FROM WINDOWS WITH DEFAULT_DATABASE=[ITDeskDB];
 "@
-$null = Invoke-Sql -Query $grantLogin
+$null = Invoke-Sql -Query $grantLogin -StepName "create login $SqlBotLogin"
 
 $grantDB = @"
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$SqlBotLogin')
@@ -301,13 +334,13 @@ IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$SqlBotLogin
 ALTER ROLE db_datareader ADD MEMBER [$SqlBotLogin];
 ALTER ROLE db_datawriter ADD MEMBER [$SqlBotLogin];
 "@
-if (Invoke-Sql -Database "ITDeskDB" -Query $grantDB) {
+if (Invoke-Sql -Database "ITDeskDB" -Query $grantDB -StepName "grant db_datareader/db_datawriter to $SqlBotLogin") {
     Write-Log "db_datareader/db_datawriter granted on ITDeskDB." "SUCCESS"
 }
 
 # Also grant EXECUTE on any future stored procs
 $grantExec = "GRANT EXECUTE TO [$SqlBotLogin]"
-$null = Invoke-Sql -Database "ITDeskDB" -Query $grantExec
+$null = Invoke-Sql -Database "ITDeskDB" -Query $grantExec -StepName "GRANT EXECUTE to $SqlBotLogin"
 
 # ==============================================================================
 # 8. CREATE STORED PROCEDURES (used by ASPX endpoint)
@@ -319,7 +352,7 @@ Write-Log "Creating helpdesk stored procedures..." "STEP"
 $uspSubmit = @"
 IF OBJECT_ID('dbo.usp_SubmitTicket', 'P') IS NOT NULL DROP PROCEDURE dbo.usp_SubmitTicket;
 "@
-$null = Invoke-Sql -Database "ITDeskDB" -Query $uspSubmit
+$null = Invoke-Sql -Database "ITDeskDB" -Query $uspSubmit -StepName "drop usp_SubmitTicket"
 
 $uspSubmitCreate = @"
 CREATE PROCEDURE dbo.usp_SubmitTicket
@@ -339,13 +372,13 @@ BEGIN
            'HD-' + RIGHT('00000' + CAST(SCOPE_IDENTITY() AS VARCHAR), 5) AS TicketNumber;
 END
 "@
-if (Invoke-Sql -Database "ITDeskDB" -Query $uspSubmitCreate) {
+if (Invoke-Sql -Database "ITDeskDB" -Query $uspSubmitCreate -StepName "create usp_SubmitTicket") {
     Write-Log "usp_SubmitTicket created." "SUCCESS"
 }
 
 # usp_GetOpenTickets - polled by ASPX status endpoint and auto-resolve engine
 $uspGetDrop = "IF OBJECT_ID('dbo.usp_GetOpenTickets','P') IS NOT NULL DROP PROCEDURE dbo.usp_GetOpenTickets;"
-$null = Invoke-Sql -Database "ITDeskDB" -Query $uspGetDrop
+$null = Invoke-Sql -Database "ITDeskDB" -Query $uspGetDrop -StepName "drop usp_GetOpenTickets"
 
 $uspGetCreate = @"
 CREATE PROCEDURE dbo.usp_GetOpenTickets
@@ -363,13 +396,13 @@ BEGIN
         CreatedDate ASC;
 END
 "@
-if (Invoke-Sql -Database "ITDeskDB" -Query $uspGetCreate) {
+if (Invoke-Sql -Database "ITDeskDB" -Query $uspGetCreate -StepName "create usp_GetOpenTickets") {
     Write-Log "usp_GetOpenTickets created." "SUCCESS"
 }
 
 # usp_ResolveTicket - called by auto-resolve engine
 $uspResolveDrop = "IF OBJECT_ID('dbo.usp_ResolveTicket','P') IS NOT NULL DROP PROCEDURE dbo.usp_ResolveTicket;"
-$null = Invoke-Sql -Database "ITDeskDB" -Query $uspResolveDrop
+$null = Invoke-Sql -Database "ITDeskDB" -Query $uspResolveDrop -StepName "drop usp_ResolveTicket"
 
 $uspResolveCreate = @"
 CREATE PROCEDURE dbo.usp_ResolveTicket
@@ -394,7 +427,7 @@ BEGIN
     SELECT @@ROWCOUNT AS RowsAffected;
 END
 "@
-if (Invoke-Sql -Database "ITDeskDB" -Query $uspResolveCreate) {
+if (Invoke-Sql -Database "ITDeskDB" -Query $uspResolveCreate -StepName "create usp_ResolveTicket") {
     Write-Log "usp_ResolveTicket created." "SUCCESS"
 }
 
@@ -411,7 +444,12 @@ try {
                  Where-Object { $_.SamAccountName -notmatch "Administrator|Guest|krbtgt|BlackTeam" } |
                  Get-Random -Count 12
 } catch {
-    Write-Log "AD query for seed users failed - skipping seed." "WARNING"
+    Write-Log "AD query for seed users (Get-ADUser -Filter {Enabled -eq `$true}) failed: $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if (@($seedUsers).Count -eq 0) {
+    Write-Log "AD query for seed users returned no enabled non-system users in $DomainDNS. Run Invoke-BadderBlood.ps1 (user creation) first." "ERROR"
+    exit 1
 }
 
 $seedIssues = @(
@@ -443,7 +481,7 @@ INSERT INTO Tickets (UserSam, DisplayName, Department, Issue, Priority, Source, 
 VALUES ('$sam', '$name', '$dept', '$iss', '$pri', 'Automated',
         DATEADD(minute, -ABS(CHECKSUM(NEWID())) % 120, GETDATE()));
 "@
-    if (Invoke-Sql -Database "ITDeskDB" -Query $seedSql) { $insertedCount++ }
+    if (Invoke-Sql -Database "ITDeskDB" -Query $seedSql -StepName "seed ticket for $sam") { $insertedCount++ }
 }
 
 # Mark ~75% of seed tickets as already resolved (history)
@@ -460,7 +498,7 @@ SELECT TicketID, 'Resolved', 'AutoResolve_Bot', 'Automatic unlock - account rest
 FROM Tickets
 WHERE Status = 'Resolved' AND ResolvedBy = 'AutoResolve_Bot';
 "@
-$null = Invoke-Sql -Database "ITDeskDB" -Query $seedResolve
+$null = Invoke-Sql -Database "ITDeskDB" -Query $seedResolve -StepName "mark seed tickets resolved"
 Write-Log "Seeded $insertedCount tickets ($([int]($insertedCount * 0.75)) auto-resolved, $([int]($insertedCount * 0.25)) open)." "SUCCESS"
 
 # ==============================================================================
@@ -1041,8 +1079,46 @@ Write-Log "Deployed: $helpdeskApi\resolve.aspx" "SUCCESS"
 
 Write-Log "Configuring IIS application for /apps/helpdesk..." "STEP"
 
+# Runs appcmd.exe and fails the script (ERROR + exit 1) on a non-zero exit code, logging
+# appcmd's own output. EAP is relaxed only around the native call so stderr text does not
+# become a terminating NativeCommandError before the exit code can be checked.
+function Invoke-AppCmd {
+    param([string]$Description, [string[]]$Arguments, [string]$LogArguments = "")
+    $appcmdExe = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
+    if (-not (Test-Path -LiteralPath $appcmdExe -PathType Leaf)) {
+        Write-Log "appcmd.exe not found at '$appcmdExe' (IIS management tools missing) - cannot $Description." "ERROR"
+        exit 1
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = & $appcmdExe @Arguments 2>&1 | ForEach-Object { "$_" }
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($code -ne 0) {
+        $shownArgs = if ($LogArguments) { $LogArguments } else { $Arguments -join ' ' }
+        Write-Log "appcmd failed to $Description (exit code $code). Command: appcmd $shownArgs. Output: $($out -join ' | ')" "ERROR"
+        exit 1
+    }
+}
+
+# Waits (bounded) for an app pool to reach a state; fails hard with the last seen state.
+function Wait-AppPoolState {
+    param([string]$Name, [string]$State, [int]$TimeoutSec = 30)
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    do {
+        $current = (Get-WebAppPoolState -Name $Name -ErrorAction Stop).Value
+        if ($current -eq $State) { return }
+        Start-Sleep -Milliseconds 500
+    } while ((Get-Date) -lt $deadline)
+    Write-Log "App pool '$Name' did not reach state '$State' within $TimeoutSec s (last state: '$current'). Check the System/Application event logs (WAS source) for the reason." "ERROR"
+    exit 1
+}
+
 try {
-    Import-Module WebAdministration -ErrorAction Stop
+    # WebAdministration was imported (and verified) in section 4.
 
     # Create dedicated app pool for the helpdesk.
     # Must run as a Windows identity that has SQL access to ITDeskDB.
@@ -1051,63 +1127,69 @@ try {
     # This matches the OrdersAppPool pattern (which runs as BlackTeam_WebBot).
     $poolName = "HelpdeskAppPool"
     $helpdeskIdentity = "$DomainNB\BlackTeam_SQLBot"
-    # Use the standard BlackTeam shared password (same one Deploy-BlackTeamAccounts sets)
-    $helpdeskPassword = "B!ackT3am_Sc0reb0t_2025#"
+    # BlackTeam shared password (-SharedPassword; same one Deploy-BlackTeamAccounts sets)
+    $helpdeskPassword = [System.Net.NetworkCredential]::new('', $SharedPassword).Password
 
     if (-not (Test-Path "IIS:\AppPools\$poolName")) {
-        New-WebAppPool -Name $poolName | Out-Null
+        New-WebAppPool -Name $poolName -ErrorAction Stop | Out-Null
         Write-Log "Created app pool: $poolName" "SUCCESS"
     } else {
         Write-Log "App pool $poolName already exists - updating identity settings." "INFO"
     }
 
-    # Stop the pool before reconfiguring identity (ensures settings take effect)
-    try { Stop-WebAppPool -Name $poolName -ErrorAction SilentlyContinue } catch { }
+    # Stop the pool before reconfiguring identity (ensures settings take effect).
+    # Explicit state check instead of swallowing "already stopped" errors.
+    $poolState = (Get-WebAppPoolState -Name $poolName -ErrorAction Stop).Value
+    if ($poolState -ne 'Stopped') {
+        Stop-WebAppPool -Name $poolName -ErrorAction Stop
+        Wait-AppPoolState -Name $poolName -State 'Stopped'
+    }
 
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedRuntimeVersion" -Value "v4.0"
-    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "startMode" -Value "AlwaysRunning"
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedRuntimeVersion" -Value "v4.0" -ErrorAction Stop
+    Set-ItemProperty "IIS:\AppPools\$poolName" -Name "startMode" -Value "AlwaysRunning" -ErrorAction Stop
 
     # Use appcmd for identity -- Set-ItemProperty is unreliable for processModel
     # nested properties when the pool already exists (the values silently don't stick).
-    & "$env:SystemRoot\System32\inetsrv\appcmd.exe" set apppool "$poolName" `
-        /processModel.identityType:SpecificUser `
-        /processModel.userName:$helpdeskIdentity `
-        /processModel.password:$helpdeskPassword | Out-Null
+    Invoke-AppCmd -Description "set identity of app pool '$poolName' to $helpdeskIdentity" `
+        -Arguments @('set', 'apppool', $poolName,
+                     '/processModel.identityType:SpecificUser',
+                     "/processModel.userName:$helpdeskIdentity",
+                     "/processModel.password:$helpdeskPassword") `
+        -LogArguments "set apppool $poolName /processModel.identityType:SpecificUser /processModel.userName:$helpdeskIdentity /processModel.password:<redacted>"
 
-    try { Start-WebAppPool -Name $poolName -ErrorAction SilentlyContinue } catch { }
+    Start-WebAppPool -Name $poolName -ErrorAction Stop
+    Wait-AppPoolState -Name $poolName -State 'Started'
     Write-Log "App pool '$poolName' configured (identity: $helpdeskIdentity)." "SUCCESS"
 
-    # Create the IIS application
+    # Create the IIS application (Get-WebApplication returns nothing when it does not exist)
     $siteName = "SpringfieldBoxFactory"
-    $existing = Get-WebApplication -Site $siteName -Name "apps/helpdesk" -ErrorAction SilentlyContinue
+    $existing = Get-WebApplication -Site $siteName -Name "apps/helpdesk" -ErrorAction Stop
     if ($existing) {
         Write-Log "IIS application /apps/helpdesk already exists." "WARNING"
     } else {
         New-WebApplication -Site $siteName -Name "apps/helpdesk" `
-            -PhysicalPath $helpdeskBase -ApplicationPool $poolName | Out-Null
+            -PhysicalPath $helpdeskBase -ApplicationPool $poolName -ErrorAction Stop | Out-Null
         Write-Log "Registered IIS application: $siteName/apps/helpdesk" "SUCCESS"
     }
 
     # Enable Windows Authentication, disable Anonymous for /apps/helpdesk
     # (survives Blue Team disabling Basic Auth globally)
     # First, unlock the authentication sections at the server level so they can be overridden per-app
-    try {
-        $appcmd = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
-        & $appcmd unlock config -section:system.webServer/security/authentication/windowsAuthentication 2>$null
-        & $appcmd unlock config -section:system.webServer/security/authentication/anonymousAuthentication 2>$null
-    } catch {
-        Write-Log "Could not unlock IIS auth sections via appcmd (non-fatal): $_" "WARNING"
-    }
+    Invoke-AppCmd -Description "unlock the windowsAuthentication config section" `
+        -Arguments @('unlock', 'config', '-section:system.webServer/security/authentication/windowsAuthentication')
+    Invoke-AppCmd -Description "unlock the anonymousAuthentication config section" `
+        -Arguments @('unlock', 'config', '-section:system.webServer/security/authentication/anonymousAuthentication')
     Set-WebConfigurationProperty -Filter "system.webServer/security/authentication/windowsAuthentication" `
         -Name "enabled" -Value $true `
-        -PSPath "IIS:\Sites\$siteName\apps\helpdesk" -ErrorAction SilentlyContinue
+        -PSPath "IIS:\Sites\$siteName\apps\helpdesk" -ErrorAction Stop
     Set-WebConfigurationProperty -Filter "system.webServer/security/authentication/anonymousAuthentication" `
         -Name "enabled" -Value $false `
-        -PSPath "IIS:\Sites\$siteName\apps\helpdesk" -ErrorAction SilentlyContinue
+        -PSPath "IIS:\Sites\$siteName\apps\helpdesk" -ErrorAction Stop
     Write-Log "Windows Auth enabled, Anonymous Auth disabled on /apps/helpdesk." "SUCCESS"
 
 } catch {
-    Write-Log "IIS application registration failed: $_ - ASPX files are deployed, but you may need to register the app pool manually." "WARNING"
+    Write-Log "IIS configuration of HelpdeskAppPool / SpringfieldBoxFactory/apps/helpdesk failed: $($_.Exception.Message). The helpdesk API will not work until this is fixed." "ERROR"
+    exit 1
 }
 
 # ==============================================================================
@@ -1117,39 +1199,39 @@ try {
 Write-Log "Adding helpdesk link to /apps/ index..." "STEP"
 
 $appsIndexPath = "$IisBasePath\apps\index.html"
-if (-not (Test-Path $appsIndexPath)) {
-    # Create a minimal apps index if BadSQL didn't produce one
-    $appsIndex = @"
-<!DOCTYPE html>
-<html><head><title>SBF Applications</title><link rel="stylesheet" href="/css/main.css"></head>
-<body>
-<header><h1>Springfield Box Factory</h1><p>Internal Applications</p></header>
-<nav><a href="/">Home</a><a href="/portal/index.html">Employee Portal</a><a href="/apps/">Applications</a></nav>
-<div class="container">
-<h2>Internal Applications</h2>
-<ul>
-  <li><a href="/apps/inventory/">Nail Inventory System</a></li>
-  <li><a href="/apps/timesheet/">Timesheet Viewer</a></li>
-  <li><a href="/apps/hr/">HR Portal</a></li>
-  <li><a href="/apps/orders/">Order Archive</a></li>
-  <li><a href="/apps/helpdesk/">IT Helpdesk</a></li>
-</ul>
-</div>
-<footer><p>Springfield Box Factory &copy; $HelpdeskYear</p></footer>
-</body></html>
-"@
-    $appsIndex | Out-File -FilePath $appsIndexPath -Encoding UTF8 -Force
-    Write-Log "Created $appsIndexPath with helpdesk link." "SUCCESS"
+if (-not (Test-Path -LiteralPath $appsIndexPath -PathType Leaf)) {
+    Write-Log "Apps index not found at '$appsIndexPath'. BadSQL.ps1 creates it (section 18C) only when the IIS base path already exists - run BadIIS.ps1, then BadSQL.ps1, then this phase. Phase 3 will not create a substitute index." "ERROR"
+    exit 1
+}
+try {
+    $content = Get-Content $appsIndexPath -Raw -ErrorAction Stop
+} catch {
+    Write-Log "Failed to read '$appsIndexPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if ($content -match '/apps/helpdesk/') {
+    Write-Log "Helpdesk link already present in apps index." "INFO"
 } else {
-    # Inject helpdesk link if not already present
-    $content = Get-Content $appsIndexPath -Raw
-    if ($content -notmatch 'helpdesk') {
-        $content = $content -replace '(</ul>)', '<li><a href="/apps/helpdesk/">IT Helpdesk</a></li>$1'
-        $content | Out-File -FilePath $appsIndexPath -Encoding UTF8 -Force
-        Write-Log "Injected helpdesk link into existing apps index." "SUCCESS"
-    } else {
-        Write-Log "Helpdesk link already present in apps index." "INFO"
+    # BadSQL's index is a list of <div class="app-card"> blocks inside <div class="container">,
+    # followed by <footer>. Insert a card just before the container's closing </div>.
+    $helpdeskCard = "    <div class=`"app-card`">`r`n" +
+                    "        <h3>IT Helpdesk</h3>`r`n" +
+                    "        <p>Submit and track IT support tickets (account lockouts, password resets) from <strong>ITDeskDB</strong>.</p>`r`n" +
+                    "        <p><a href=`"/apps/helpdesk/`">Open IT Helpdesk &rarr;</a></p>`r`n" +
+                    "    </div>`r`n"
+    $insertPoint = [regex]'</div>(\s*)<footer'
+    if (-not $insertPoint.IsMatch($content)) {
+        Write-Log "Could not find the insertion point ('</div>' followed by '<footer') in '$appsIndexPath' - the file does not have the layout BadSQL.ps1 writes. Helpdesk link NOT added." "ERROR"
+        exit 1
     }
+    $content = $insertPoint.Replace($content, ($helpdeskCard + '</div>$1<footer'), 1)
+    try {
+        $content | Out-File -FilePath $appsIndexPath -Encoding UTF8 -Force -ErrorAction Stop
+    } catch {
+        Write-Log "Failed to write '$appsIndexPath': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    Write-Log "Injected helpdesk link into existing apps index." "SUCCESS"
 }
 
 # ==============================================================================

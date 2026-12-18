@@ -33,8 +33,8 @@ function Invoke-AKPrivilegedGroupAudit {
 
     foreach ($groupName in $PrivilegedGroups) {
         try {
-            $group = Get-ADGroup $groupName -Properties Members
-            $members = Get-ADGroupMember $groupName -Recursive -ErrorAction SilentlyContinue
+            $group = Get-ADGroup $groupName -Properties Members -ErrorAction Stop
+            $members = Get-ADGroupMember $groupName -Recursive -ErrorAction Stop
 
             foreach ($member in $members) {
                 $isLegitimate = $LegitimatePrivilegedAccounts -contains $member.SamAccountName
@@ -60,6 +60,7 @@ function Invoke-AKPrivilegedGroupAudit {
                     OUPath               = $ouPath
                     IsLegitimate         = $isLegitimate
                     IsBadderBloodCreated = $isBadderBlood
+                    IsDirectMember       = [bool]($group.Members -contains $member.distinguishedName)
                     Action               = if ($isLegitimate) { "KEEP" } else { "REMOVE" }
                 }
                 $PrivGroupReport.Add($privEntry)
@@ -67,6 +68,7 @@ function Invoke-AKPrivilegedGroupAudit {
                 if (-not $isLegitimate) {
                     $sev = if ($groupName -in $Tier0Groups) { "CRITICAL" } else { "HIGH" }
                     $gi = $GroupRiskExplanations[$groupName]
+                    if (-not $gi) { throw "No `$GroupRiskExplanations entry for privileged group '$groupName' (AK_SharedConfig.ps1)." }
 
                     $contextNote = "User is in '$ouPath' (Dept: $dept). "
                     if ($dept -ne "Admin" -and $dept -notlike "*Tier*") {
@@ -78,23 +80,23 @@ function Invoke-AKPrivilegedGroupAudit {
                     $finding = Write-Finding -Category "Privileged Group Membership" `
                         -Severity $sev `
                         -Finding "User '$($member.SamAccountName)' (Dept: $dept, OU: $ouPath) is a member of '$groupName'" `
-                        -CurrentState "Member of $groupName | Risk: $(if($gi){$gi.Risk}else{'ELEVATED'})" `
+                        -CurrentState "Member of $groupName | Risk: $($gi.Risk)" `
                         -ExpectedState "REMOVE from $groupName" `
-                        -WhyBad $(if($gi){$gi.Why}else{"Elevated privileges regular users should not have."}) `
-                        -AttackScenario $(if($gi){$gi.Attack}else{"Compromising this user inherits all $groupName privileges."}) `
+                        -WhyBad $gi.Why `
+                        -AttackScenario $gi.Attack `
                         -UserContext $contextNote `
-                        -Principle $(if($gi){$gi.Principle}else{"Least Privilege."}) `
+                        -Principle $gi.Principle `
                         -ObjectDN $member.distinguishedName
                     $Findings.Add($finding)
                 }
             }
         }
         catch {
-            Write-Warning "Could not query group: $groupName - $_"
+            throw "Privileged group audit failed for group '$groupName' (Get-ADGroup / Get-ADGroupMember -Recursive): $($_.Exception.Message)"
         }
     }
 
-    $ViolationCount = ($PrivGroupReport | Where-Object { $_.Action -eq "REMOVE" }).Count
+    $ViolationCount = @($PrivGroupReport | Where-Object { $_.Action -eq "REMOVE" }).Count
     Write-Status "Found $ViolationCount privileged group membership violations" "Red"
 
     [PSCustomObject]@{

@@ -19,6 +19,20 @@
     The job will ONLY break if defenders revoke BlackTeam_SQLBot's
     db_datareader/db_datawriter on NailInventoryDB, which violates the RoE.
 
+    There are no fallbacks: if AD, SQL, NailInventoryDB, the BlackTeam_SQLBot login, or
+    sqlcmd.exe is missing, or a task fails its first run, the script logs an ERROR naming
+    what failed and exits 1. The delivery T-SQL re-throws its errors so a failing run shows
+    up as a non-zero LastTaskResult instead of a silent success.
+
+.PARAMETER DomainNB
+    Domain NetBIOS name. Resolved from AD (Get-ADDomain) when blank; if AD cannot be
+    queried the script fails (pass -DomainNB explicitly to avoid the AD lookup).
+
+.PARAMETER SqlcmdPath
+    Full path to sqlcmd.exe used by the scheduled tasks. Defaults to the ODBC 18 client
+    tools location installed alongside SQL Server 2022 Express by BadSQL.ps1. No other
+    location (and not PATH) is searched; if the file is not there, pass -SqlcmdPath.
+
 .NOTES
     Run AFTER:
         - Invoke-BadderBlood.ps1      (AD must exist)
@@ -38,6 +52,7 @@ param(
     [string]$DomainNB       = "",     # Auto-detected from AD if blank
     [int]$DeliveryIntervalMin = 15,   # How often supplier deliveries fire (minutes)
     [int]$ReorderIntervalMin  = 30,   # How often reorder check fires (minutes)
+    [string]$SqlcmdPath = "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\180\Tools\Binn\SQLCMD.EXE",
     [switch]$Force,                   # Re-create tasks even if they already exist
     [switch]$NonInteractive
 )
@@ -79,9 +94,12 @@ if (-not $DomainNB) {
         $DomainNB = (Get-ADDomain).NetBIOSName
         Write-Log "Domain NetBIOS: $DomainNB" "SUCCESS"
     } catch {
-        Write-Log "Could not reach AD to resolve domain name. Use -DomainNB to specify manually." "WARNING"
-        $DomainNB = $env:USERDOMAIN
-        Write-Log "Falling back to environment variable: $DomainNB" "WARNING"
+        Write-Log "Could not resolve the domain NetBIOS name from AD (Import-Module ActiveDirectory / Get-ADDomain): $($_.Exception.Message). Fix AD connectivity or pass -DomainNB explicitly." "ERROR"
+        exit 1
+    }
+    if (-not $DomainNB) {
+        Write-Log "Get-ADDomain returned an empty NetBIOSName. Pass -DomainNB explicitly." "ERROR"
+        exit 1
     }
 }
 
@@ -91,12 +109,15 @@ $SqlBotLogin = "$DomainNB\BlackTeam_SQLBot"
 # 2. SQL HELPER
 # ==============================================================================
 
+# Any SQL failure is fatal: logs ERROR (instance, DB, auth mode, step, SQL message) and exits 1.
 function Invoke-Sql {
     param(
         [string]$Query,
         [string]$Database = "master",
-        [switch]$ReturnReader
+        [switch]$ReturnReader,
+        [string]$StepName = "SQL query"
     )
+    $authMode = if ($SqlSaPassword) { "SQL auth (sa)" } else { "Windows auth (SSPI)" }
     try {
         $conn = New-Object System.Data.SqlClient.SqlConnection
         if ($SqlSaPassword) {
@@ -122,8 +143,8 @@ function Invoke-Sql {
             return $true
         }
     } catch {
-        Write-Log "SQL Error (DB=$Database): $_" "WARNING"
-        return $false
+        Write-Log "SQL step '$StepName' failed on '$SqlInstance' (DB=$Database, $authMode): $($_.Exception.Message)" "ERROR"
+        exit 1
     }
 }
 
@@ -133,62 +154,34 @@ function Invoke-Sql {
 
 Write-Log "Verifying prerequisites..." "STEP"
 
-# Test SQL connectivity
-$pingResult = Invoke-Sql -Query "SELECT 1 AS Ping" -ReturnReader
-if (-not $pingResult) {
-    Write-Log "Cannot connect to SQL instance '$SqlInstance'. Verify the instance is running and credentials are correct." "ERROR"
-    exit 1
-}
+# Test SQL connectivity (Invoke-Sql exits 1 with the SQL error if this fails)
+$null = Invoke-Sql -Query "SELECT 1 AS Ping" -ReturnReader -StepName "connectivity check (is the instance running? are the credentials right?)"
 Write-Log "SQL connectivity confirmed: $SqlInstance" "SUCCESS"
 
-# Verify NailInventoryDB exists
-$dbCheck = Invoke-Sql -Query "SELECT name FROM sys.databases WHERE name = 'NailInventoryDB'" -ReturnReader
-if (-not $dbCheck -or $dbCheck -isnot [System.Data.DataTable] -or $dbCheck.Rows.Count -eq 0) {
-    Write-Log "NailInventoryDB not found or query failed. Attempting direct connection to NailInventoryDB..." "WARNING"
-    $directCheck = Invoke-Sql -Query "SELECT DB_NAME() AS CurrentDB" -Database "NailInventoryDB" -ReturnReader
-    if (-not $directCheck -or $directCheck -isnot [System.Data.DataTable] -or $directCheck.Rows.Count -eq 0) {
-        Write-Log "NailInventoryDB not found. Run BadSQL.ps1 first." "ERROR"
-        exit 1
-    }
-    Write-Log "NailInventoryDB confirmed (via direct connection)." "SUCCESS"
-} else {
-    Write-Log "NailInventoryDB confirmed." "SUCCESS"
-}
-
-# Verify BlackTeam_SQLBot login exists
-$loginCheck = Invoke-Sql -Query "SELECT name FROM sys.server_principals WHERE name = N'$SqlBotLogin'" -ReturnReader
-if ($loginCheck.Rows.Count -eq 0) {
-    Write-Log "WARNING: SQL login '$SqlBotLogin' not found. Run Deploy-BlackTeamAccounts.ps1 first, or the job will fail when it runs." "WARNING"
-} else {
-    Write-Log "BlackTeam_SQLBot login confirmed: $SqlBotLogin" "SUCCESS"
-}
-
-# Find sqlcmd.exe
-Write-Log "Locating sqlcmd.exe..." "STEP"
-$sqlcmdPath = $null
-$sqlcmdCandidates = @(
-    "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\180\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\170\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\130\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\130\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\110\Tools\Binn\SQLCMD.EXE"
-    "C:\Program Files\Microsoft SQL Server\110\Tools\Binn\SQLCMD.EXE"
-)
-foreach ($candidate in $sqlcmdCandidates) {
-    if (Test-Path $candidate) {
-        $sqlcmdPath = $candidate
-        break
-    }
-}
-# Fallback: search PATH
-if (-not $sqlcmdPath) {
-    $sqlcmdPath = (Get-Command sqlcmd.exe -ErrorAction SilentlyContinue).Source
-}
-if (-not $sqlcmdPath) {
-    Write-Log "sqlcmd.exe not found. Cannot create scheduled tasks." "ERROR"
+# Verify NailInventoryDB exists by connecting to it directly - the same way the scheduled
+# tasks will. A missing DB fails here with "Cannot open database" (run BadSQL.ps1 first).
+$dbCheck = Invoke-Sql -Query "SELECT DB_NAME() AS CurrentDB" -Database "NailInventoryDB" -ReturnReader -StepName "open NailInventoryDB (created by BadSQL.ps1)"
+if ($dbCheck.Rows.Count -ne 1 -or $dbCheck.Rows[0].CurrentDB -ne 'NailInventoryDB') {
+    Write-Log "Connected with Database=NailInventoryDB but DB_NAME() did not return 'NailInventoryDB' on '$SqlInstance'. Run BadSQL.ps1 first." "ERROR"
     exit 1
 }
+Write-Log "NailInventoryDB confirmed." "SUCCESS"
+
+# Verify BlackTeam_SQLBot login exists
+$loginCheck = Invoke-Sql -Query "SELECT name FROM sys.server_principals WHERE name = N'$SqlBotLogin'" -ReturnReader -StepName "look up login $SqlBotLogin"
+if ($loginCheck.Rows.Count -eq 0) {
+    Write-Log "SQL login '$SqlBotLogin' not found in sys.server_principals on '$SqlInstance'. It is created by Deploy-BlackTeamAccounts.ps1 (Phase 1, SQL grants step) - run that first." "ERROR"
+    exit 1
+}
+Write-Log "BlackTeam_SQLBot login confirmed: $SqlBotLogin" "SUCCESS"
+
+# Locate sqlcmd.exe - one deterministic location (-SqlcmdPath), no search
+Write-Log "Locating sqlcmd.exe..." "STEP"
+if (-not (Test-Path -LiteralPath $SqlcmdPath -PathType Leaf)) {
+    Write-Log "sqlcmd.exe not found at '$SqlcmdPath' (-SqlcmdPath). That is where the ODBC 18 command line utilities installed with SQL Server 2022 Express (BadSQL.ps1) put it. Install the SQL Server command line utilities or pass -SqlcmdPath <full path to SQLCMD.EXE>. PATH is deliberately not searched." "ERROR"
+    exit 1
+}
+$sqlcmdPath = $SqlcmdPath
 Write-Log "Found sqlcmd.exe: $sqlcmdPath" "SUCCESS"
 
 # ==============================================================================
@@ -199,7 +192,12 @@ Write-Log "Writing T-SQL scripts to C:\Simulator\..." "STEP"
 
 $scriptDir = "C:\Simulator\sql"
 if (-not (Test-Path $scriptDir)) {
-    New-Item -ItemType Directory -Path $scriptDir -Force | Out-Null
+    try {
+        New-Item -ItemType Directory -Path $scriptDir -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Log "Failed to create T-SQL script directory '$scriptDir': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
 }
 
 # --- Supplier Delivery T-SQL ---
@@ -263,23 +261,28 @@ END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION
 
-    BEGIN TRY
-        INSERT INTO PurchaseOrders (SupplierID, OrderDate, TotalUSD, Status, Notes)
-        VALUES (
-            ISNULL(@SupplierID, 1),
-            GETDATE(),
-            0.00,
-            'FAILED',
-            'Delivery simulation error: ' + ISNULL(ERROR_MESSAGE(), 'Unknown error')
-        )
-    END TRY
-    BEGIN CATCH
-    END CATCH
+    -- Record the failure in the data, then RE-THROW so sqlcmd -b exits non-zero and the
+    -- scheduled task's LastTaskResult shows the failure (no silent success).
+    -- If this INSERT itself fails, that error propagates instead.
+    INSERT INTO PurchaseOrders (SupplierID, OrderDate, TotalUSD, Status, Notes)
+    VALUES (
+        @SupplierID,
+        GETDATE(),
+        0.00,
+        'FAILED',
+        'Delivery simulation error: ' + ERROR_MESSAGE()
+    );
+    THROW;
 END CATCH
 "@
 
 $deliveryScriptPath = "$scriptDir\SupplierDelivery.sql"
-Set-Content -Path $deliveryScriptPath -Value $deliverySQL -Encoding UTF8
+try {
+    Set-Content -Path $deliveryScriptPath -Value $deliverySQL -Encoding UTF8 -ErrorAction Stop
+} catch {
+    Write-Log "Failed to write '$deliveryScriptPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 Write-Log "Written: $deliveryScriptPath" "SUCCESS"
 
 # --- Reorder Check T-SQL ---
@@ -332,7 +335,12 @@ WHERE NOT EXISTS (
 "@
 
 $reorderScriptPath = "$scriptDir\ReorderCheck.sql"
-Set-Content -Path $reorderScriptPath -Value $reorderSQL -Encoding UTF8
+try {
+    Set-Content -Path $reorderScriptPath -Value $reorderSQL -Encoding UTF8 -ErrorAction Stop
+} catch {
+    Write-Log "Failed to write '$reorderScriptPath': $($_.Exception.Message)" "ERROR"
+    exit 1
+}
 Write-Log "Written: $reorderScriptPath" "SUCCESS"
 
 # ==============================================================================
@@ -344,15 +352,39 @@ Write-Log "Creating Windows Scheduled Tasks..." "STEP"
 $deliveryTaskName = "SBF - Supplier Delivery Simulation"
 $reorderTaskName  = "SBF - Inventory Reorder Check"
 
+# Explicit existence test: returns the task or $null when it is not registered, but lets a
+# real Task Scheduler error (service down, access denied) fail the script.
+function Get-TaskIfExists {
+    param([string]$Name)
+    try {
+        $all = @(Get-ScheduledTask -ErrorAction Stop)
+    } catch {
+        Write-Log "Failed to enumerate scheduled tasks (Get-ScheduledTask) while looking for '$Name': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    return ($all | Where-Object { $_.TaskName -eq $Name -and $_.TaskPath -eq '\' } | Select-Object -First 1)
+}
+
 # Remove existing tasks if -Force
 if ($Force) {
     Write-Log "-Force specified: removing existing tasks if present..." "WARNING"
-    Unregister-ScheduledTask -TaskName $deliveryTaskName -Confirm:$false -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $reorderTaskName -Confirm:$false -ErrorAction SilentlyContinue
+    foreach ($tn in @($deliveryTaskName, $reorderTaskName)) {
+        if (Get-TaskIfExists -Name $tn) {
+            try {
+                Unregister-ScheduledTask -TaskName $tn -Confirm:$false -ErrorAction Stop
+                Write-Log "Removed existing task '$tn'." "INFO"
+            } catch {
+                Write-Log "Failed to unregister existing task '$tn' (-Force): $($_.Exception.Message)" "ERROR"
+                exit 1
+            }
+        } else {
+            Write-Log "Task '$tn' not present - nothing to remove." "INFO"
+        }
+    }
 }
 
 # --- Supplier Delivery Task ---
-$existingDelivery = Get-ScheduledTask -TaskName $deliveryTaskName -ErrorAction SilentlyContinue
+$existingDelivery = Get-TaskIfExists -Name $deliveryTaskName
 if ($existingDelivery) {
     Write-Log "Task '$deliveryTaskName' already exists (use -Force to recreate)." "WARNING"
 } else {
@@ -371,19 +403,24 @@ if ($existingDelivery) {
         -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
         -MultipleInstances IgnoreNew
 
-    Register-ScheduledTask `
-        -TaskName $deliveryTaskName `
-        -Description "Simulates supplier deliveries to NailInventoryDB every $DeliveryIntervalMin minutes. Owner: BlackTeam_SQLBot. DO NOT DISABLE (RoE)." `
-        -Action $deliveryAction `
-        -Trigger $deliveryTrigger `
-        -Principal $deliveryPrincipal `
-        -Settings $deliverySettings | Out-Null
+    try {
+        Register-ScheduledTask `
+            -TaskName $deliveryTaskName `
+            -Description "Simulates supplier deliveries to NailInventoryDB every $DeliveryIntervalMin minutes. Owner: BlackTeam_SQLBot. DO NOT DISABLE (RoE)." `
+            -Action $deliveryAction `
+            -Trigger $deliveryTrigger `
+            -Principal $deliveryPrincipal `
+            -Settings $deliverySettings -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Log "Failed to register scheduled task '$deliveryTaskName': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
 
     Write-Log "Created scheduled task: '$deliveryTaskName' (every $DeliveryIntervalMin min)" "SUCCESS"
 }
 
 # --- Reorder Check Task ---
-$existingReorder = Get-ScheduledTask -TaskName $reorderTaskName -ErrorAction SilentlyContinue
+$existingReorder = Get-TaskIfExists -Name $reorderTaskName
 if ($existingReorder) {
     Write-Log "Task '$reorderTaskName' already exists (use -Force to recreate)." "WARNING"
 } else {
@@ -402,13 +439,18 @@ if ($existingReorder) {
         -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) `
         -MultipleInstances IgnoreNew
 
-    Register-ScheduledTask `
-        -TaskName $reorderTaskName `
-        -Description "Checks inventory levels and raises reorder alerts every $ReorderIntervalMin minutes. DO NOT DISABLE (RoE)." `
-        -Action $reorderAction `
-        -Trigger $reorderTrigger `
-        -Principal $reorderPrincipal `
-        -Settings $reorderSettings | Out-Null
+    try {
+        Register-ScheduledTask `
+            -TaskName $reorderTaskName `
+            -Description "Checks inventory levels and raises reorder alerts every $ReorderIntervalMin minutes. DO NOT DISABLE (RoE)." `
+            -Action $reorderAction `
+            -Trigger $reorderTrigger `
+            -Principal $reorderPrincipal `
+            -Settings $reorderSettings -ErrorAction Stop | Out-Null
+    } catch {
+        Write-Log "Failed to register scheduled task '$reorderTaskName': $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
 
     Write-Log "Created scheduled task: '$reorderTaskName' (every $ReorderIntervalMin min)" "SUCCESS"
 }
@@ -423,14 +465,16 @@ try {
     Start-ScheduledTask -TaskName $deliveryTaskName -ErrorAction Stop
     Write-Log "Supplier delivery task started (initial run)." "SUCCESS"
 } catch {
-    Write-Log "Could not start delivery task: $_" "WARNING"
+    Write-Log "Failed to start scheduled task '$deliveryTaskName' for its initial run: $($_.Exception.Message)" "ERROR"
+    exit 1
 }
 
 try {
     Start-ScheduledTask -TaskName $reorderTaskName -ErrorAction Stop
     Write-Log "Reorder check task started (initial run)." "SUCCESS"
 } catch {
-    Write-Log "Could not start reorder task: $_" "WARNING"
+    Write-Log "Failed to start scheduled task '$reorderTaskName' for its initial run: $($_.Exception.Message)" "ERROR"
+    exit 1
 }
 
 # Brief pause then verify execution
@@ -444,9 +488,14 @@ Write-Log "Verifying scheduled tasks..." "STEP"
 
 $taskFailed = $false
 foreach ($taskName in @($deliveryTaskName, $reorderTaskName)) {
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+    $task = Get-TaskIfExists -Name $taskName
     if ($task) {
-        $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
+        try {
+            $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop
+        } catch {
+            Write-Log "  Failed to read run status of task '$taskName' (Get-ScheduledTaskInfo): $($_.Exception.Message)" "ERROR"
+            exit 1
+        }
         $lastRun = if ($taskInfo.LastRunTime -gt [DateTime]::MinValue) { $taskInfo.LastRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "Never" }
         $lastResult = $taskInfo.LastTaskResult
         # 0 = success, 267009 (0x41301) = still running
@@ -457,16 +506,15 @@ foreach ($taskName in @($deliveryTaskName, $reorderTaskName)) {
             Write-Log "  Task: '$taskName' | State: $($task.State) | LastRun: $lastRun | Result: $lastResult" "SUCCESS"
         }
     } else {
-        Write-Log "  Task '$taskName' not found!" "WARNING"
+        Write-Log "  Task '$taskName' is not registered (expected at Task Scheduler root '\') even though this script just created or confirmed it." "ERROR"
+        $taskFailed = $true
     }
 }
 
 # Verify data is flowing
 Start-Sleep -Seconds 3
-$poCount = Invoke-Sql -Query "SELECT COUNT(*) AS n FROM PurchaseOrders WHERE Status = 'DELIVERED'" -Database "NailInventoryDB" -ReturnReader
-if ($poCount -and $poCount.Rows.Count -gt 0) {
-    Write-Log "  PurchaseOrders (DELIVERED): $($poCount.Rows[0].n) rows" "SUCCESS"
-}
+$poCount = Invoke-Sql -Query "SELECT COUNT(*) AS n FROM PurchaseOrders WHERE Status = 'DELIVERED'" -Database "NailInventoryDB" -ReturnReader -StepName "count DELIVERED PurchaseOrders"
+Write-Log "  PurchaseOrders (DELIVERED): $($poCount.Rows[0].n) rows" "SUCCESS"
 if ($taskFailed) {
     Write-Log "Phase 2 scheduled tasks are failing; supplier deliveries will not flow." "ERROR"
     exit 1

@@ -29,16 +29,19 @@ function Invoke-AKRBCDAudit {
             } elseif ($rbcdRaw -is [byte[]]) {
                 $rbcdSD = New-Object Security.AccessControl.RawSecurityDescriptor($rbcdRaw, 0)
             } else {
-                try { $rbcdSD = New-Object Security.AccessControl.RawSecurityDescriptor($rbcdRaw.ToString()) } catch {}
+                throw "RBCD audit: computer '$($comp.Name)' has msDS-AllowedToActOnBehalfOfOtherIdentity of unexpected type [$($rbcdRaw.GetType().FullName)] - cannot parse it as a security descriptor."
             }
-            if (-not $rbcdSD) { continue }
             foreach ($ace in $rbcdSD.DiscretionaryAcl) {
                 $principalSID = $ace.SecurityIdentifier.ToString()
                 $principalName = $principalSID
+                # No matching object (orphaned SID) leaves the SID as the name -
+                # that is a real result. A failed query is fatal.
                 try {
                     $adObj = Get-ADObject -Filter { objectSid -eq $principalSID } -Properties SamAccountName -ErrorAction Stop
-                    if ($adObj) { $principalName = $adObj.SamAccountName }
-                } catch {}
+                } catch {
+                    throw "RBCD audit: lookup of SID $principalSID (on computer '$($comp.Name)') failed: $($_.Exception.Message)"
+                }
+                if ($adObj) { $principalName = $adObj.SamAccountName }
 
                 $ri = $NewAttackVectorExplanations["RBCD"]
                 $Findings.Add((Write-Finding -Category "Resource-Based Constrained Delegation" `

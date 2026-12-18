@@ -144,7 +144,8 @@ function Get-BBTenureYears {
         4       { $lo = 6;  $hi = 20 }
         5       { $lo = 4;  $hi = 18 }
         7       { $lo = 3;  $hi = 15 }
-        default { $lo = 0;  $hi = 20 }
+        8       { $lo = 0;  $hi = 20 }
+        default { throw "Get-BBTenureYears: no tenure band for level '$Level'. Valid levels are 1-5, 7 and 8 (see the Level column of BadderBlood\AD_Data\jobtitles.csv)." }
     }
     if ($hi -gt $maxPossible) { $hi = $maxPossible }
     if ($lo -gt $hi)          { $lo = [math]::Max(0, $hi - 2) }
@@ -180,13 +181,22 @@ function Get-BBLevelComp {
         7 = @{ Min =  62000; Max =  92000; BonusMin =  3; BonusMax =  9 }
         8 = @{ Min =  38000; Max =  71000; BonusMin =  0; BonusMax =  6 }
     }
-    if ($bands.ContainsKey($Level)) { return $bands[$Level] }
-    return $bands[8]
+    if (-not $bands.ContainsKey($Level)) {
+        throw "Get-BBLevelComp: no salary band for level '$Level'. Valid levels are 1-5, 7 and 8 (see the Level column of BadderBlood\AD_Data\jobtitles.csv)."
+    }
+    return $bands[$Level]
 }
 
 function Get-BBPick { param([array]$Pool) return $Pool[(Get-Random -Minimum 0 -Maximum $Pool.Count)] }
 
-function Get-BBDateString { param($D) if ($D -is [datetime]) { return $D.ToString('yyyy-MM-dd') } return '' }
+function Get-BBDateString {
+    param($D)
+    if ($D -isnot [datetime]) {
+        $typeName = if ($null -eq $D) { 'null' } else { $D.GetType().FullName }
+        throw "Get-BBDateString: expected a [datetime], got $typeName ('$D')."
+    }
+    return $D.ToString('yyyy-MM-dd')
+}
 
 $script:BBTrades = @('Welding Technology','Industrial Maintenance','Machine Tool Technology',
                      'HVAC', 'Industrial Electrical', 'Millwright', 'Diesel Mechanics')
@@ -246,8 +256,23 @@ function New-EmployeePersona {
         [datetime]$AsOf = (Get-Date)
     )
 
+    # Every field below is copied straight into the master record that AD,
+    # BadFS, BadSQL and BadIIS all read. A missing one is a bug in the caller
+    # (New-EmployeeMasterSet in CreateUsers.ps1), not something to paper over.
+    if ($null -eq $Core) { throw "New-EmployeePersona: -Core was not supplied." }
+    $required = @('SamAccountName','EmployeeID','FirstName','LastName','DisplayName','UserPrincipalName',
+                  'WorkEmail','DeptCode','Department','Title','Level','Office','OfficeCity','WorkPhone',
+                  'TargetOU','EmployeeType')
+    $missing = @($required | Where-Object { -not $Core.ContainsKey($_) -or [string]::IsNullOrWhiteSpace([string]$Core[$_]) })
+    if ($missing.Count -gt 0) {
+        throw "New-EmployeePersona: Core hashtable for SamAccountName '$($Core.SamAccountName)' is missing or has empty value(s) for: $($missing -join ', '). Check New-EmployeeMasterSet in BadderBlood\AD_Users_Create\CreateUsers.ps1 and the department/title/office CSVs in BadderBlood\AD_Data."
+    }
+    if (-not $script:BBTownsByPlant.ContainsKey([string]$Core.OfficeCity)) {
+        throw "New-EmployeePersona: OfficeCity '$($Core.OfficeCity)' for '$($Core.SamAccountName)' (Office '$($Core.Office)') is not a known plant city. Known: $($script:BBTownsByPlant.Keys -join ', '). Check the City column of BadderBlood\AD_Data\offices.csv."
+    }
+
     $level    = [int]$Core.Level
-    $hire     = Get-BBHireDate -Level $level -AsOf $AsOf
+    $hire    = Get-BBHireDate -Level $level -AsOf $AsOf
     $tenure   = [math]::Round((($AsOf - $hire).TotalDays / 365.25), 1)
     $comp     = Get-BBLevelComp -Level $level
     $salary   = Get-Random -Minimum $comp.Min -Maximum ($comp.Max + 1)
@@ -265,15 +290,19 @@ function New-EmployeePersona {
     $deps     = if ($marital -eq 'Married') { Get-Random -Minimum 0 -Maximum 5 } else { Get-Random -Minimum 0 -Maximum 3 }
 
     # Which plant they work at drives where they live and how far they drive.
-    $plantCity = if ($Core.OfficeCity -eq 'Chicago') { 'Chicago' } else { 'Springfield' }
+    # OfficeCity is validated above to be one of the $script:BBTownsByPlant keys.
+    $plantCity = [string]$Core.OfficeCity
     $plantName = if ($plantCity -eq 'Chicago') { 'Plant 2 - Chicago' } else { 'Plant 1 - Springfield' }
-    $townPool  = if ($script:BBTownsByPlant.ContainsKey($plantCity)) { $script:BBTownsByPlant[$plantCity] } else { @($plantCity) }
+    $townPool  = $script:BBTownsByPlant[$plantCity]
     $homeTown  = Get-BBPick $townPool
     $commute   = if ($homeTown -eq $plantCity) { Get-Random -Minimum 1 -Maximum 16 } else { Get-Random -Minimum 12 -Maximum 55 }
 
     $lateLife = [int]([math]::Round($tenure * (Get-Random -Minimum 0 -Maximum 7)))
     $vehMake  = Get-BBPick $script:BBVehicleMake
-    $vehModel = if ($script:BBVehicleModel.ContainsKey($vehMake)) { $script:BBVehicleModel[$vehMake] } else { 'Unknown' }
+    if (-not $script:BBVehicleModel.ContainsKey($vehMake)) {
+        throw "New-EmployeePersona: vehicle make '$vehMake' in `$script:BBVehicleMake has no entry in `$script:BBVehicleModel (EmployeePersona.ps1)."
+    }
+    $vehModel = $script:BBVehicleModel[$vehMake]
 
     # A GED or a high school diploma has no major, and a trade certificate is
     # in a trade rather than in Business Administration.
