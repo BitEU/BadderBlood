@@ -303,10 +303,29 @@ if (-not (Test-Path $SimulatorPath)) {
     Write-Log "Created directory: $SimulatorPath" "SUCCESS"
 }
 
+# Where the runtime simulators send traffic. They run on a separate workgroup VM with no
+# domain DNS suffix, so they read hosts from here instead of discovering them. In the
+# reference lab every service lives on this DC; edit the block if you split services out.
+$dcFqdn = "$env:COMPUTERNAME.$($Domain.DNSRoot)".ToLower()
+$dcIp   = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+           Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+           Select-Object -First 1).IPAddress
+$sqlInstanceName = if ($SqlInstance -like '*\*') { $SqlInstance.Split('\')[1] } else { '' }
+Write-Log "Simulator hosts: $dcFqdn ($dcIp)" "INFO"
+
 $credJson = @"
 {
   "_comment": "Simulator credential store. Update passwords here within 5 minutes of any AD rotation.",
   "_roe": "These accounts are off-limits per the Rules of Engagement. Do not disable, delete, or change passwords without updating this file.",
+  "hosts": {
+    "_comment": "Read by the runtime simulators. FQDN is tried first, IP if the FQDN does not resolve. -DCHostname/-IisHost/-SmtpHost/-CorpShareHost override.",
+    "domain": "$($Domain.DNSRoot)",
+    "dc":   { "fqdn": "$dcFqdn", "ip": "$dcIp" },
+    "iis":  { "fqdn": "$dcFqdn", "ip": "$dcIp" },
+    "sql":  { "fqdn": "$dcFqdn", "ip": "$dcIp", "instance": "$sqlInstanceName" },
+    "smb":  { "fqdn": "$dcFqdn", "ip": "$dcIp", "share": "CorpData" },
+    "smtp": { "fqdn": "$dcFqdn", "ip": "$dcIp" }
+  },
   "scorebot": {
     "username": "BlackTeam_Scorebot",
     "domain": "$DomainNB",

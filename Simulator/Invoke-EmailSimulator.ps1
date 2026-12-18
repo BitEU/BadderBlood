@@ -416,10 +416,20 @@ function Import-CredentialFile {
         }
         $creds = Get-Content $CredentialFile -Raw -Encoding UTF8 | ConvertFrom-Json
 
-        if ($creds.smtp) {
-            if (-not $SmtpHost -and $creds.smtp.smtpHost) {
-                $Script:ResolvedHost = $creds.smtp.smtpHost
+        # SMTP host: -SmtpHost, then the "hosts" block from Phase 1 (FQDN if it resolves,
+        # else IP), then smtp.smtpHost from Phase 6 (a short name that a workgroup VM
+        # usually can't resolve).
+        if (-not $SmtpHost) {
+            $fromHosts = $null
+            $h = $creds.hosts.smtp
+            if ($h) {
+                if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); $fromHosts = $h.fqdn } catch {} }
+                if (-not $fromHosts) { $fromHosts = $h.ip }
             }
+            if ($fromHosts) { $Script:ResolvedHost = $fromHosts }
+            elseif ($creds.smtp.smtpHost) { $Script:ResolvedHost = $creds.smtp.smtpHost }
+        }
+        if ($creds.smtp) {
             if ($creds.smtp.mailDomain) {
                 $Script:MailDomain = $creds.smtp.mailDomain
             }

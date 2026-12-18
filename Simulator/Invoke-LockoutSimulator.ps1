@@ -103,30 +103,37 @@ function Get-SimCredential {
     }
 }
 
+# Host for a role from the credentials.json "hosts" block (written by Phase 1).
+# FQDN if it resolves from this machine, otherwise the IP.
+function Get-SimHost {
+    param([string]$Role)
+    try { $h = (Get-Content $CredentialFile -Raw | ConvertFrom-Json).hosts.$Role } catch { return $null }
+    if (-not $h) { return $null }
+    if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); return $h.fqdn } catch {} }
+    return $h.ip
+}
+
 # ==============================================================================
 # RESOLVE DC HOSTNAME
 # ==============================================================================
 
-if (-not $DCHostname) {
+if (-not $DCHostname) { $DCHostname = Get-SimHost -Role "dc" }
+if (-not $DCHostname -and $env:USERDNSDOMAIN) {
+    # Fallback for a domain-joined machine: SRV lookup
     try {
-        # On a non-domain-joined machine, resolve the DC by querying for SRV records
-        $srvRecord = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
-                     Select-Object -First 1
-        $DCHostname = $srvRecord.NameTarget
-        Write-Log "Resolved DC via SRV: $DCHostname" "SUCCESS"
-    } catch {
-        # Try environment variables
-        if ($env:LOGONSERVER) {
-            $DCHostname = ($env:LOGONSERVER -replace '\\\\','') + ".$env:USERDNSDOMAIN"
-        } else {
-            Write-Log "Cannot auto-detect DC hostname. Use -DCHostname parameter." "ERROR"
-            exit 1
-        }
-    }
+        $DCHostname = (Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
+                       Select-Object -First 1).NameTarget
+    } catch {}
+}
+if (-not $DCHostname) {
+    Write-Log "Cannot determine the DC. Re-run Phase 1 so credentials.json has a 'hosts' block, or pass -DCHostname." "ERROR"
+    exit 1
 }
 
 if (-not $HelpdeskUrl) {
-    $HelpdeskUrl = "http://$DCHostname/apps/helpdesk/api/submit.aspx"
+    $iisHost = Get-SimHost -Role "iis"
+    if (-not $iisHost) { $iisHost = $DCHostname }
+    $HelpdeskUrl = "http://$iisHost/apps/helpdesk/api/submit.aspx"
 }
 
 Write-Log "DC: $DCHostname" "INFO"
@@ -312,14 +319,18 @@ function Submit-HelpdeskTicket {
         source      = "Automated Monitoring"
     } | ConvertTo-Json -Compress
 
+    # A workgroup simulator VM has no domain identity of its own, so authenticate to the
+    # Windows-auth helpdesk API as the scorebot account. -UseBasicParsing: PS 5.1 otherwise
+    # needs the IE engine, which isn't there on Server Core or under SYSTEM.
+    $auth = if ($scorebotCred) { @{ Credential = $scorebotCred } } else { @{ UseDefaultCredentials = $true } }
     try {
         $response = Invoke-WebRequest -Uri $HelpdeskUrl `
             -Method POST `
             -Body $body `
             -ContentType "application/json" `
-            -UseDefaultCredentials `
+            -UseBasicParsing `
             -TimeoutSec 15 `
-            -ErrorAction Stop
+            -ErrorAction Stop @auth
 
         if ($response.StatusCode -eq 200) {
             $json = $response.Content | ConvertFrom-Json

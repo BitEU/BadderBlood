@@ -158,7 +158,16 @@ function Resolve-IisHost {
     #>
     param([hashtable]$Cred)
 
-    # Use the domain name as a first guess (DC is often the domain FQDN root)
+    # credentials.json "hosts" block (written by Phase 1): FQDN if it resolves, else IP
+    try {
+        $h = (Get-Content $CredentialFile -Raw | ConvertFrom-Json).hosts.iis
+        if ($h) {
+            if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); return $h.fqdn } catch {} }
+            if ($h.ip) { return $h.ip }
+        }
+    } catch {}
+
+    # Legacy guess from the domain field (only works if it holds a DNS name, not NetBIOS)
     if ($Cred -and $Cred.Domain) {
         Write-Log "Auto-resolving IIS host from domain field: $($Cred.Domain)" "INFO"
         # Try to find a DC via SRV record in the domain
@@ -181,7 +190,7 @@ function Resolve-IisHost {
         } catch {}
     }
 
-    Write-Log "Cannot auto-resolve IIS host. Provide -IisHost parameter." "ERROR"
+    Write-Log "Cannot resolve the IIS host. Re-run Phase 1 so credentials.json has a 'hosts' block, or pass -IisHost." "ERROR"
     return $null
 }
 
@@ -285,22 +294,24 @@ while ($true) {
             $cred          = $newCred
             $lastCredLoad  = [datetime]::Now
             Write-Log "Credentials loaded: $($cred.Domain)\$($cred.Username)" "SUCCESS"
-
-            # Resolve IIS host if not yet known
-            if (-not $resolvedHost) {
-                $resolvedHost = Resolve-IisHost -Cred $cred
-                if (-not $resolvedHost) {
-                    Write-Log "IIS host unknown - sleeping 60 s before retry." "WARNING"
-                    Start-Sleep -Seconds 60
-                    continue
-                }
-                Write-Log "IIS host resolved: $resolvedHost" "SUCCESS"
-            }
         } else {
             Write-Log "Credential load failed - sleeping 30 s before retry." "WARNING"
             Start-Sleep -Seconds 30
             continue
         }
+    }
+
+    # Resolve the IIS host on every pass until known. (This used to live inside the
+    # credential refresh above, so after one failure it was skipped for 5 minutes and
+    # orders went to a hostless URL.)
+    if (-not $resolvedHost) {
+        $resolvedHost = Resolve-IisHost -Cred $cred
+        if (-not $resolvedHost) {
+            Write-Log "IIS host unknown - sleeping 60 s before retry." "WARNING"
+            Start-Sleep -Seconds 60
+            continue
+        }
+        Write-Log "IIS host resolved: $resolvedHost" "SUCCESS"
     }
 
     # Build endpoint URL (re-evaluated each wave in case port/host changed via param reload)

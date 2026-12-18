@@ -9,7 +9,7 @@
     1.  Verifies hMailServer is installed (COM object check); aborts with instructions if not.
     2.  Connects to the hMailServer COM API and authenticates.
     3.  Creates the mail domain matching the AD DNS root (e.g. springfield.local).
-    4.  Provisions up to $MaxMailboxes hMailServer accounts for enabled AD users.
+    4.  Provisions hMailServer accounts for enabled AD users (all of them unless -MaxMailboxes caps it).
     5.  Configures SMTP relay from 127.0.0.1 and $LabSubnet.
     6.  Verifies SMTP is listening on port 25.
     7.  Creates the BlackTeam_MailBot relay account in hMailServer.
@@ -37,7 +37,8 @@
     Default: 192.168.0.0/16
 
 .PARAMETER MaxMailboxes
-    Cap on provisioned user mailboxes. Default: 500.
+    Optional cap on provisioned user mailboxes. Default: 0 = every enabled user, which is
+    what the email simulator expects (it mails anyone in all_user_passwords.csv).
 
 .PARAMETER SkipMailboxProvisioning
     Skip bulk AD user mailbox creation (re-run without reprovisioning mailboxes).
@@ -66,7 +67,7 @@ param(
     [string]$SimulatorPath                = "C:\Simulator",
     [string]$LabSubnet                    = "192.168.0.0/16",
     [string]$MailDomain                   = "",
-    [int]$MaxMailboxes                    = 500,
+    [int]$MaxMailboxes                    = 0,
     [switch]$SkipMailboxProvisioning,
     [switch]$NonInteractive
 )
@@ -266,10 +267,10 @@ if ($SkipMailboxProvisioning) {
         $adUsers = Get-ADUser -Filter { Enabled -eq $true } `
                               -Properties EmailAddress, GivenName, Surname, Department `
                               -ErrorAction Stop |
-                  Sort-Object SamAccountName |
-                  Select-Object -First $MaxMailboxes
+                  Sort-Object SamAccountName
+        if ($MaxMailboxes -gt 0) { $adUsers = $adUsers | Select-Object -First $MaxMailboxes }
 
-        Write-Log "Found $($adUsers.Count) enabled AD users (capped at $MaxMailboxes)." "INFO"
+        Write-Log "Found $(@($adUsers).Count) enabled AD users$(if ($MaxMailboxes -gt 0) { " (capped at $MaxMailboxes)" })." "INFO"
     } catch {
         Write-Log "Failed to query AD users: $_" "ERROR"
         exit 1

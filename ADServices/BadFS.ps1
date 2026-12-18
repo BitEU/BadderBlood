@@ -1344,23 +1344,23 @@ $($participants -join "`n")
 ------------------------------------------------------------------------------
 1. WHAT WENT WELL
 ------------------------------------------------------------------------------
-✓ $($WentWell | Get-Random)
-✓ $($WentWell | Get-Random)
-✓ $(Get-CorporateIpsum -Sentences 1 -JargonPool $jargonList)
++ $($WentWell | Get-Random)
++ $($WentWell | Get-Random)
++ $(Get-CorporateIpsum -Sentences 1 -JargonPool $jargonList)
 
 ------------------------------------------------------------------------------
 2. WHAT NEEDS IMPROVEMENT
 ------------------------------------------------------------------------------
-✗ $($NeedsImprovement | Get-Random)
-✗ $($NeedsImprovement | Get-Random)
-✗ The team expressed concerns about $(($jargonList | Get-Random)) impacting delivery timelines.
+- $($NeedsImprovement | Get-Random)
+- $($NeedsImprovement | Get-Random)
+- The team expressed concerns about $(($jargonList | Get-Random)) impacting delivery timelines.
 
 ------------------------------------------------------------------------------
 3. ACTION ITEMS FOR NEXT SPRINT
 ------------------------------------------------------------------------------
-→ $($ActionItems | Get-Random) [Owner: $(if ($TeamMembers.Count -gt 1) { $TeamMembers[1] } else { (Get-FakeUser).Name })]
-→ $($ActionItems | Get-Random) [Owner: $(if ($TeamMembers.Count -gt 2) { $TeamMembers[2] } else { (Get-FakeUser).Name })]
-→ Review and prioritize technical debt during next grooming session. [Owner: Tech Lead]
+-> $($ActionItems | Get-Random) [Owner: $(if ($TeamMembers.Count -gt 1) { $TeamMembers[1] } else { (Get-FakeUser).Name })]
+-> $($ActionItems | Get-Random) [Owner: $(if ($TeamMembers.Count -gt 2) { $TeamMembers[2] } else { (Get-FakeUser).Name })]
+-> Review and prioritize technical debt during next grooming session. [Owner: Tech Lead]
 
 ------------------------------------------------------------------------------
 4. SPRINT METRICS
@@ -1586,25 +1586,25 @@ Key Objectives:
 We will adopt a $($Patterns | Get-Random) approach to ensure $(($jargonList | Get-Random)).
 
 High-Level Components:
-┌─────────────────────────────────────────────────────────────────┐
-│ Load Balancer (NGINX / Windows NLB)                             │
-└──────────────────┬──────────────────────────────────────────────┘
-                   │
-        ┌──────────┴──────────┐
-        │                     │
-  ┌─────▼─────┐         ┌─────▼─────┐
-  │  API       │         │  Web      │
-  │  Gateway   │         │  Frontend │
-  └─────┬──────┘         └───────────┘
-        │
-  ┌─────▼────────────────────┐
-  │  Core Business Logic     │
-  └─────┬────────────────────┘
-        │
-  ┌─────▼─────┐    ┌──────────┐    ┌─────────────┐
-  │ Database  │    │ Cache    │    │ Message     │
-  │ Cluster   │    │ (Redis)  │    │ Queue       │
-  └───────────┘    └──────────┘    └─────────────┘
++-----------------------------------------------------------------+
+| Load Balancer (NGINX / Windows NLB)                             |
++------------------+----------------------------------------------+
+                   |
+        +----------+----------+
+        |                     |
+  +-----v-----+         +-----v-----+
+  |  API       |         |  Web      |
+  |  Gateway   |         |  Frontend |
+  +-----+------+         +-----------+
+        |
+  +-----v--------------------+
+  |  Core Business Logic     |
+  +-----+--------------------+
+        |
+  +-----v-----+    +----------+    +-------------+
+  | Database  |    | Cache    |    | Message     |
+  | Cluster   |    | (Redis)  |    | Queue       |
+  +-----------+    +----------+    +-------------+
 
 ==============================================================================
 3. DATA ARCHITECTURE
@@ -1664,8 +1664,8 @@ Performance Targets:
 7. DEPLOYMENT STRATEGY
 ==============================================================================
 CI/CD Pipeline:
-  GitHub → Jenkins/GitLab CI → Docker Build → Push to ECR → 
-  Deploy to Kubernetes (EKS) → Automated Smoke Tests → Gradual Rollout
+  GitHub -> Jenkins/GitLab CI -> Docker Build -> Push to ECR -> 
+  Deploy to Kubernetes (EKS) -> Automated Smoke Tests -> Gradual Rollout
 
 Deployment Model: Blue-Green deployment with automated rollback on failure
 
@@ -1729,15 +1729,15 @@ Deployment Lead: $(Get-FakeUser | ForEach-Object { $_.Name })
 ==============================================================================
 PRE-DEPLOYMENT CHECKLIST
 ==============================================================================
-[✓] Code freeze initiated 48 hours before deployment
-[✓] All automated tests passing (unit, integration, E2E)
-[✓] Security scan completed (no critical vulnerabilities)
-[✓] Database migration scripts reviewed and tested in staging
-[✓] Rollback plan documented and tested
-[✓] Stakeholder notification sent (Slack #deployments channel)
-[✓] On-call engineer confirmed availability
-[✓] Feature flags configured for gradual rollout
-[✓] Backup of production database completed
+[+] Code freeze initiated 48 hours before deployment
+[+] All automated tests passing (unit, integration, E2E)
+[+] Security scan completed (no critical vulnerabilities)
+[+] Database migration scripts reviewed and tested in staging
+[+] Rollback plan documented and tested
+[+] Stakeholder notification sent (Slack #deployments channel)
+[+] On-call engineer confirmed availability
+[+] Feature flags configured for gradual rollout
+[+] Backup of production database completed
 [ ] Final go/no-go decision from Engineering Manager
 
 ==============================================================================
@@ -1764,7 +1764,7 @@ STEP 2: PRODUCTION DEPLOYMENT (T=0)
 2.2. Run database migrations
      Command: flyway migrate -url=jdbc:postgresql://prod-db.corp.local/appdb
      Expected Duration: 5-15 minutes
-     ⚠ Migration is reversible via: flyway undo
+     WARNING: Migration is reversible via: flyway undo
      
 2.3. Deploy application (Blue-Green strategy)
      2.3.1. Deploy to Green environment (inactive)
@@ -1966,14 +1966,14 @@ ACTION ITEMS (Preventive Measures)
 LESSONS LEARNED
 ==============================================================================
 What Went Well:
-✓ Detection was fast (3 minutes from first symptom to alert)
-✓ War room convened quickly with clear communication
-✓ Rollback procedure was well-documented and executed successfully
++ Detection was fast (3 minutes from first symptom to alert)
++ War room convened quickly with clear communication
++ Rollback procedure was well-documented and executed successfully
 
 What Went Poorly:
-✗ Load testing duration was insufficient to catch memory leak
-✗ $(Get-CorporateIpsum -Sentences 1 -JargonPool $jargonList)
-✗ Post-deployment monitoring was passive; should have been proactive
+- Load testing duration was insufficient to catch memory leak
+- $(Get-CorporateIpsum -Sentences 1 -JargonPool $jargonList)
+- Post-deployment monitoring was passive; should have been proactive
 
 Where We Got Lucky:
 ~ Incident occurred during low-traffic period (2 PM, not peak hours)
@@ -2032,9 +2032,9 @@ Exceeding limit returns 429 status code with Retry-After header.
 ENDPOINTS
 ==============================================================================
 
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 $($Methods | Get-Random) /users
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 Description: Retrieve list of users with pagination support
 
 Query Parameters:
@@ -2072,9 +2072,9 @@ Error Responses:
   - $($StatusCodes | Get-Random)
   - $($StatusCodes | Get-Random)
 
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 $($Methods | Get-Random) /users/{userId}
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 Description: Retrieve specific user by ID
 
 Path Parameters:
@@ -2092,9 +2092,9 @@ Response (200 OK):
     "lastLogin": "$(Get-RandomDate -DaysBack 1)T09:15:00Z"
   }
 
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 POST /users
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 Description: Create a new user
 
 Request Body:
@@ -2122,9 +2122,9 @@ Response (201 Created):
     "createdAt": "$(Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")"
   }
 
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 $($Methods | Get-Random) /projects/{projectId}/tasks
-───────────────────────────────────────────────────────────────────────────
+---------------------------------------------------------------------------
 Description: Retrieve tasks associated with a project
 
 Path Parameters:

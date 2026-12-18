@@ -60,7 +60,7 @@ Creates `OU=BlackTeam,OU=Admin` (protected from deletion) with five dedicated se
 | `BlackTeam_MailBot` | Reserved for Phase 6 SMTP simulation |
 
 Outputs:
-- `credentials.json` — credential store for runtime scripts (Blue Team must update within 5 min of rotation)
+- `credentials.json` — credential store for runtime scripts (Blue Team must update within 5 min of rotation). Its `hosts` block (FQDN + IP for dc, iis, sql, smb, smtp) is how the runtime scripts find the servers from a workgroup simulator VM; `-DCHostname` / `-IisHost` / `-SmtpHost` / `-CorpShareHost` override it
 - `Rules_of_Engagement.txt` — full RoE covering off-limits accounts, scoring, and flags
 
 Default password for all accounts: `B!ackT3am_Sc0reb0t_2025#`

@@ -109,24 +109,33 @@ function Get-SimCredential {
 # RESOLVE DC + HELPDESK URL
 # ==============================================================================
 
-if (-not $DCHostname) {
+# Host for a role from the credentials.json "hosts" block (written by Phase 1).
+# FQDN if it resolves from this machine, otherwise the IP.
+function Get-SimHost {
+    param([string]$Role)
+    try { $h = (Get-Content $CredentialFile -Raw | ConvertFrom-Json).hosts.$Role } catch { return $null }
+    if (-not $h) { return $null }
+    if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); return $h.fqdn } catch {} }
+    return $h.ip
+}
+
+if (-not $DCHostname) { $DCHostname = Get-SimHost -Role "dc" }
+if (-not $DCHostname -and $env:USERDNSDOMAIN) {
+    # Fallback for a domain-joined machine: SRV lookup
     try {
-        $srvRecord  = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
-                      Select-Object -First 1
-        $DCHostname = $srvRecord.NameTarget
-        Write-Log "Resolved DC via SRV: $DCHostname" "SUCCESS"
-    } catch {
-        if ($env:LOGONSERVER) {
-            $DCHostname = ($env:LOGONSERVER -replace '\\\\','') + ".$env:USERDNSDOMAIN"
-        } else {
-            Write-Log "Cannot detect DC hostname. Use -DCHostname." "ERROR"
-            exit 1
-        }
-    }
+        $DCHostname = (Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
+                       Select-Object -First 1).NameTarget
+    } catch {}
+}
+if (-not $DCHostname) {
+    Write-Log "Cannot determine the DC. Re-run Phase 1 so credentials.json has a 'hosts' block, or pass -DCHostname." "ERROR"
+    exit 1
 }
 
 if (-not $HelpdeskBaseUrl) {
-    $HelpdeskBaseUrl = "http://$DCHostname/apps/helpdesk/api"
+    $iisHost = Get-SimHost -Role "iis"
+    if (-not $iisHost) { $iisHost = $DCHostname }
+    $HelpdeskBaseUrl = "http://$iisHost/apps/helpdesk/api"
 }
 
 $ticketsUrl = "$HelpdeskBaseUrl/tickets.aspx"
@@ -195,13 +204,22 @@ function Invoke-UnlockAccount {
 # FETCH OPEN TICKETS
 # ==============================================================================
 
+# A workgroup simulator VM has no domain identity of its own, so authenticate to the
+# Windows-auth helpdesk API as the scorebot account. -UseBasicParsing: PS 5.1 otherwise
+# needs the IE engine, which isn't there on Server Core or under SYSTEM.
+function Get-HelpdeskAuth {
+    if ($script:scorebotCred) { @{ Credential = $script:scorebotCred } } else { @{ UseDefaultCredentials = $true } }
+}
+
 function Get-OpenTickets {
+    $auth = Get-HelpdeskAuth
     try {
-        $response = Invoke-WebRequest -Uri "$ticketsUrl?status=Open&max=$MaxTicketsPerCycle" `
+        # ${...}: a bare $ticketsUrl?status would parse as one variable named "ticketsUrl?status"
+        $response = Invoke-WebRequest -Uri "${ticketsUrl}?status=Open&max=$MaxTicketsPerCycle" `
             -Method GET `
-            -UseDefaultCredentials `
+            -UseBasicParsing `
             -TimeoutSec 15 `
-            -ErrorAction Stop
+            -ErrorAction Stop @auth
 
         $json = $response.Content | ConvertFrom-Json
         return $json.tickets
@@ -235,14 +253,15 @@ function Resolve-Ticket {
         status     = $Status
     } | ConvertTo-Json -Compress
 
+    $auth = Get-HelpdeskAuth
     try {
         $response = Invoke-WebRequest -Uri $resolveUrl `
             -Method POST `
             -Body $body `
             -ContentType "application/json" `
-            -UseDefaultCredentials `
+            -UseBasicParsing `
             -TimeoutSec 15 `
-            -ErrorAction Stop
+            -ErrorAction Stop @auth
 
         $json = $response.Content | ConvertFrom-Json
         return $json.success -eq $true

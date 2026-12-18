@@ -29,8 +29,11 @@
     Path to all_user_passwords.csv (written by CreateUsers.ps1, copied here by orchestrator Phase 4).
 
 .PARAMETER CorpShareHost
-    FQDN or IP of the file server hosting \\HOST\CorpData.
-    Auto-read from the ShareHost column of all_user_passwords.csv if blank.
+    FQDN or IP of the file server hosting \\HOST\CorpData. If blank: hosts.smb in
+    credentials.json, then the ShareHost column of all_user_passwords.csv.
+
+.PARAMETER CredentialFile
+    credentials.json written by Phase 1 (read for the hosts block). Default: C:\Simulator\credentials.json
 
 .PARAMETER MinSessions / MaxSessions
     Concurrent session range. Default: 3-8 (matches plan spec).
@@ -52,6 +55,7 @@
 param(
     [string]$UserPasswordFile  = "C:\Simulator\all_user_passwords.csv",
     [string]$CorpShareHost     = "",
+    [string]$CredentialFile    = "C:\Simulator\credentials.json",
     [int]$MinSessions          = 3,
     [int]$MaxSessions          = 8,
     [int]$MinDwellSec          = 120,
@@ -114,11 +118,13 @@ public class SimLogon {
     public static extern bool CloseHandle(IntPtr hObject);
 
     // dwLogonType values
-    public const int LOGON32_LOGON_INTERACTIVE = 2;   // generates Event 4624 Type 2
-    public const int LOGON32_LOGON_NETWORK     = 3;   // generates Event 4624 Type 3
+    public const int LOGON32_LOGON_INTERACTIVE     = 2;   // generates Event 4624 Type 2
+    public const int LOGON32_LOGON_NETWORK         = 3;   // generates Event 4624 Type 3
+    public const int LOGON32_LOGON_NEW_CREDENTIALS = 9;   // creds used only on the network (DC sees Type 3)
 
     // dwLogonProvider
     public const int LOGON32_PROVIDER_DEFAULT  = 0;
+    public const int LOGON32_PROVIDER_WINNT50  = 3;       // required for NEW_CREDENTIALS
 }
 "@
 
@@ -128,6 +134,16 @@ try {
 } catch {
     Write-Log "Failed to compile Win32 wrapper: $_ - session logon events will be skipped." "WARNING"
     # Continue without impersonation; file ops will still run under simulator account
+}
+
+# Host for a role from the credentials.json "hosts" block (written by Phase 1).
+# FQDN if it resolves from this machine, otherwise the IP.
+function Get-SimHost {
+    param([string]$Role)
+    try { $h = (Get-Content $CredentialFile -Raw | ConvertFrom-Json).hosts.$Role } catch { return $null }
+    if (-not $h) { return $null }
+    if ($h.fqdn) { try { [void][Net.Dns]::GetHostAddresses($h.fqdn); return $h.fqdn } catch {} }
+    return $h.ip
 }
 
 # ==============================================================================
@@ -174,8 +190,15 @@ $sessionBlock = {
         [int]$MinDwell,
         [int]$MaxDwell,
         [bool]$DryRun,
-        [string]$LogFile
+        [string]$LogFile,
+        [string]$CSharpSource
     )
+
+    # Each session is a separate PowerShell job process, so the type compiled in the
+    # parent script doesn't exist here - compile it in the job.
+    if (-not ('SimLogon' -as [type])) {
+        try { Add-Type -TypeDefinition $CSharpSource -ErrorAction Stop } catch {}
+    }
 
     function SessionLog {
         param([string]$Msg, [string]$Lvl = "INFO")
@@ -208,8 +231,22 @@ $sessionBlock = {
                 SessionLog "LogonUser() succeeded - Event 4624 generated." "SUCCESS"
             } else {
                 $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
-                SessionLog "LogonUser() failed (Win32 error $err) - password may have been rotated." "WARNING"
-                return @{ Sam = $User.Sam; Result = "LogonFailed"; Error = "Win32 error $err" }
+                # 1311 no logon servers / 1355 no such domain: this machine isn't domain-joined
+                # (the normal simulator VM), so it can't validate an interactive domain logon.
+                # Fall back to network-only credentials; the DC sees a Type 3 logon on share access.
+                if ($err -eq 1311 -or $err -eq 1355) {
+                    $loggedOn = [SimLogon]::LogonUser(
+                        $User.Sam, $User.Domain, $User.Password,
+                        [SimLogon]::LOGON32_LOGON_NEW_CREDENTIALS,
+                        [SimLogon]::LOGON32_PROVIDER_WINNT50,
+                        [ref]$token)
+                }
+                if ($loggedOn) {
+                    SessionLog "Interactive logon unavailable off-domain (Win32 $err) - using network credentials." "INFO"
+                } else {
+                    SessionLog "LogonUser() failed (Win32 error $err) - password may have been rotated." "WARNING"
+                    return @{ Sam = $User.Sam; Result = "LogonFailed"; Error = "Win32 error $err" }
+                }
             }
         } catch {
             SessionLog "LogonUser() exception: $_" "WARNING"
@@ -427,13 +464,21 @@ while ($true) {
     # Reload all_user_passwords.csv every 30 minutes (picks up an updated copy of the file)
     if (([datetime]::Now - $lastFileReload).TotalMinutes -gt 30 -or $enrolledUsers.Count -eq 0) {
         $enrolledUsers, $detectedHost = Import-UserPasswordFile -FilePath $UserPasswordFile
-        if (-not $CorpShareHost -and $detectedHost) { $CorpShareHost = $detectedHost }
-        if (-not $CorpShareHost) {
-            # Fall back to DNS SRV
+        # Share host: -CorpShareHost, then credentials.json hosts.smb (written by Phase 1),
+        # then the CSV's ShareHost if it resolves from here, then SRV on a domain-joined box.
+        if (-not $CorpShareHost) { $CorpShareHost = Get-SimHost -Role "smb" }
+        if (-not $CorpShareHost -and $detectedHost) {
+            try { [void][Net.Dns]::GetHostAddresses($detectedHost); $CorpShareHost = $detectedHost } catch {}
+        }
+        if (-not $CorpShareHost -and $env:USERDNSDOMAIN) {
             try {
-                $srv = Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop | Select-Object -First 1
-                $CorpShareHost = $srv.NameTarget
-            } catch { $CorpShareHost = $env:LOGONSERVER -replace '\\\\','' }
+                $CorpShareHost = (Resolve-DnsName -Name "_ldap._tcp.dc._msdcs.$env:USERDNSDOMAIN" -Type SRV -ErrorAction Stop |
+                                  Select-Object -First 1).NameTarget
+            } catch {}
+        }
+        if (-not $CorpShareHost) {
+            Write-Log "Cannot determine the file share host. Re-run Phase 1 so credentials.json has a 'hosts' block, or pass -CorpShareHost." "ERROR"
+            exit 1
         }
         # Clear stale set on reload so newly re-exported users get a fresh chance
         $staleUsers.Clear()
@@ -469,7 +514,7 @@ while ($true) {
 
         Write-Log "Starting session: $($u.Sam) ($($u.Name))" "INFO"
         $job = Start-Job -ScriptBlock $sessionBlock -ArgumentList @(
-            $u, $CorpShareHost, $MinDwellSec, $MaxDwellSec, $DryRun.IsPresent, $LogFile
+            $u, $CorpShareHost, $MinDwellSec, $MaxDwellSec, $DryRun.IsPresent, $LogFile, $csharpSource
         )
         $jobs += $job
     }
