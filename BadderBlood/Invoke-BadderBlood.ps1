@@ -94,6 +94,7 @@ param
 
     [Parameter(Mandatory = $false)]
     [switch]$SkipGPODeployment,
+    [switch]$SkipAnswerKey,
 
     [Parameter(Mandatory = $false)]
     [switch]$IncludeDecoyGPOs
@@ -158,7 +159,9 @@ if ($NonInteractive -eq $false) {
 
 if ($badderblood -eq 'badderblood') {
 
-    $totalPhases = if ($SkipGPODeployment) { 9 } else { 10 }
+    $totalPhases = 10
+    if ($SkipGPODeployment) { $totalPhases-- }
+    if (-not $SkipAnswerKey) { $totalPhases++ }
     $phase = 0
     $Domain = Get-ADDomain
     $setDC = $Domain.PDCEmulator
@@ -463,6 +466,39 @@ if ($badderblood -eq 'badderblood') {
     }
 
     # =====================================================================
+    # PHASE 11: Answer Key + Org Chart
+    # =====================================================================
+    # Runs last because it audits what every earlier phase built, including
+    # the GPOs. Org chart generation lives inside the answer key now, so one
+    # run produces the whole instructor bundle - findings, reports and the
+    # draw.io charts - in a single folder.
+    if (-not $SkipAnswerKey) {
+        $phase++
+        Write-Host ""
+        Write-Host "  [$phase/$totalPhases] Generating answer key and org chart..." -ForegroundColor Green
+        Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: Answer Key" -PercentComplete ($phase / $totalPhases * 100)
+
+        $contentRoot = Join-Path (Split-Path $basescriptPath -Parent) 'content'
+        if (-not (Test-Path $contentRoot)) { $contentRoot = 'C:\content' }
+        $answerKeyScript = Join-Path $contentRoot 'BadderBloodAnswerKey.ps1'
+
+        if (Test-Path $answerKeyScript) {
+            try {
+                & $answerKeyScript -OutputPath (Join-Path $contentRoot "AnswerKey_$(Get-Date -Format 'yyyyMMdd_HHmmss')") `
+                    -IncludeGPOAnalysis $true -IncludeGPORemediation $true
+            } catch {
+                Write-Warning "  Answer key generation failed: $_"
+                Write-Warning "  Run it manually: $answerKeyScript -IncludeGPOAnalysis"
+            }
+        } else {
+            Write-Warning "  BadderBloodAnswerKey.ps1 not found at '$answerKeyScript'. Skipping."
+        }
+    } else {
+        Write-Host ""
+        Write-Host "  Skipping answer key generation..." -ForegroundColor Gray
+    }
+
+    # =====================================================================
     # COMPLETE
     # =====================================================================
     Write-Progress -Activity "BadderBlood Deployment" -Completed
@@ -509,6 +545,7 @@ if ($badderblood -eq 'badderblood') {
         Write-Host "    GPO misconfigs:     deployed (18-20 insecure GPOs)" -ForegroundColor Cyan
     }
     Write-Host ""
-    Write-Host "  Next step: Run BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis to generate the findings report." -ForegroundColor White
+    Write-Host "  Answer key and org chart were generated as part of this run (see above)." -ForegroundColor White
+    Write-Host "  Re-run them any time with: BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis" -ForegroundColor White
     Write-Host ""
 }

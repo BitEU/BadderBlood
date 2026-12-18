@@ -8,8 +8,8 @@ BadderBlood distinguishes itself in another key area: it adds heavily misconfigu
 
 | Folder | Purpose |
 | :--- | :--- |
-| `BadderBlood/` | Core AD build: OUs, users, groups, computers, ACLs, attack vectors, and insecure GPOs. Entry point: `Invoke-BadderBlood.ps1`. `Generate-OrgChart.ps1` exports the org chart to draw.io. |
-| `content/` | Instructor answer key. `BadderBloodAnswerKey.ps1` audits the domain and reports every finding, why it matters, and the expected fix. |
+| `BadderBlood/` | Core AD build: OUs, users, groups, computers, ACLs, attack vectors, and insecure GPOs. Entry point: `Invoke-BadderBlood.ps1`. |
+| `content/` | Instructor answer key. `BadderBloodAnswerKey.ps1` audits the domain and reports every finding, why it matters, and the expected fix, and writes the draw.io org charts. `AnswerKey_Sections/AK_OrgChart.ps1` also runs standalone if you just want a chart. |
 | `ADServices/` | Vulnerable services built from live AD data: file share (`BadFS`), website (`BadIIS`), and SQL Server (`BadSQL`). |
 | `Simulator/` | Continuous background activity (logons, lockouts, helpdesk tickets, orders, email) for Blue Team exercises. See [Simulator/README.md](Simulator/README.md). |
 
@@ -41,7 +41,10 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 7. Download this repo and copy its contents to the root of the C drive, so you end up with ```C:\BadderBlood```, ```C:\content```, ```C:\ADServices```, and ```C:\Simulator```
 8. Run ```Get-ChildItem -Path C:\BadderBlood, C:\content, C:\ADServices, C:\Simulator -Recurse | Unblock-File```
 9. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
-10. Once BadderBlood is complete, run ```powershell.exe -ExecutionPolicy Bypass -File C:\content\BadderBloodAnswerKey.ps1``` to generate the answer key files for what is grossly misconfigured.
+10. The answer key and the draw.io org charts are generated automatically as the last phase of step 9, into a timestamped folder under ```C:\content\```. You get `OrgChart_Company.drawio` plus one chart per department, because the company-wide chart is unreadable at 1200 people. Nothing else to run.
+    - Skip it with ```-SkipAnswerKey``` if you want the domain built without the instructor bundle.
+    - Re-run it any time with ```powershell.exe -ExecutionPolicy Bypass -File C:\content\BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis```
+    - Want only a chart, without re-auditing the domain? ```powershell.exe -ExecutionPolicy Bypass -File C:\content\AnswerKey_Sections\AK_OrgChart.ps1 -Department PRD```
 11. Once the core AD/GPO stuff is run, you can move on to the three services. Run, in this order, these commands:
     1. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadFS.ps1```
     2. ```powershell.exe -ExecutionPolicy Bypass -File C:\ADServices\BadIIS.ps1```

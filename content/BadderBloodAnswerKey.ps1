@@ -53,7 +53,15 @@ param(
     [switch]$DeleteInsecureGPOs,
     [switch]$BackupGPOs,
     [switch]$ExportCSVs,
-    [switch]$Quiet
+    [switch]$Quiet,
+    [switch]$SkipOrgChart,
+    [string]$OrgChartCompanyName = "Springfield Box Factory",
+    # Department codes to emit an extra, readable chart for. A 1200-person
+    # company-wide chart is a wall; the per-department ones are the usable
+    # artifacts. Empty means every department found in jobtitles.csv.
+    [string[]]$OrgChartDepartments = @(),
+    [int]$OrgChartMaxDepth = 0,
+    [switch]$OrgChartSkipOrphans
 )
 
 # ============================================================================
@@ -62,6 +70,7 @@ param(
 $SectionsPath = Join-Path $PSScriptRoot "AnswerKey_Sections"
 
 . (Join-Path $SectionsPath "AK_SharedConfig.ps1")
+. (Join-Path $SectionsPath "AK_OrgChart.ps1")
 . (Join-Path $SectionsPath "AK_IdentifyObjects.ps1")
 . (Join-Path $SectionsPath "AK_PrivilegedGroups.ps1")
 . (Join-Path $SectionsPath "AK_AccountSettings.ps1")
@@ -123,7 +132,8 @@ $AllUsers = Get-ADUser -Filter * -Properties Description, MemberOf, Enabled, `
     TrustedForDelegation, TrustedToAuthForDelegation, AdminCount, `
     SIDHistory, ServicePrincipalName, CanonicalName, WhenCreated, `
     AllowReversiblePasswordEncryption, AccountNotDelegated, `
-    msDS-cloudExtensionAttribute3
+    msDS-cloudExtensionAttribute3, `
+    Title, Department, departmentNumber, Manager, DisplayName, Office, OfficePhone
 
 $AllGroups = Get-ADGroup -Filter * -Properties Description, Members, MemberOf, CanonicalName, WhenCreated, SIDHistory, msDS-cloudExtensionAttribute3
 
@@ -276,6 +286,45 @@ if ($IncludeGPORemediation) {
         -OutputPath $OutputPath `
         -DomainDN $DomainDN `
         -DomainDNS $DomainName
+}
+
+# ============================================================================
+# ORG CHART ARTIFACTS
+# ============================================================================
+# Produces artifacts rather than findings, so it runs after the audit and
+# contributes nothing to $AllFindings.
+if (-not $SkipOrgChart) {
+    Write-Status "Generating org charts from the users already queried..."
+
+    # Company-wide chart.
+    $orgChartFile = New-AKOrgChart `
+        -Users $AllUsers `
+        -OutputFile (Join-Path $OutputPath "OrgChart_Company.drawio") `
+        -CompanyName $OrgChartCompanyName `
+        -MaxDepth $OrgChartMaxDepth `
+        -SkipOrphans:$OrgChartSkipOrphans
+    if ($orgChartFile) { Write-Status "  Org chart: $(Split-Path $orgChartFile -Leaf)" "Green" }
+
+    # Per-department charts. The company-wide one is too dense to read at
+    # 1200 people; these are the ones an instructor actually opens.
+    $chartDepts = $OrgChartDepartments
+    if (-not $chartDepts -or $chartDepts.Count -eq 0) {
+        $chartDepts = @($AllUsers |
+            Where-Object { $_.departmentNumber } |
+            Select-Object -ExpandProperty departmentNumber -Unique |
+            Sort-Object)
+    }
+
+    foreach ($dept in $chartDepts) {
+        $deptFile = New-AKOrgChart `
+            -Users $AllUsers `
+            -OutputFile (Join-Path $OutputPath "OrgChart_$dept.drawio") `
+            -Department $dept `
+            -CompanyName $OrgChartCompanyName `
+            -MaxDepth $OrgChartMaxDepth `
+            -SkipOrphans:$OrgChartSkipOrphans
+        if ($deptFile) { Write-Status "  Org chart: $(Split-Path $deptFile -Leaf)" "Green" }
+    }
 }
 
 # ============================================================================
