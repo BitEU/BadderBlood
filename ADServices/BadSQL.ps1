@@ -345,9 +345,21 @@ if (-not $SkipInstall) {
         Write-Log "Downloading full SQL Express media..." "INFO"
         Start-Process -FilePath $installerPath -ArgumentList "/ACTION=Download /MediaPath=$extractPath /MediaType=Core /Quiet" -Wait -NoNewWindow
 
-        $setupExe = Get-ChildItem -Path $extractPath -Filter "SQLEXPR*.exe" -Recurse | Select-Object -First 1
+        $sfxExe = Get-ChildItem -Path $extractPath -Filter "SQLEXPR*.exe" -Recurse | Select-Object -First 1
+        if (-not $sfxExe) {
+            Write-Log "Could not find SQL Express package in $extractPath" "ERROR"
+            exit 1
+        }
+
+        # SQLEXPR*.exe is a self-extractor. Without its own /Q /X: switches it pops a
+        # "Choose Directory For Extracted Files" dialog, which hangs forever in a
+        # non-interactive session (SSH, scheduled task). Extract silently, then run setup.exe.
+        $setupDir = Join-Path $extractPath "Setup"
+        Write-Log "Extracting SQL Express media to $setupDir..." "INFO"
+        Start-Process -FilePath $sfxExe.FullName -ArgumentList "/Q /X:`"$setupDir`"" -Wait -NoNewWindow
+        $setupExe = Get-Item (Join-Path $setupDir "setup.exe") -ErrorAction SilentlyContinue
         if (-not $setupExe) {
-            Write-Log "Could not find SQL Express setup executable in $extractPath" "ERROR"
+            Write-Log "Extraction failed: setup.exe not found in $setupDir" "ERROR"
             exit 1
         }
 
@@ -363,10 +375,15 @@ if (-not $SkipInstall) {
             "/TCPENABLED=1",
             "/BROWSERSVCSTARTUPTYPE=Automatic", # MISCONFIG: SQL Browser enabled - instance enumeration
             "/IACCEPTSQLSERVERLICENSETERMS",
+            "/UPDATEENABLED=False",             # update search uses the WU API, which denies remote (SSH/WinRM) sessions
             "/QUIET",
             "/INDICATEPROGRESS"
         )
-        Start-Process -FilePath $setupExe.FullName -ArgumentList $installArgs -Wait -NoNewWindow
+        $setupProc = Start-Process -FilePath $setupExe.FullName -ArgumentList $installArgs -Wait -NoNewWindow -PassThru
+        if ($setupProc.ExitCode -ne 0) {
+            Write-Log "SQL Server setup failed (exit code $($setupProc.ExitCode)). See C:\Program Files\Microsoft SQL Server\*\Setup Bootstrap\Log\Summary.txt" "ERROR"
+            exit 1
+        }
         Write-Log "SQL Server Express installed." "SUCCESS"
         $SqlInstance = "localhost\BADSQL"
     }

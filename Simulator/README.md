@@ -28,7 +28,7 @@ Phase 6 requires hMailServer to be manually installed first (see Phase 6 details
 | `Deploy-BlackTeamAccounts.ps1` | **DC** (Domain Admin) | Phase 1 — creates BlackTeam OU + 5 service accounts |
 | `Deploy-SupplierDeliveryJob.ps1` | **SQL host** (sysadmin) | Phase 2 — installs SQL Agent jobs |
 | `Deploy-HelpdeskSystem.ps1` | **IIS + SQL host** (admin) | Phase 3 — creates ITDeskDB + ASPX helpdesk endpoints |
-| `Deploy-UserPasswordExport.ps1` | **DC** (Domain Admin) | Phase 4 — sets known passwords on ~40 users, exports `user_passwords.json` |
+| *(orchestrator step, no script)* | **DC** | Phase 4 — copies `all_user_passwords.csv` (written by `CreateUsers.ps1`) into `$SimulatorPath` |
 | `Deploy-OrderEndpoint.ps1` | **IIS + SQL host** (admin) | Phase 5 — deploys order ASPX API + OrdersAppPool |
 | `Deploy-MailServer.ps1` | **DC / mail host** (Domain Admin) | Phase 6 — configures hMailServer, provisions mailboxes |
 
@@ -111,13 +111,13 @@ Stored procedures: `usp_SubmitTicket`, `usp_GetOpenTickets`, `usp_ResolveTicket`
 ---
 
 ### Phase 4 — User Session Simulation
-**Deploy script:** `Deploy-UserPasswordExport.ps1` | **Runs on:** DC
+**Deploy step:** handled by the orchestrator | **Runs on:** DC
 **Runtime script:** `Invoke-UserSessionSimulator.ps1` | **Runs on:** Simulator VM
 
-**Credential bootstrap** (`Deploy-UserPasswordExport.ps1`):
-- Selects ~40 enabled, non-privileged users (excludes Domain Admins, service accounts, BlackTeam, Protected Users)
-- Sets passwords from a themed pool (`SpringField1!`, `BoxFactory1!`, `Nails2025!`, `Cardboard1!`, etc.)
-- Writes `user_passwords.json` to `$SimulatorPath`
+**Credential bootstrap:**
+- `CreateUsers.ps1` (run by `Invoke-BadderBlood.ps1`) writes every normal user's password to `C:ll_user_passwords.csv`
+  (columns: `SamAccountName, DisplayName, Department, Password, Domain, HomeDirectory, ShareHost`)
+- Orchestrator Phase 4 copies it to `$SimulatorPathll_user_passwords.csv` (override the source with `-PasswordCsvPath`)
 
 **Session simulator** (`Invoke-UserSessionSimulator.ps1`):
 - Compiles a C# `SimLogon` class at runtime via `Add-Type` (Win32 `LogonUser` + `SafeAccessTokenHandle` from `advapi32.dll`)
@@ -128,7 +128,7 @@ Stored procedures: `usp_SubmitTicket`, `usp_GetOpenTickets`, `usp_ResolveTicket`
   3. 2–8 random file ops (Create 25% / Modify 30% / Rename 10% / Delete 10% / Copy 25%)
   4. Dwell 2–5 min
   5. Token dispose → **Event ID 4634**
-- Stale users (password rotated) are skipped gracefully until `user_passwords.json` reloads every 30 min
+- Stale users (password rotated) are skipped gracefully until `all_user_passwords.csv` reloads every 30 min
 - Logs to `C:\Simulator\Logs\UserSessionSimulator_YYYYMMDD.log`
 
 ---
@@ -176,7 +176,7 @@ Stored procedures: `usp_SubmitTicket`, `usp_GetOpenTickets`, `usp_ResolveTicket`
 7. Adds DNS MX record (best-effort — requires DNS Server role on the host)
 
 **Email simulator** (`Invoke-EmailSimulator.ps1`):
-- Reads user list from `user_passwords.json` (Phase 4); constructs email addresses
+- Reads user list from `all_user_passwords.csv` (Phase 4); constructs email addresses
 - **Distribution model:**
   - 75% intra-department emails
   - 25% cross-department, weighted by org hierarchy: same level 50%, ±1 level 25%, ±2 level 12.5%, ±3 level 12.5%
@@ -200,7 +200,7 @@ Stored procedures: `usp_SubmitTicket`, `usp_GetOpenTickets`, `usp_ResolveTicket`
 5.  Deploy-BlackTeamAccounts.ps1    (DC)       — Phase 1
 6.  Deploy-SupplierDeliveryJob.ps1  (SQL host) — Phase 2
 7.  Deploy-HelpdeskSystem.ps1       (IIS host) — Phase 3
-8.  Deploy-UserPasswordExport.ps1   (DC)       — Phase 4
+8.  Copy C:ll_user_passwords.csv  (DC)       — Phase 4 (orchestrator does this)
 9.  Deploy-OrderEndpoint.ps1        (IIS host) — Phase 5
 10. Deploy-MailServer.ps1           (DC/mail)  — Phase 6
 --- simulator VM boots ---
@@ -234,4 +234,4 @@ All runtime scripts write daily rolling logs to `C:\Simulator\Logs\`:
 - **BlackTeam accounts are off-limits** — disabling/modifying them stops the simulator and voids scoring
 - Credentials in `credentials.json` must be updated within **5 minutes** of any password rotation
 - Lockout tickets assigned to L1 (`Invoke-HelpdeskAutoResolve`) require manual triage via the helpdesk UI
-- `user_passwords.json` reloads every 30 min — rotated user passwords will naturally fall out of session simulation
+- `all_user_passwords.csv` reloads every 30 min — rotated user passwords will naturally fall out of session simulation

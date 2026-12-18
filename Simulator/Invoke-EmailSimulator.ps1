@@ -8,9 +8,9 @@
     Deploy-MailServer.ps1.
 
     Behaviour summary:
-      - Loads user list from user_passwords.json (written by Deploy-UserPasswordExport.ps1).
+      - Loads user list from all_user_passwords.csv (written by CreateUsers.ps1 during Invoke-BadderBlood).
       - Refreshes the user list and credentials.json every 5 minutes.
-      - Every 30–120 seconds sends 1–4 emails between randomly selected users.
+      - Every 30-120 seconds sends 1-4 emails between randomly selected users.
       - Recipient selection:
             75% same-department
             25% cross-department, weighted by title seniority level.
@@ -24,8 +24,8 @@
     Default: C:\Simulator\credentials.json
 
 .PARAMETER UserPasswordFile
-    Path to user_passwords.json (written by Deploy-UserPasswordExport.ps1).
-    Default: C:\Simulator\user_passwords.json
+    Path to all_user_passwords.csv (written by CreateUsers.ps1, copied here by orchestrator Phase 4).
+    Default: C:\Simulator\all_user_passwords.csv
 
 .PARAMETER SmtpHost
     Override SMTP host. If blank, read from credentials.json smtp.smtpHost.
@@ -49,7 +49,7 @@
 
 param(
     [string]$CredentialFile   = "C:\Simulator\credentials.json",
-    [string]$UserPasswordFile = "C:\Simulator\user_passwords.json",
+    [string]$UserPasswordFile = "C:\Simulator\all_user_passwords.csv",
     [string]$SmtpHost         = "",
     [int]$SmtpPort            = 25,
     [string]$LogPath          = "C:\Simulator\Logs",
@@ -95,7 +95,7 @@ Write-Log "  Educational / CTF / Lab Use Only" "WARNING"
 Write-Log "=================================================================" "INFO"
 
 # ==============================================================================
-# TITLE LEVEL MAP  (keyword → integer seniority 1–8)
+# TITLE LEVEL MAP  (keyword -> integer seniority 1-8)
 # ==============================================================================
 
 $TitleLevelMap = [ordered]@{
@@ -484,11 +484,11 @@ function Import-CredentialFile {
 function Import-UserList {
     try {
         if (-not (Test-Path $UserPasswordFile)) {
-            Write-Log "user_passwords.json not found at '$UserPasswordFile'." "ERROR"
+            Write-Log "User password file not found at '$UserPasswordFile'." "ERROR"
             return $false
         }
 
-        $raw   = Get-Content $UserPasswordFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $raw   = Import-Csv $UserPasswordFile -Encoding UTF8
         $users = @()
 
         foreach ($u in $raw) {
@@ -521,7 +521,7 @@ function Import-UserList {
         }
 
         $Script:Users = $users
-        Write-Log "Loaded $($users.Count) users from user_passwords.json" "SUCCESS"
+        Write-Log "Loaded $($users.Count) users from $UserPasswordFile" "SUCCESS"
 
         # Build department index for fast lookup
         $Script:DeptMap = @{}
@@ -574,7 +574,7 @@ function Select-Recipient {
     $candidates = $Script:Users | Where-Object { $_.Email -ne $Sender.Email -and $_.Department -ne $Sender.Department }
     if (-not $candidates) { return $null }
 
-    # Assign weights based on level difference (peer 50%, ±1 25%, ±2 12.5%, ±3+ 12.5%)
+    # Assign weights based on level difference (peer 50%, +/-1 25%, +/-2 12.5%, +/-3+ 12.5%)
     $weights = foreach ($c in $candidates) {
         $diff = [Math]::Abs($c.TitleLevel - $Sender.TitleLevel)
         $w = switch ($diff) {
@@ -670,12 +670,12 @@ $Script:LastReload = Get-Date
 
 if ($Script:Users.Count -lt 2) {
     Write-Log "Not enough users loaded to simulate email traffic (need at least 2)." "ERROR"
-    Write-Log "Verify user_passwords.json exists and contains valid entries." "ERROR"
+    Write-Log "Verify all_user_passwords.csv exists and contains valid entries." "ERROR"
     exit 1
 }
 
 Write-Log "Email simulator started. SMTP: $($Script:ResolvedHost):$SmtpPort | Users: $($Script:Users.Count)" "SUCCESS"
-Write-Log "Sending 1–4 emails every 30–120 seconds. Press Ctrl+C to stop." "INFO"
+Write-Log "Sending 1-4 emails every 30-120 seconds. Press Ctrl+C to stop." "INFO"
 
 $consecutiveFailures = 0
 $totalSent           = 0
@@ -687,9 +687,9 @@ while ($true) {
     Invoke-DataRefresh
 
     # Determine batch size for this cycle
-    $batchSize = $Rng.Next(1, 5)   # 1–4 inclusive
+    $batchSize = $Rng.Next(1, 5)   # 1-4 inclusive
 
-    Write-Log "--- Cycle $cycleCount: sending $batchSize email(s) ---" "STEP"
+    Write-Log "--- Cycle ${cycleCount}: sending $batchSize email(s) ---" "STEP"
 
     for ($e = 0; $e -lt $batchSize; $e++) {
         if ($Script:Users.Count -lt 2) { break }
@@ -736,7 +736,7 @@ while ($true) {
         }
     }
 
-    # Sleep 30–120 seconds before next cycle
+    # Sleep 30-120 seconds before next cycle
     $sleepSec = $Rng.Next(30, 121)
     Write-Log "Next cycle in $sleepSec s  |  Sent all-time: $totalSent  |  Failed: $totalFailed" "INFO"
     Start-Sleep -Seconds $sleepSec

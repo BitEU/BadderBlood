@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
     Master orchestrator for the BadderBlood Continuous Activity Simulator.
-    Runs Phases 1–6 in sequence with dependency checks.
+    Runs Phases 1-6 in sequence with dependency checks.
 
 .DESCRIPTION
     Calls deployment scripts in order with preflight checks:
         Phase 1: Deploy-BlackTeamAccounts.ps1    (AD accounts, credentials.json, RoE)
         Phase 2: Deploy-SupplierDeliveryJob.ps1   (SQL Agent supplier delivery jobs)
         Phase 3: Deploy-HelpdeskSystem.ps1        (ITDeskDB, ASPX API, helpdesk UI)
-        Phase 4: Deploy-UserPasswordExport.ps1    (user creds for session simulator)
+        Phase 4: Copy all_user_passwords.csv     (user creds for session + email simulators)
         Phase 5: Deploy-OrderEndpoint.ps1         (customer order ASPX API, OrdersAppPool)
         Phase 6: Deploy-MailServer.ps1            (hMailServer install, mailbox provisioning)
 
@@ -47,10 +47,10 @@
     Skip Deploy-HelpdeskSystem.ps1.
 
 .PARAMETER SkipPhase4
-    Skip Deploy-UserPasswordExport.ps1.
+    Skip copying all_user_passwords.csv into the Simulator folder.
 
-.PARAMETER Phase4UserCount
-    Number of AD users to enrol in file session simulation (default: 40).
+.PARAMETER PasswordCsvPath
+    Password CSV written by CreateUsers.ps1 during Invoke-BadderBlood (default: C:\all_user_passwords.csv).
 
 .PARAMETER SkipPhase5
     Skip Deploy-OrderEndpoint.ps1.
@@ -100,7 +100,7 @@ param(
     [string]$CorpSharePath            = "C:\CorpShares",
     [string]$SimulatorPath            = "C:\Simulator",
     [string]$IisBasePath              = "C:\inetpub\SpringfieldBoxFactory",
-    [int]$Phase4UserCount             = 40,
+    [string]$PasswordCsvPath          = "C:\all_user_passwords.csv",  # Written by CreateUsers.ps1
     [string]$HMailAdminPassword        = "",      # Required for Phase 6
     [string]$LabSubnet                = "192.168.0.0/16",
     [switch]$SkipPhase1,
@@ -326,18 +326,29 @@ if (-not $SkipPhase4) {
             $continue = Read-Host "BadFS share missing. Skip Phase 4 and continue? (y/N)"
             if ($continue -ne 'y') { exit 1 }
             Write-Log "Skipping Phase 4 (no BadFS share)." "WARNING"
-            goto SummaryLabel
         } else {
             Write-Log "Skipping Phase 4 (no BadFS share, NonInteractive mode)." "WARNING"
-            $SkipPhase4 = $true
         }
+        $SkipPhase4 = $true
     }
 
     if (-not $SkipPhase4) {
-       
-        ## PHASE 4 PASSWORD STUFF IS HANDLED BY CREATEUSERS SCRIPT NOW, WHICH EXPORTS ALL USER PASSWORDS TO A CSV
+        # CreateUsers.ps1 (run by Invoke-BadderBlood) exports every user's password to a CSV.
+        # Copy it into the Simulator folder so it travels with the folder to the simulator VM.
+        if (-not (Test-Path $PasswordCsvPath)) {
+            Write-Log "Password CSV not found at '$PasswordCsvPath'. Run Invoke-BadderBlood.ps1 first or pass -PasswordCsvPath." "ERROR"
+            exit 1
+        }
 
-
+        try {
+            if (-not (Test-Path $SimulatorPath)) { New-Item -ItemType Directory -Path $SimulatorPath -Force | Out-Null }
+            Copy-Item -Path $PasswordCsvPath -Destination (Join-Path $SimulatorPath "all_user_passwords.csv") -Force -ErrorAction Stop
+            Write-Log "Copied $PasswordCsvPath to $SimulatorPath\all_user_passwords.csv" "SUCCESS"
+            Write-Log "Phase 4 completed successfully." "SUCCESS"
+        } catch {
+            Write-Log "Phase 4 failed: $_" "ERROR"
+            exit 1
+        }
     }
 } else {
     Write-Log "Skipping Phase 4 (-SkipPhase4 specified)." "WARNING"
@@ -453,14 +464,14 @@ Write-Log "Phases deployed:" "INFO"
 if (-not $SkipPhase1) { Write-Log "  [x] Phase 1 - Black Team Accounts + credentials.json + RoE" "SUCCESS" }
 if (-not $SkipPhase2) { Write-Log "  [x] Phase 2 - Supplier Delivery SQL Agent Jobs" "SUCCESS" }
 if (-not $SkipPhase3) { Write-Log "  [x] Phase 3 - Helpdesk System (ITDeskDB + ASPX)" "SUCCESS" }
-if (-not $SkipPhase4) { Write-Log "  [x] Phase 4 - User Password Export (user_passwords.json)" "SUCCESS" }
+if (-not $SkipPhase4) { Write-Log "  [x] Phase 4 - User Password Export (all_user_passwords.csv)" "SUCCESS" }
 if (-not $SkipPhase5) { Write-Log "  [x] Phase 5 - Customer Order Endpoint (ASPX + OrdersAppPool)" "SUCCESS" }
 if (-not $SkipPhase6) { Write-Log "  [x] Phase 6 - Mail Server (hMailServer + mailboxes)" "SUCCESS" }
 Write-Log "" "INFO"
 Write-Log "Files created:" "INFO"
 Write-Log "  $SimulatorPath\credentials.json" "INFO"
 Write-Log "  $SimulatorPath\Rules_of_Engagement.txt" "INFO"
-if (-not $SkipPhase4) { Write-Log "  $SimulatorPath\user_passwords.json" "INFO" }
+if (-not $SkipPhase4) { Write-Log "  $SimulatorPath\all_user_passwords.csv" "INFO" }
 Write-Log "" "INFO"
 Write-Log "Copy the entire Simulator\ folder to C:\Simulator\ on the out-of-band VM." "INFO"
 Write-Log "Then start the runtime scripts on the simulator VM:" "INFO"

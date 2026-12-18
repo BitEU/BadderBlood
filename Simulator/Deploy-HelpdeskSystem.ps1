@@ -1067,7 +1067,7 @@ try {
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name "managedRuntimeVersion" -Value "v4.0"
     Set-ItemProperty "IIS:\AppPools\$poolName" -Name "startMode" -Value "AlwaysRunning"
 
-    # Use appcmd for identity — Set-ItemProperty is unreliable for processModel
+    # Use appcmd for identity -- Set-ItemProperty is unreliable for processModel
     # nested properties when the pool already exists (the values silently don't stick).
     & "$env:SystemRoot\System32\inetsrv\appcmd.exe" set apppool "$poolName" `
         /processModel.identityType:SpecificUser `

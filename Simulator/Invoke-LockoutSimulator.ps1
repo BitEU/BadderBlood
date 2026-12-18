@@ -3,7 +3,7 @@
     Phase 3 - Lockout Generator. Runs continuously on the simulator VM.
 
 .DESCRIPTION
-    Every 5–10 minutes, picks 1–3 random enabled AD users and generates
+    Every 5-10 minutes, picks 1-3 random enabled AD users and generates
     enough bad authentication attempts to trigger AD account lockouts.
     After locking a user it immediately submits a helpdesk ticket to the
     IIS /apps/helpdesk/api/submit.aspx endpoint.
@@ -17,7 +17,7 @@
         threshold regardless of what Blue Team sets it to.
       - Uses DirectoryEntry (not Test-ADAuthentication) to get 4625 events.
       - POSTs a JSON ticket to the helpdesk API using UseDefaultCredentials
-        so it survives Basic→Windows Auth transitions.
+        so it survives Basic->Windows Auth transitions.
       - Reads credentials from C:\Simulator\credentials.json (scorebot account).
       - Retries on transient failures; logs permanently failed users.
       - Skips privileged accounts (Domain Admins, etc.) to avoid catastrophic lockouts.
@@ -33,7 +33,7 @@
     Path to credentials.json on the simulator VM.
 
 .PARAMETER MinIntervalSec / MaxIntervalSec
-    Sleep range between lockout waves. Default: 300–600 (5–10 min).
+    Sleep range between lockout waves. Default: 300-600 (5-10 min).
 
 .PARAMETER MaxTargetsPerWave
     Max users to lock out per wave. Default 3 (matches plan spec).
@@ -341,7 +341,7 @@ $lastUserRefresh = [datetime]::MinValue
 $waveCount      = 0
 
 Write-Log "Starting lockout simulation loop..." "INFO"
-Write-Log "Interval: $MinIntervalSec–$MaxIntervalSec seconds | Max targets/wave: $MaxTargetsPerWave" "INFO"
+Write-Log "Interval: $MinIntervalSec-$MaxIntervalSec seconds | Max targets/wave: $MaxTargetsPerWave" "INFO"
 
 while ($true) {
     # Refresh user list every 60 minutes
@@ -362,7 +362,7 @@ while ($true) {
         $threshold = 5   # Generate some noise events even if lockouts are off
     }
 
-    # Pick 1–MaxTargetsPerWave random users
+    # Pick 1-MaxTargetsPerWave random users
     $targetCount = Get-Random -Minimum 1 -Maximum ($MaxTargetsPerWave + 1)
     $targets     = $simUsers | Get-Random -Count ([Math]::Min($targetCount, $simUsers.Count))
     $waveCount++

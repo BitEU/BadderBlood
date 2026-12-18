@@ -74,7 +74,7 @@ If you want to nuke AD:
 | 90% | 1,056 |
 | 95% | 1,163 |
 | 99% | 1,401 |
-| Y% (default) | 1,500 |
+| Y% (default) | 1,200 |
 | Maximum seen (50,000 trials) | 2,575 |
 
 

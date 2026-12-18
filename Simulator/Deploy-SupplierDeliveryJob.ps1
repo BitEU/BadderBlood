@@ -167,6 +167,7 @@ if ($loginCheck.Rows.Count -eq 0) {
 Write-Log "Locating sqlcmd.exe..." "STEP"
 $sqlcmdPath = $null
 $sqlcmdCandidates = @(
+    "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\180\Tools\Binn\SQLCMD.EXE"
     "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\170\Tools\Binn\SQLCMD.EXE"
     "C:\Program Files\Microsoft SQL Server\170\Tools\Binn\SQLCMD.EXE"
     "C:\Program Files\Microsoft SQL Server\Client SDK\ODBC\130\Tools\Binn\SQLCMD.EXE"
@@ -357,7 +358,7 @@ if ($existingDelivery) {
 } else {
     $deliveryAction = New-ScheduledTaskAction `
         -Execute "`"$sqlcmdPath`"" `
-        -Argument "-S `"$SqlInstance`" -E -i `"$deliveryScriptPath`" -b"
+        -Argument "-S `"$SqlInstance`" -E -C -i `"$deliveryScriptPath`" -b"  # -C: ODBC 18 rejects SQL Express's self-signed cert
 
     $deliveryTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
         -RepetitionInterval (New-TimeSpan -Minutes $DeliveryIntervalMin) `
@@ -388,7 +389,7 @@ if ($existingReorder) {
 } else {
     $reorderAction = New-ScheduledTaskAction `
         -Execute "`"$sqlcmdPath`"" `
-        -Argument "-S `"$SqlInstance`" -E -i `"$reorderScriptPath`" -b"
+        -Argument "-S `"$SqlInstance`" -E -C -i `"$reorderScriptPath`" -b"
 
     $reorderTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
         -RepetitionInterval (New-TimeSpan -Minutes $ReorderIntervalMin) `
@@ -441,13 +442,20 @@ Start-Sleep -Seconds 5
 
 Write-Log "Verifying scheduled tasks..." "STEP"
 
+$taskFailed = $false
 foreach ($taskName in @($deliveryTaskName, $reorderTaskName)) {
     $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
     if ($task) {
         $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction SilentlyContinue
         $lastRun = if ($taskInfo.LastRunTime -gt [DateTime]::MinValue) { $taskInfo.LastRunTime.ToString("yyyy-MM-dd HH:mm:ss") } else { "Never" }
         $lastResult = $taskInfo.LastTaskResult
-        Write-Log "  Task: '$taskName' | State: $($task.State) | LastRun: $lastRun | Result: $lastResult" "SUCCESS"
+        # 0 = success, 267009 (0x41301) = still running
+        if ($lastResult -ne 0 -and $lastResult -ne 267009) {
+            Write-Log "  Task: '$taskName' | State: $($task.State) | LastRun: $lastRun | Result: $lastResult (FAILED - run the task's sqlcmd command by hand to see why)" "ERROR"
+            $taskFailed = $true
+        } else {
+            Write-Log "  Task: '$taskName' | State: $($task.State) | LastRun: $lastRun | Result: $lastResult" "SUCCESS"
+        }
     } else {
         Write-Log "  Task '$taskName' not found!" "WARNING"
     }
@@ -458,6 +466,10 @@ Start-Sleep -Seconds 3
 $poCount = Invoke-Sql -Query "SELECT COUNT(*) AS n FROM PurchaseOrders WHERE Status = 'DELIVERED'" -Database "NailInventoryDB" -ReturnReader
 if ($poCount -and $poCount.Rows.Count -gt 0) {
     Write-Log "  PurchaseOrders (DELIVERED): $($poCount.Rows[0].n) rows" "SUCCESS"
+}
+if ($taskFailed) {
+    Write-Log "Phase 2 scheduled tasks are failing; supplier deliveries will not flow." "ERROR"
+    exit 1
 }
 
 # ==============================================================================

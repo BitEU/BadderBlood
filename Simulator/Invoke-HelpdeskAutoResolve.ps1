@@ -3,7 +3,7 @@
     Phase 3 - Helpdesk Auto-Resolution Engine. Runs continuously on the simulator VM.
 
 .DESCRIPTION
-    Polls ITDeskDB.Tickets every 2–5 minutes for Open tickets and automatically
+    Polls ITDeskDB.Tickets every 2-5 minutes for Open tickets and automatically
     resolves 80% of them by running Unlock-ADAccount against the DC.
 
     The remaining 20% are set to 'Assigned' status, leaving them as manual
@@ -37,7 +37,7 @@
     Percentage of open tickets to auto-resolve per cycle (default: 80).
 
 .PARAMETER MinIntervalSec / MaxIntervalSec
-    Sleep range between polling cycles (default: 120–300 seconds = 2–5 minutes).
+    Sleep range between polling cycles (default: 120-300 seconds = 2-5 minutes).
 
 .NOTES
     Runs on the simulator VM (WORKGROUP - NOT domain-joined).
@@ -135,7 +135,7 @@ $resolveUrl = "$HelpdeskBaseUrl/resolve.aspx"
 Write-Log "DC: $DCHostname" "INFO"
 Write-Log "Helpdesk tickets: $ticketsUrl" "INFO"
 Write-Log "Helpdesk resolve: $resolveUrl" "INFO"
-Write-Log "Auto-resolve rate: $AutoResolvePercent% | Cycle: $MinIntervalSec–$MaxIntervalSec sec" "INFO"
+Write-Log "Auto-resolve rate: $AutoResolvePercent% | Cycle: $MinIntervalSec-$MaxIntervalSec sec" "INFO"
 
 # ==============================================================================
 # AD UNLOCK FUNCTION (via DirectoryServices - no AD module needed)
@@ -224,7 +224,7 @@ function Resolve-Ticket {
     )
 
     if ($DryRun) {
-        Write-Log "[DRY RUN] Would set ticket $TicketId → $Status by $ResolvedBy" "WARNING"
+        Write-Log "[DRY RUN] Would set ticket $TicketId -> $Status by $ResolvedBy" "WARNING"
         return $true
     }
 

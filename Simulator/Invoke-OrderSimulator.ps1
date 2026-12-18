@@ -9,7 +9,7 @@
 
     Order wave lifecycle:
         1. Load IIS (WebBot) credentials from credentials.json
-        2. Pick 1–4 random orders (customer, boxType, quantity, region)
+        2. Pick 1-4 random orders (customer, boxType, quantity, region)
         3. POST JSON payload to the orders API using Windows Auth (NTLM)
            via System.Net.WebClient with NetworkCredential
         4. Log each successful OrderId + order details to the daily log
@@ -311,8 +311,8 @@ while ($true) {
     # Determine wave size and inter-wave sleep
     # ------------------------------------------------------------------
     $waveCount++
-    $orderCount = Get-Random -Minimum 1 -Maximum 5   # 1–4 orders
-    $sleepSec   = Get-Random -Minimum 60 -Maximum 301  # 1–5 minute gap after wave
+    $orderCount = Get-Random -Minimum 1 -Maximum 5   # 1-4 orders
+    $sleepSec   = Get-Random -Minimum 60 -Maximum 301  # 1-5 minute gap after wave
 
     Write-Log "--- Wave $waveCount | Sending $orderCount order(s) to $orderUrl ---" "STEP"
 
@@ -322,7 +322,7 @@ while ($true) {
     for ($i = 1; $i -le $orderCount; $i++) {
         $customer = $Customers | Get-Random
         $boxType  = $BoxTypes  | Get-Random
-        $quantity = Get-Random -Minimum 10 -Maximum 501   # 10–500
+        $quantity = Get-Random -Minimum 10 -Maximum 501   # 10-500
         $region   = $Regions   | Get-Random
 
         Write-Log "Order $i/$orderCount - Customer: '$customer' | BoxType: '$boxType' | Qty: $quantity | Region: $region" "INFO"
@@ -358,7 +358,7 @@ while ($true) {
             }
         }
 
-        # Brief gap between orders in the same wave (0.5–2 s)
+        # Brief gap between orders in the same wave (0.5-2 s)
         if ($i -lt $orderCount) {
             Start-Sleep -Milliseconds (Get-Random -Minimum 500 -Maximum 2001)
         }

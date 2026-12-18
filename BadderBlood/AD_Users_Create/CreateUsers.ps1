@@ -396,8 +396,11 @@ Function CreateUser {
         foreach ($t in $deptTitles) {
             $cap = [int]$t.MaxCount
             if ($cap -eq 0) {
-                # Unlimited role - weight toward lower-level roles for pyramid shape
-                $icWeight = [math]::Max(1, 10 - [int]$t.Level)
+                # Unlimited roles are L7 supervisors and L8 staff. Aim for ~1 supervisor per 9 staff,
+                # split evenly across the titles at each level so the org is a pyramid.
+                $levelShare  = if ([int]$t.Level -ge 8) { 90 } else { 10 }
+                $levelTitles = @($script:_bbTitlesByDept[$t.Acronym] | Where-Object { $_.MaxCount -eq '0' -and $_.Level -eq $t.Level }).Count
+                $icWeight    = [math]::Max(1, [math]::Round($levelShare / [math]::Max(1, $levelTitles)))
                 for ($w = 0; $w -lt $icWeight; $w++) { $eligibleTitles += $t }
             } else {
                 # Use local running counter (updated immediately on every assignment)

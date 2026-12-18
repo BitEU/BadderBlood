@@ -3,3 +3,37 @@
 - People's compensation for the Corp CSV and SQL system should probably be based on a range based on their 1-8 corporate level
 - No AD user should have two or more resumes in their FS
 - Meeting notes and other stuff BadFS generates can and often does not include the actual user whose folder we're in (like in Alice's folder, it will says bob and john discussed XYZ in a meeting but then why does Alice have the meeting file in her folder???)
+- Make IIS and MSSQL setup (BadIIS.ps1 / BadSQL.ps1) less of a trainwreck
+- AP/AR portal (doesn't exist yet - current /apps/ are inventory, timesheet, hr, orders, helpdesk; FIN already has an Accounts Payable Clerk title to hang it off)
+- Long-term stretch: different OU configs. Primary stays spboxfactory, but add ones for Springfield Elementary, Krusty Burger, and Springfield Police Department
+- Very basic and simple OT layer, run from a Black Team account
+
+World building (after the current pipeline works end to end):
+- Departments: remove AWS/GOO/AZR (can't sim them). Add Production, Warehouse, QA, Safety, Customer Service, Engineering. Repurpose or drop Field Services and Testing
+- Dev-time tests: every job title referenced anywhere (FS docs, SQL, emails, simulator, IIS pages) must exist in jobtitles.csv, and every person referenced must exist in AD
+- Flatten the org - DONE in repo, NOT yet measured on a rebuild: L6 removed ("Senior" is a title, not a layer), L7 Team Leads renamed Supervisor, CreateUsers weighting fixed (was inverted, now ~1 supervisor per 9 staff), default UserCount 1500 -> 1200, tests/Test-JobTitles.ps1 added. Decided to KEEP VPs (7 layers). Remaining: rebuild AD and measure layers/spans/headcount; the README "User Account Number Math" table predates these changes and needs recomputing
+- BadFS content per department AND team (production schedules, die-lines, SDS, bills of lading, maintenance logs, ISO procedures - not sprint retros/API docs everywhere). Team shares that match what the team does
+- Two locations only: Springfield (primary plant + HQ) and Chicago (much smaller plant). No data centers. Keep the Simpsons theme
+- One salary per person: a single master record that BadFS (roster + reviews) and BadSQL all read from. Today each draws its own random number, and the "global" roster only covers ~240 of 1,500 people
+- Hire dates randomized back to 1994-02-03, stored in the master record and in AD (whenCreated/pwdLastSet can't be faked safely)
+
+Found during the 2026-12-18 full test deploy (QEMU VM):
+- GPO 17 (IT-LocalAdmin-Deploy): cpassword doesn't decrypt to P@ssw0rd123! (gpp-decrypt gives garbage). Correct value: Ohae/KyxnLuvdCQXUtAl+ULnqO7YrxfG2OrOz8PvQ2c
+- GPO 1 (IT-PasswordPolicy-Standard) has no effect: Default Domain Policy is link order 1 and wins, and the hand-written GptTmpl.inf doesn't register the Security CSE. Effective policy stays at Windows defaults (min length 7, complexity on)
+- Most GPO settings are written with Set-GPRegistryValue to non-Policies keys, so they tattoo: deleting/unlinking the GPO does NOT revert UAC, WDigest, SMB signing, LmCompat, RestrictAnonymous, LDAP signing, RunAsPPL, CachedLogons, RDP NLA, wallpaper. Either move them into GptTmpl.inf Security Options or teach the tattooing and fix the answer key's "delete the GPO" remediation
+- GPO script header promises "Dangerous privilege assignments (User Rights)" and "Audit policy suppression" but neither is implemented
+- GPO ideas: Restricted Groups putting a broad group in local Administrators (BloodHound AdminTo), user rights (SeDebug/SeBackup to a helpdesk group), Advanced Audit Policy off for logon/account mgmt, AlwaysInstallElevated, Kerberos allowing RC4/DES, LDAP channel binding off
+- GPO 19 (LAPS): LAPS-ManagedWorkstations OU has 0 computers and nothing ever writes a LAPS password, so there's nothing to read. Also double-linked (domain root + OU), and the Windows LAPS branch writes the local config path instead of the policy path
+- GPO 9 comment says "Allow PowerShell v2 (bypass AMSI)" but EnableScripts=1 just turns on script execution
+- GPO 16 shrinks the Security log to 64KB (below the 1MB minimum), which also wipes the simulator's 4624/4625/4740 telemetry within minutes - make that deliberate or drop it
+- Lockout threshold is 0 (Windows default; GPO 1 would also set 0) so the Phase 3 lockout simulator has nothing to trigger
+- Corp-Desktop-Policy isn't a real finding (NETLOGON is meant to be readable; the suggested fix is the default). Make Set-Wallpaper.ps1 writable or drop it from the findings
+- Everything is linked at the domain root (incl. the DC). Link workstation/server policies to OUs for realism
+- Invoke-BadderBloodGPO.ps1 summary prints "= * 80" literally - needs Write-Host ("=" * 80)
+- Answer key: Test-IsBadderBloodObject only matches "BadderBlood" in Description, but CreateGroup.ps1 now writes realistic descriptions, so it finds 0 groups. Group-based ACL paths (helpdesk delegation, IT FullControl, WriteDACL, group chains) go unreported - only 13 Dangerous ACL findings. Same bug makes the GPO script skip GPO edit delegation to groups
+- Answer key: 400 of 401 Shadow Credentials findings are false positives (built-in Key Admins / Enterprise Key Admins). Only found 1 of the 3 injected. Inflates HIGH by ~400
+- hmailserver.com download is behind a Cloudflare JS challenge, so scripted/unattended installs get an HTML page instead of the installer. Ship or mirror the installer, or document the manual download
+- SQL Server Express has no SQL Agent, so BadSQL's "Agent jobs as privileged accounts" misconfig can't exist. (Simulator Phase 2 already falls back to Windows scheduled tasks)
+- Phase 2 scheduled tasks exit with Result 1 and deliver 0 rows, but the orchestrator still reports "Phase 2 completed successfully"
+- Deploy-MailServer.ps1 pipes $hms.Authenticate() to Out-Null and logs success regardless; a wrong admin password only fails later and confusingly
+- Every user's Description says "Created with BadderBlood" - unrealistic tell, but the answer key and GPO script depend on it. Need a different way to tag objects (e.g. an extensionAttribute or a manifest)

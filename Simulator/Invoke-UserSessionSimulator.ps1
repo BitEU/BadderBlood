@@ -4,39 +4,39 @@
 
 .DESCRIPTION
     Generates realistic interactive logon events (Event ID 4624 Logon Type 2/3) and
-    SMB file operations using real AD user identities loaded from user_passwords.json.
+    SMB file operations using real AD user identities loaded from all_user_passwords.csv.
 
     Session lifecycle per user:
-        1. LogonUser() API call  → Event ID 4624 on DC
-        2. Impersonate token     → all file ops appear as that user in Security log
-        3. Map \\DC\CorpData     → SMB session visible via Get-SmbSession
-        4. 2–8 file operations   → realistic mix (create, modify, rename, delete, copy)
-        5. Dwell 2–5 minutes     → simulates user working at desk
-        6. Disconnect + token close → Event ID 4634
+        1. LogonUser() API call  -> Event ID 4624 on DC
+        2. Impersonate token     -> all file ops appear as that user in Security log
+        3. Map \\DC\CorpData     -> SMB session visible via Get-SmbSession
+        4. 2-8 file operations   -> realistic mix (create, modify, rename, delete, copy)
+        5. Dwell 2-5 minutes     -> simulates user working at desk
+        6. Disconnect + token close -> Event ID 4634
 
-    Concurrency: 3–8 sessions run in parallel as PowerShell Jobs.
-    Sessions stagger by 30–90 seconds to avoid all starting simultaneously.
+    Concurrency: 3-8 sessions run in parallel as PowerShell Jobs.
+    Sessions stagger by 30-90 seconds to avoid all starting simultaneously.
 
     Fault tolerance:
         - If LogonUser() fails (password rotated by Blue Team), user is skipped
-          and marked "stale" - session not retried until user_passwords.json is
+          and marked "stale" - session not retried until all_user_passwords.csv is
           re-read (every 30 minutes).
         - If the share is unreachable (firewall, SMB blocked), the session
           gracefully degrades to local-path file ops (still generates logon events).
         - Runs indefinitely; restarts failed jobs automatically.
 
 .PARAMETER UserPasswordFile
-    Path to user_passwords.json (written by Deploy-UserPasswordExport.ps1).
+    Path to all_user_passwords.csv (written by CreateUsers.ps1, copied here by orchestrator Phase 4).
 
 .PARAMETER CorpShareHost
     FQDN or IP of the file server hosting \\HOST\CorpData.
-    Auto-read from user_passwords.json if blank.
+    Auto-read from the ShareHost column of all_user_passwords.csv if blank.
 
 .PARAMETER MinSessions / MaxSessions
-    Concurrent session range. Default: 3–8 (matches plan spec).
+    Concurrent session range. Default: 3-8 (matches plan spec).
 
 .PARAMETER MinDwellSec / MaxDwellSec
-    How long each session idles after file ops. Default: 120–300 sec (2–5 min).
+    How long each session idles after file ops. Default: 120-300 sec (2-5 min).
 
 .PARAMETER StaggerSec
     Max seconds to wait between starting successive sessions. Default: 90.
@@ -164,7 +164,7 @@ function Import-UserPasswordFile {
 
 # ==============================================================================
 # SINGLE SESSION SCRIPTBLOCK (runs as a background job)
-# Each job: logon → map share → file ops → dwell → logoff
+# Each job: logon -> map share -> file ops -> dwell -> logoff
 # ==============================================================================
 
 $sessionBlock = {
@@ -247,7 +247,7 @@ $sessionBlock = {
                 "Note: Legacy timesheet entries require sign-off by EOD.",
                 "See below - escalated from helpdesk (ticket $($PIDS[0])).",
                 "Draft report attached. Please review sections 3 and 4.",
-                "Nail spec updated: gauge tolerance ±0.05mm per QA request.",
+                "Nail spec updated: gauge tolerance +/-0.05mm per QA request.",
                 "Box order confirmed: 2,500 units, delivery ETA next Wednesday."
             )
             return $lines | Get-Random
@@ -289,7 +289,7 @@ $sessionBlock = {
                                 $newName = [System.IO.Path]::GetFileNameWithoutExtension($existing.Name) + $suffix + $existing.Extension
                                 $newPath = Join-Path $targetRoot $newName
                                 if (-not $DryRun) { Rename-Item -Path $existing.FullName -NewName $newName -ErrorAction SilentlyContinue }
-                                SessionLog "Renamed: $($existing.Name) → $newName" "SUCCESS"
+                                SessionLog "Renamed: $($existing.Name) -> $newName" "SUCCESS"
                                 $script:opsPerformed++
                             }
                         }
@@ -314,7 +314,7 @@ $sessionBlock = {
                             if ($src) {
                                 $dest = Join-Path $targetRoot $src.Name
                                 if (-not $DryRun) { Copy-Item $src.FullName $dest -Force -ErrorAction SilentlyContinue }
-                                SessionLog "Copied: $($src.Name) → home dir" "SUCCESS"
+                                SessionLog "Copied: $($src.Name) -> home dir" "SUCCESS"
                                 $script:opsPerformed++
                             }
                         }
@@ -421,10 +421,10 @@ $lastFileReload = [datetime]::MinValue
 $waveCount      = 0
 
 Write-Log "Starting user session simulation loop..." "INFO"
-Write-Log "Concurrent sessions: $MinSessions–$MaxSessions | Stagger: 0–$StaggerSec sec" "INFO"
+Write-Log "Concurrent sessions: $MinSessions-$MaxSessions | Stagger: 0-$StaggerSec sec" "INFO"
 
 while ($true) {
-    # Reload user_passwords.json every 30 minutes (picks up any re-runs of Deploy-UserPasswordExport)
+    # Reload all_user_passwords.csv every 30 minutes (picks up an updated copy of the file)
     if (([datetime]::Now - $lastFileReload).TotalMinutes -gt 30 -or $enrolledUsers.Count -eq 0) {
         $enrolledUsers, $detectedHost = Import-UserPasswordFile -FilePath $UserPasswordFile
         if (-not $CorpShareHost -and $detectedHost) { $CorpShareHost = $detectedHost }
@@ -502,7 +502,7 @@ while ($true) {
 
     Write-Log "Wave $waveCount complete. Active users: $($activeUsers.Count - $staleUsers.Count)." "SUCCESS"
 
-    # Brief rest between waves (30–60 s) before starting the next set of sessions
+    # Brief rest between waves (30-60 s) before starting the next set of sessions
     $restSec = Get-Random -Minimum 30 -Maximum 61
     Write-Log "Resting $restSec s before next wave..." "INFO"
     Start-Sleep -Seconds $restSec
