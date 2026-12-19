@@ -191,6 +191,10 @@ if ($badderblood -eq 'badderblood') {
     $phase = 0
     $Domain = Get-ADDomain
     $setDC = $Domain.PDCEmulator
+    # Phases 7-9 dot-source scripts that Set-Location AD: and never leave. With the location on
+    # the AD drive, UNC paths go to the AD provider: Test-Path '\\domain\SYSVOL\...' is False and
+    # Set-Content to it throws, which broke the GPO phase. Each of those phases returns here.
+    $bbFileSystemLocation = (Get-Location -PSProvider FileSystem).Path
 
     # =====================================================================
     # PHASE 1: LAPS Schema
@@ -413,6 +417,7 @@ if ($badderblood -eq 'badderblood') {
         Write-Host "  [$phase/$totalPhases] Creating realistic ACL misconfigurations..." -ForegroundColor Green
     Write-Progress -Activity "BadderBlood Deployment" -Status "Phase ${phase}: ACL Misconfigurations" -PercentComplete ($phase / $totalPhases * 100)
     . ($basescriptPath + '\AD_Permissions_Randomizer\GenerateRandomPermissions.ps1')
+    Set-Location -LiteralPath $bbFileSystemLocation
 
     # =====================================================================
     # PHASE 8: Group Membership (Realistic Nesting)
@@ -424,6 +429,7 @@ if ($badderblood -eq 'badderblood') {
     . ($basescriptPath + '\AD_Groups_Create\AddRandomToGroups.ps1')
     AddRandomToGroups -Domain $Domain -UserList $AllUsers -GroupList $GroupList `
         -LocalGroupList $LocalGroupList -CompList $CompList
+    Set-Location -LiteralPath $bbFileSystemLocation
 
     # =====================================================================
     # PHASE 9: Attack Vectors (Controlled)
@@ -514,6 +520,7 @@ if ($badderblood -eq 'badderblood') {
         . ($basescriptPath + '\AD_Attack_Vectors\LAPS_Bypass.ps1')
         Set-LAPSBypassMisconfiguration -LAPSBypassCount $LAPSBypassCount
     }
+    Set-Location -LiteralPath $bbFileSystemLocation
 
     # =====================================================================
     # PHASE 10: GPO Misconfigurations (Optional)

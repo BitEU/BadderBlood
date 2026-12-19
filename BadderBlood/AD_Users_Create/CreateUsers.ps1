@@ -69,19 +69,26 @@ function Flush-BBPasswordExport {
 # SMALL GENERATORS
 # =====================================================================
 function New-SWRandomPassword {
-    param([int]$MinPasswordLength = 8, [int]$MaxPasswordLength = 12)
-    $length = Get-Random -Minimum $MinPasswordLength -Maximum ($MaxPasswordLength + 1)
+    # -Avoid takes the account's sAMAccountName and displayName. Windows complexity also rejects a
+    # password containing the sAMAccountName or any displayName token of 3+ characters (split on
+    # , . - _ # space tab), case-insensitively: a draw containing 'rEx' fails for Rex_Melendez.
+    param([int]$MinPasswordLength = 8, [int]$MaxPasswordLength = 12, [string[]]$Avoid = @())
+    $tokens = @($Avoid | Where-Object { $_ } | ForEach-Object { $_; $_ -split '[,.\-_#\s]' } | Where-Object { $_.Length -ge 3 })
     $charSets = @(
         'abcdefghijkmnpqrstuvwxyz',
         'ABCEFGHJKLMNPQRSTUVWXYZ',
         '23456789',
         '!@#$%^&*'
     )
-    $chars = [System.Collections.Generic.List[char]]::new()
-    foreach ($set in $charSets) { $chars.Add($set[(Get-Random -Minimum 0 -Maximum $set.Length)]) }
     $all = -join $charSets
-    while ($chars.Count -lt $length) { $chars.Add($all[(Get-Random -Minimum 0 -Maximum $all.Length)]) }
-    return -join ($chars | Sort-Object { Get-Random })
+    do {
+        $length = Get-Random -Minimum $MinPasswordLength -Maximum ($MaxPasswordLength + 1)
+        $chars = [System.Collections.Generic.List[char]]::new()
+        foreach ($set in $charSets) { $chars.Add($set[(Get-Random -Minimum 0 -Maximum $set.Length)]) }
+        while ($chars.Count -lt $length) { $chars.Add($all[(Get-Random -Minimum 0 -Maximum $all.Length)]) }
+        $password = -join ($chars | Sort-Object { Get-Random })
+    } while (@($tokens | Where-Object { $password.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0)
+    return $password
 }
 
 function New-PhoneNumber {
@@ -569,7 +576,7 @@ function New-ADUserFromRecord {
         }
     }
 
-    $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
+    $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12 -Avoid @($sam, $Record.DisplayName)
 
     # Objects are identified by msDS-cloudExtensionAttribute3, not by a
     # give-away Description, so these can read like a real admin wrote them.
@@ -720,7 +727,7 @@ function New-BBServiceAccount {
         throw "New-BBServiceAccount: target OU '$targetOU' for service account '$name' does not exist on $SetDC. It should have been created by AD_OU_CreateStructure\CreateOUStructure.ps1 (department '$dept' must be in AD_OU_CreateStructure\3lettercodes.csv)."
     }
 
-    $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12
+    $plainPassword = New-SWRandomPassword -MinPasswordLength 8 -MaxPasswordLength 12 -Avoid @($name)
     $description = @(
         "Service account - $dept",
         "$dept application service account",

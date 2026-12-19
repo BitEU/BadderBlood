@@ -118,6 +118,9 @@ Write-Host @"
 # Resolve to an absolute filesystem path before any AD provider changes make
 # relative paths resolve under //RootDSE/ (Set-Location AD: in sub-functions).
 $OutputPath = [System.IO.Path]::GetFullPath($OutputPath)
+# The GPO sections read SYSVOL over \\domain\SYSVOL; with the location on AD: that UNC path goes to
+# the AD provider and Test-Path says False, so they return here first.
+$akFileSystemLocation = (Get-Location -PSProvider FileSystem).Path
 
 # Create output directory
 if (-not (Test-Path $OutputPath)) {
@@ -214,6 +217,7 @@ foreach ($f in @($aclFindings)) { $AllFindings.Add($f) }
 # ============================================================================
 if ($IncludeGPOAnalysis) {
     Write-Status "SECTION 7: Running comprehensive GPO analysis..."
+    Set-Location -LiteralPath $akFileSystemLocation
 
     $gpoFindings = Invoke-AKGPOAudit -DomainDN $DomainDN -DomainDNS $DomainName -BadderBloodUsers $BadderBloodUsers -BadderBloodGroups $BadderBloodGroups
     foreach ($f in @($gpoFindings)) { $AllFindings.Add($f) }
@@ -292,6 +296,7 @@ foreach ($f in @($lapsFindings)) { $AllFindings.Add($f) }
 # ============================================================================
 if ($IncludeGPORemediation) {
     Write-Status "Running GPO Remediation..."
+    Set-Location -LiteralPath $akFileSystemLocation
 
     $remResult = Invoke-AKGPORemediation `
         -Apply:$ApplyGPORemediation `

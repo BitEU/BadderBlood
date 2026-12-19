@@ -571,8 +571,12 @@ function Get-RandomString {
 }
 
 function Get-RandomDate {
+    # Positive DaysBack: 1..DaysBack days ago. Negative: that many days AHEAD (the post-mortem
+    # action items pass -30/-20/-14/-21 for due dates). Get-Random needs Maximum > Minimum.
     param([int]$DaysBack = 365)
-    $date = (Get-Date).AddDays(-(Get-Random -Minimum 1 -Maximum $DaysBack))
+    $days = Get-Random -Minimum 1 -Maximum ([Math]::Max(2, [Math]::Abs($DaysBack)))
+    if ($DaysBack -lt 0) { $days = -$days }
+    $date = (Get-Date).AddDays(-$days)
     return $date.ToString("yyyy-MM-dd")
 }
 

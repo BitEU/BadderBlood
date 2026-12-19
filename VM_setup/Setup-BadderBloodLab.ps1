@@ -35,6 +35,11 @@
 .PARAMETER SyncRepo
     With a re-run (typically -FromStage), copy the CURRENT repo folders over the guest's copies
     at the start of the first guest stage that runs (generated files in the guest are kept).
+.PARAMETER AllowNonElevated
+    Run without administrator rights. Only the host installs need them (Windows Hypervisor
+    Platform, OpenSSH client, QEMU); with this switch those stop with an error if they are needed,
+    and everything else (stages, snapshots, -StartVm) runs normally. QEMU started by an earlier
+    ELEVATED run is invisible to a non-elevated one: shut it down first (monitor 'quit').
 #>
 [CmdletBinding()]
 param(
@@ -48,6 +53,7 @@ param(
     [switch]$StopVm,
     [string]$RevertToSnapshot,
     [switch]$SyncRepo,
+    [switch]$AllowNonElevated,
 
     [ValidateRange(4, 256)][int]$VmMemoryGB = 16,
     [ValidateRange(0, 64)][int]$VmCpus = 0,            # 0 = auto: min(4, number of P-core logical processors)
@@ -135,6 +141,7 @@ $script:QemuProc        = $null
 $script:ColdRestarts    = 0
 $script:CurrentStage    = 'init'
 $script:CpuInfo         = $null
+$script:WhpxAccel       = $null   # -accel value, set by Invoke-Preflight from what this QEMU supports
 $script:RepoSynced      = $false
 $script:RunStart        = Get-Date
 
@@ -615,9 +622,10 @@ function Save-Screenshot {
 function Get-QemuArgs {
     param([switch]$InstallBoot)
     $smp = $script:VmCpuCount
+    if (-not $script:WhpxAccel) { throw (New-SetupError -Attempted 'Building the QEMU command line' -Failed 'The -accel value was not determined (Invoke-Preflight did not run its QEMU check).' -Fix 'This is a script bug: Get-QemuArgs must only be called after Invoke-Preflight.') }
     $a = @(
         '-name', 'BadderBlood-DC01',
-        '-accel', 'whpx', '-machine', 'q35',                       # NEVER kernel-irqchip=off (guest hangs at 100% CPU)
+        '-accel', $script:WhpxAccel, '-machine', 'q35',            # NEVER kernel-irqchip=off (guest hangs at 100% CPU)
         '-cpu', 'Haswell-v4,vendor=GenuineIntel,-xsave',           # no +hypervisor / +kvm_pv_unhalt / xsave (WHPX crashes)
         '-m', "${VmMemoryGB}G",
         '-smp', "$smp,sockets=1,cores=$smp,threads=1",
@@ -1111,7 +1119,12 @@ function Invoke-Preflight {
 
     # Admin
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    Add-PreflightResult 'Administrator rights' $isAdmin $(if ($isAdmin) { 'elevated' } else { New-SetupError -Attempted 'Checking for administrator rights' -Failed 'This PowerShell is not elevated.' -Fix 'Double-click Start-BadderBloodLab.cmd (it asks for UAC elevation) or run from an elevated PowerShell.' })
+    if (-not $isAdmin -and $AllowNonElevated) {
+        Add-PreflightResult 'Administrator rights' $true 'NOT elevated (-AllowNonElevated): fine unless WHPX, OpenSSH or QEMU still has to be installed' -Warning
+    } else {
+        Add-PreflightResult 'Administrator rights' $isAdmin $(if ($isAdmin) { 'elevated' } else { New-SetupError -Attempted 'Checking for administrator rights' -Failed 'This PowerShell is not elevated.' -Fix 'Double-click Start-BadderBloodLab.cmd (it asks for UAC elevation) or run from an elevated PowerShell.' })
+    }
+    $needAdminFix = 'Run elevated (double-click Start-BadderBloodLab.cmd) once so it can install this; -AllowNonElevated only works when nothing needs installing.'
 
     # OS
     $os = Get-CimInstance -ClassName Win32_OperatingSystem
@@ -1144,6 +1157,7 @@ function Invoke-Preflight {
         Add-PreflightResult 'Windows Hypervisor Platform' $false "$whpWhy ($featText). A real run would enable the HypervisorPlatform feature and ask you to reboot."
     } else {
         Write-Log "WHPX not usable: $whpWhy ($featText)" 'WARN'
+        if (-not $isAdmin) { throw (New-SetupError -Attempted 'Enabling Windows Hypervisor Platform (required by QEMU -accel whpx)' -Failed "WHPX is not usable ($whpWhy) and this PowerShell is not elevated." -Fix $needAdminFix) }
         Write-Log "Enabling the Windows Hypervisor Platform feature (Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart)" 'STEP'
         $res = Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All -NoRestart
         Write-Log "Enable-WindowsOptionalFeature finished, RestartNeeded=$($res.RestartNeeded)"
@@ -1185,6 +1199,7 @@ function Invoke-Preflight {
     # OpenSSH client
     $sshMissing = @($SshExe, $ScpExe, $SshKeygenExe | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     if ($sshMissing.Count -gt 0 -and -not $PreflightOnly) {
+        if (-not $isAdmin) { throw (New-SetupError -Attempted 'Installing the Windows OpenSSH client' -Failed "Missing: $($sshMissing -join ', '), and this PowerShell is not elevated." -Fix $needAdminFix) }
         Write-Log "OpenSSH client missing ($($sshMissing -join ', ')); installing capability OpenSSH.Client~~~~0.0.1.0" 'STEP'
         $capRes = Add-WindowsCapability -Online -Name 'OpenSSH.Client~~~~0.0.1.0'
         Write-Log "Add-WindowsCapability OpenSSH.Client finished, RestartNeeded=$($capRes.RestartNeeded)"
@@ -1198,6 +1213,7 @@ function Invoke-Preflight {
     # QEMU
     $qemuMissing = @($QemuExe, $QemuImgExe | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
     if ($qemuMissing.Count -gt 0 -and -not $PreflightOnly) {
+        if (-not $isAdmin) { throw (New-SetupError -Attempted 'Installing QEMU with winget' -Failed "QEMU is not installed ($($qemuMissing -join ', ') missing) and this PowerShell is not elevated." -Fix $needAdminFix) }
         $winget = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
         if (-not (Test-Path -LiteralPath $winget -PathType Leaf)) {
             throw (New-SetupError -Attempted 'Installing QEMU with winget' -Failed "QEMU is not installed ($($qemuMissing -join ', ') missing) and winget was not found at $winget." -Fix 'Install "App Installer" from the Microsoft Store (provides winget), or install QEMU from https://qemu.weilnetz.de/w64/ into C:\Program Files\qemu, then re-run.')
@@ -1209,6 +1225,20 @@ function Invoke-Preflight {
     if ($qemuOk) {
         $v = Invoke-Native -FilePath $QemuImgExe -Arguments @('--version') -Description 'qemu-img --version' -QuietCommandLine
         Add-PreflightResult 'QEMU' $true "$QemuDir ($(($v.StdOut -split "`r?`n")[0]))"
+        # QEMU builds with a whpx-accel 'hyperv' option (seen on 10.2.90 / v11.0.0-rc0) expose Hyper-V
+        # enlightenments by default. Windows then idles its vCPUs through HV_X64_MSR_GUEST_IDLE
+        # (0x400000F0), which this WHPX path does not implement ("Unsupported MSR access" ~120x/s in
+        # qemu-stderr.log), and Setup stalls at "Getting files ready for installation (0%)" with no
+        # ISO reads: ~100 MB written in 25 min vs 6 GB in 3 min with hyperv=off. Builds without the
+        # option cannot take it (QEMU refuses to start), so they keep plain 'whpx'.
+        $wo = Invoke-Native -FilePath $QemuExe -Arguments @('-object', 'whpx-accel,help') -Description 'qemu -object whpx-accel,help' -QuietCommandLine
+        if ($wo.StdOut -match '(?m)^\s*hyperv=') {
+            $script:WhpxAccel = 'whpx,hyperv=off'
+            Write-Log "QEMU whpx-accel has a 'hyperv' option: using -accel whpx,hyperv=off (avoids the guest-idle MSR stall)"
+        } else {
+            $script:WhpxAccel = 'whpx'
+            Write-Log "QEMU whpx-accel has no 'hyperv' option: using -accel whpx"
+        }
     } else {
         Add-PreflightResult 'QEMU' $false (New-SetupError -Attempted "Locating QEMU in $QemuDir" -Failed "Missing: $($qemuMissing -join ', ')$(if ($PreflightOnly) { ' (a real run would install it with winget)' } else { ' even after winget install' })" -Fix 'Install QEMU for Windows (https://qemu.weilnetz.de/w64/) to C:\Program Files\qemu and re-run.')
     }
@@ -1545,7 +1575,7 @@ function Main {
     Write-Log ('#' * 78) 'STEP'
     Write-Log "BadderBlood lab setup started by $([Security.Principal.WindowsIdentity]::GetCurrent().Name) on $env:COMPUTERNAME" 'STEP'
     Write-Log "Repo: $RepoRoot   WorkDir: $WorkDir   Log: $LogFile"
-    Write-Log "Parameters: VmMemoryGB=$VmMemoryGB VmCpus=$VmCpus DiskSizeGB=$DiskSizeGB SshPort=$SshPort RdpPort=$RdpPort MonitorPort=$MonitorPort FromStage=$FromStage SyncRepo=$SyncRepo StartVm=$StartVm StopVm=$StopVm RevertToSnapshot=$RevertToSnapshot HMailServerInstaller=$HMailServerInstaller AdminPassword=<$($AdminPassword.Length) chars>"
+    Write-Log "Parameters: VmMemoryGB=$VmMemoryGB VmCpus=$VmCpus DiskSizeGB=$DiskSizeGB SshPort=$SshPort RdpPort=$RdpPort MonitorPort=$MonitorPort FromStage=$FromStage SyncRepo=$SyncRepo AllowNonElevated=$AllowNonElevated StartVm=$StartVm StopVm=$StopVm RevertToSnapshot=$RevertToSnapshot HMailServerInstaller=$HMailServerInstaller AdminPassword=<$($AdminPassword.Length) chars>"
 
     [void](Invoke-Preflight)
 

@@ -38,11 +38,16 @@ try {
     Write-Step "NuGet provider version $($nuget.Version)"
     Write-Step "Set-PSRepository -Name PSGallery -InstallationPolicy Trusted"
     Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-    Write-Step "Install-Module -Name DSInternals -Force"
-    Install-Module -Name DSInternals -Force
-    $dsi = @(Get-Module -ListAvailable -Name DSInternals)
-    if ($dsi.Count -eq 0) { throw "Install-Module DSInternals finished but Get-Module -ListAvailable -Name DSInternals finds nothing." }
-    Write-Step "DSInternals $($dsi[0].Version) installed"
+    # Pinned: SIDHistory_dsinternals.ps1 needs Add-ADDBSidHistory, and DSInternals 4.15 removed it
+    # from the module's exports "to prevent it from being used in migration scenarios" (4.15 release
+    # notes; still absent in 7.x). 4.14 is the last release that exports it.
+    Write-Step "Install-Module -Name DSInternals -RequiredVersion 4.14 -Force"
+    Install-Module -Name DSInternals -RequiredVersion 4.14 -Force
+    Import-Module -Name DSInternals -RequiredVersion 4.14 -Force
+    if (-not (Get-Command -Name Add-ADDBSidHistory -Module DSInternals -ErrorAction SilentlyContinue)) {
+        throw "DSInternals 4.14 was installed and imported but does not provide Add-ADDBSidHistory."
+    }
+    Write-Step "DSInternals $((Get-Module -Name DSInternals).Version) installed (Add-ADDBSidHistory available)"
 
     # ---- .NET Framework 3.5 from the attached Server ISO (hMailServer needs it) ----
     $sxs = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -and (Test-Path -LiteralPath (Join-Path $_.Root 'sources\sxs') -PathType Container) } |

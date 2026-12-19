@@ -43,7 +43,7 @@ Automated alternative: [VM_setup/README.md](VM_setup/README.md) builds the whole
 4. ```Set-MpPreference -DisableRealtimeMonitoring $true```
 5. ```Install-WindowsFeature -Name ADCS-Cert-Authority -IncludeManagementTools```
 6. ```Install-AdcsCertificationAuthority -CAType EnterpriseRootCA -CryptoProviderName "RSA#Microsoft Software Key Storage Provider" -KeyLength 2048 -HashAlgorithmName SHA256 -Force```
-    - Then install the DSInternals module, which the SID History attack requires (Invoke-BadderBlood stops if it's missing): ```Install-PackageProvider -Name NuGet -Force; Install-Module DSInternals -Force```
+    - Then install the DSInternals module, which the SID History attack requires (Invoke-BadderBlood stops if it's missing): ```Install-PackageProvider -Name NuGet -Force; Install-Module DSInternals -RequiredVersion 4.14 -Force```. Pin the version: DSInternals 4.15 and later no longer export ```Add-ADDBSidHistory```.
 7. Download this repo and copy its contents to the root of the C drive, so you end up with ```C:\BadderBlood```, ```C:\content```, ```C:\ADServices```, and ```C:\Simulator```
 8. Run ```Get-ChildItem -Path C:\BadderBlood, C:\content, C:\ADServices, C:\Simulator -Recurse | Unblock-File```
 9. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
@@ -78,6 +78,8 @@ Automated alternative: [VM_setup/README.md](VM_setup/README.md) builds the whole
 8. Now you can rdp into it via localhost:3390
 
 Note: QEMU prints ```whpx: injection failed, MSI (0, 0) ... lost (c0350005)``` once at startup. It is cosmetic - the guest still boots and takes keyboard input normally. Do not "fix" it with ```kernel-irqchip=off```; that flag silences the message but wedges the guest at the Windows logo with no error.
+
+Note: if ```qemu-system-x86_64.exe -object whpx-accel,help``` lists a ```hyperv=``` option (newer builds, e.g. 10.2.90), use ```-accel whpx,hyperv=off``` instead of ```-accel whpx```. Otherwise the guest floods stderr with ```WHPX: Unsupported MSR access (0x400000f0)``` and Windows Setup sits at "Getting files ready for installation (0%)" indefinitely.
 
 
 ## Nuking your AD (Just use snapshots instead, really dont do this)

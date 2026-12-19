@@ -185,6 +185,19 @@ Write-Log "Invoke-BadderBlood.ps1 artifact confirmed (OU=Admin exists)." "SUCCES
 
 # 3. Verify BadSQL NailInventoryDB exists (quick check via SQL)
 if (-not $SkipPhase2) {
+    # BadSQL's instance is "Automatic (Delayed Start)" (the SQL Server Express default), so for about
+    # two minutes after every boot it is not running and the check below fails. When the instance is
+    # on this machine, start it now and wait for it instead of failing the preflight.
+    $sqlHost, $sqlName = $SqlInstance -split '\\', 2
+    if ($sqlHost -in @('localhost', '.', '(local)', '127.0.0.1', $env:COMPUTERNAME)) {
+        $sqlSvcName = if ($sqlName) { "MSSQL`$$sqlName" } else { 'MSSQLSERVER' }
+        $sqlSvc = Get-Service -Name $sqlSvcName -ErrorAction SilentlyContinue
+        if ($sqlSvc -and $sqlSvc.Status -ne 'Running') {
+            Write-Log "$sqlSvcName is $($sqlSvc.Status) (delayed start after boot) - starting it now." "INFO"
+            Start-Service -Name $sqlSvcName
+            $sqlSvc.WaitForStatus('Running', [TimeSpan]::FromMinutes(3))
+        }
+    }
     try {
         $connStr = if ($SqlSaPassword) {
             $saPlain = [System.Net.NetworkCredential]::new('', $SqlSaPassword).Password
@@ -193,7 +206,10 @@ if (-not $SkipPhase2) {
             "Server=$SqlInstance;Database=master;Integrated Security=SSPI;Connection Timeout=10;"
         }
         $conn = New-Object System.Data.SqlClient.SqlConnection $connStr
-        $conn.Open()
+        # A just-started instance takes a few seconds before it accepts connections.
+        for ($try = 1; ; $try++) {
+            try { $conn.Open(); break } catch { if ($try -ge 6) { throw }; Start-Sleep -Seconds 10 }
+        }
         $cmd = $conn.CreateCommand()
         $cmd.CommandText = "SELECT COUNT(*) FROM sys.databases WHERE name = 'NailInventoryDB'"
         $dbExists = [int]$cmd.ExecuteScalar()
