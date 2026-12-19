@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- BadderBlood lab DC: unattended Windows Server 2022 (Desktop Experience) install, BIOS/MBR, SATA disk -->
+<!-- BadderBlood lab DC: unattended Windows Server 2022 (Desktop Experience) install, BIOS/MBR, SATA disk.
+     TEMPLATE: Setup-BadderBloodLab.ps1 replaces both ADMIN_PASSWORD placeholder values (XML-escaped -AdminPassword)
+     and the TIMEZONE placeholder (the host's Windows time zone id; QEMU runs with -rtc base=localtime)
+     when it builds the config ISO. Do not put a real password in this file. -->
 <unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
   <settings pass="windowsPE">
     <component name="Microsoft-Windows-International-Core-WinPE" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
@@ -57,7 +60,7 @@
   <settings pass="specialize">
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <ComputerName>DC01</ComputerName>
-      <TimeZone>Eastern Standard Time</TimeZone>
+      <TimeZone>@@TIMEZONE@@</TimeZone>
     </component>
     <component name="Microsoft-Windows-TerminalServices-LocalSessionManager" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <fDenyTSConnections>false</fDenyTSConnections>
@@ -76,7 +79,7 @@
     <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
       <UserAccounts>
         <AdministratorPassword>
-          <Value>BadderBl00d!Lab</Value>
+          <Value>@@ADMIN_PASSWORD@@</Value>
           <PlainText>true</PlainText>
         </AdministratorPassword>
       </UserAccounts>
@@ -84,7 +87,7 @@
         <Enabled>true</Enabled>
         <Username>Administrator</Username>
         <Password>
-          <Value>BadderBl00d!Lab</Value>
+          <Value>@@ADMIN_PASSWORD@@</Value>
           <PlainText>true</PlainText>
         </Password>
         <LogonCount>1</LogonCount>

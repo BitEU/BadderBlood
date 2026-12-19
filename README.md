@@ -35,6 +35,8 @@ SecFrame/David Rowe for making [BadBlood](https://www.secframe.com/badblood/).
 
 ## Installation (on a freshly installed Windows Server)
 
+Automated alternative: [VM_setup/README.md](VM_setup/README.md) builds the whole lab in a QEMU VM on a Windows 10/11 PC with one double-click.
+
 1. ```Install-WindowsFeature -Name AD-Domain-Services -IncludeManagementTools```
 2. ```Install-ADDSForest -DomainName "spboxfactory.com"```
 3. Wait for the machine to restart

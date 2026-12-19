@@ -4,3 +4,19 @@
 # Generated employee master record (synthetic PII)
 /content/employee_master.csv
 /content/all_user_passwords.csv
+
+# VM_setup: only the setup sources are tracked. Everything the setup generates (keys, ISOs, qcow2
+# disks, logs, screenshots, state) lives in the work folder (default %USERPROFILE%\BadderBloodLab,
+# outside the repo); this allowlist guarantees none of it can be committed from VM_setup even when
+# -WorkDir points inside it.
+/VM_setup/*
+!/VM_setup/README.md
+!/VM_setup/Start-BadderBloodLab.cmd
+!/VM_setup/Setup-BadderBloodLab.ps1
+!/VM_setup/autounattend.xml
+!/VM_setup/setup/
+/VM_setup/setup/*
+!/VM_setup/setup/FirstLogon.ps1
+!/VM_setup/guest/
+/VM_setup/guest/*
+!/VM_setup/guest/*.ps1
