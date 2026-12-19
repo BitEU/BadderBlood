@@ -76,11 +76,12 @@ function Set-ADIDNSMisconfiguration {
         $groupSID2 = New-Object System.Security.Principal.SecurityIdentifier $attackerGroup2.SID
 
         $acl = Get-Acl "AD:\$dnsZoneDN"
+        # Typed arguments: 4 untyped strings make the constructor overload ambiguous.
         $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
             $groupSID2,
-            "GenericWrite",
-            "Allow",
-            "Descendents"
+            [System.DirectoryServices.ActiveDirectoryRights]::GenericWrite,
+            [System.Security.AccessControl.AccessControlType]::Allow,
+            [System.DirectoryServices.ActiveDirectorySecurityInheritance]::Descendents
         )
         $acl.AddAccessRule($rule)
         try {

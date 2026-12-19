@@ -669,15 +669,29 @@ function Set-ADManagersFromRecords {
         [Parameter(Mandatory = $true)]$Records,
         [Parameter(Mandatory = $true)][string]$SetDC
     )
+    # One query for every manager's DN instead of a Get-ADUser per person.
+    $dnBySam = @{}
+    Get-ADUser -LDAPFilter "(msDS-cloudExtensionAttribute3=BadderBlood)" -Server $SetDC -ResultSetSize $null -ErrorAction Stop |
+        ForEach-Object { $dnBySam[$_.SamAccountName] = $_.DistinguishedName }
+
+    $toLink = @($Records | Where-Object { $_.ManagerSam })
+    $start  = Get-Date
     $linked = 0
-    foreach ($r in $Records) {
-        if (-not $r.ManagerSam) { continue }
+    foreach ($r in $toLink) {
+        $mgrDn = $dnBySam[[string]$r.ManagerSam]
+        if (-not $mgrDn) {
+            throw "Set-ADManagersFromRecords: manager '$($r.ManagerSam)' of '$($r.SamAccountName)' (from the master record) has no tagged AD account on ${SetDC}."
+        }
         try {
-            $mgr = Get-ADUser -Identity $r.ManagerSam -Server $SetDC -ErrorAction Stop
-            Set-ADUser -Identity $r.SamAccountName -Manager $mgr.DistinguishedName -Server $SetDC -ErrorAction Stop
-            $linked++
+            Set-ADUser -Identity $r.SamAccountName -Manager $mgrDn -Server $SetDC -ErrorAction Stop
         } catch {
-            throw "Set-ADManagersFromRecords: linking '$($r.SamAccountName)' to manager '$($r.ManagerSam)' (from the master record) failed on ${SetDC}: $($_.Exception.Message)"
+            throw "Set-ADManagersFromRecords: linking '$($r.SamAccountName)' to manager '$($r.ManagerSam)' ($mgrDn) failed on ${SetDC}: $($_.Exception.Message)"
+        }
+        $linked++
+        if ($linked % 100 -eq 0 -or $linked -eq $toLink.Count) {
+            $elapsed = (Get-Date) - $start
+            $eta = [TimeSpan]::FromSeconds(($elapsed.TotalSeconds / $linked) * ($toLink.Count - $linked))
+            Write-Host ("    managers linked: {0}/{1} | elapsed {2:mm\:ss} | ETA {3:mm\:ss}" -f $linked, $toLink.Count, $elapsed, $eta) -ForegroundColor DarkGray
         }
     }
     return $linked

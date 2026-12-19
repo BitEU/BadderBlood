@@ -289,6 +289,11 @@ if ($badderblood -eq 'badderblood') {
             $status = "Phase ${phase}: Creating users ($completedUsers/$masterCount) | Elapsed $(Format-BBProgressDuration $elapsed) | ETA $(Format-BBProgressDuration $eta)"
             Write-Progress -Activity "BadderBlood Deployment" -Status $status -PercentComplete (($completedUsers / $masterCount) * 100)
         }
+        # Write-Progress only draws in an interactive console - it never reaches a log
+        # or an SSH session - so also print a plain line every 100 users.
+        if ($completedUsers % 100 -eq 0 -or $completedUsers -eq $masterCount) {
+            Write-Host ("    users created: {0}/{1} | elapsed {2} | ETA {3}" -f $completedUsers, $masterCount, (Format-BBProgressDuration $elapsed), (Format-BBProgressDuration $eta)) -ForegroundColor DarkGray
+        }
     }
 
     # Service accounts are not people, so they have no master record.

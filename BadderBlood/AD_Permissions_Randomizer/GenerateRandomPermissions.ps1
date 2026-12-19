@@ -178,9 +178,17 @@ foreach ($wdGroup in $writeDaclGroups) {
     $critOU = $critOUs | Get-Random
     try {
         $groupSID = New-Object System.Security.Principal.SecurityIdentifier $wdGroup.SID
-        $objAcl = Get-Acl $critOU
-        $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule $groupSID, "WriteDacl", "Allow", "Descendents"))
-        Set-Acl -AclObject $objAcl -Path $critOU
+        # Typed arguments: with 4 untyped strings the constructor overload is ambiguous
+        # (inheritance type vs object-type GUID) and New-Object throws. AD:\ path, not
+        # the bare OU object, so Get-Acl/Set-Acl use the AD provider.
+        $critPath = "AD:\$($critOU.DistinguishedName)"
+        $objAcl = Get-Acl -Path $critPath
+        $objAcl.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
+            $groupSID,
+            [System.DirectoryServices.ActiveDirectoryRights]::WriteDacl,
+            [System.Security.AccessControl.AccessControlType]::Allow,
+            [System.DirectoryServices.ActiveDirectorySecurityInheritance]::Descendents)))
+        Set-Acl -AclObject $objAcl -Path $critPath
         Write-Host "    [!] '$($wdGroup.Name)' has WriteDACL on '$($critOU.Name)'" -ForegroundColor Yellow
     } catch { throw }
 }

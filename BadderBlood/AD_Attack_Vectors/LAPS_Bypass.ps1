@@ -143,11 +143,12 @@ function Set-LAPSBypassMisconfiguration {
 
         try {
             $acl = Get-Acl "AD:\$targetOU"
+            # Typed arguments: 4 untyped strings make the constructor overload ambiguous.
             $rule = New-Object System.DirectoryServices.ActiveDirectoryAccessRule(
                 $groupSID,
-                "GenericAll",
-                "Allow",
-                "Descendents"
+                [System.DirectoryServices.ActiveDirectoryRights]::GenericAll,
+                [System.Security.AccessControl.AccessControlType]::Allow,
+                [System.DirectoryServices.ActiveDirectorySecurityInheritance]::Descendents
             )
             $acl.AddAccessRule($rule)
             Set-Acl -AclObject $acl -Path "AD:\$targetOU" -ErrorAction Stop
