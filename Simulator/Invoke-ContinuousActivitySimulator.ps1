@@ -1,16 +1,21 @@
 <#
 .SYNOPSIS
     Master orchestrator for the BadderBlood Continuous Activity Simulator.
-    Runs Phases 1-6 in sequence with dependency checks.
+    Runs Phases 1, 3, 4, 6, 7 and 8 in sequence with dependency checks.
 
 .DESCRIPTION
     Calls deployment scripts in order with preflight checks:
         Phase 1: Deploy-BlackTeamAccounts.ps1    (AD accounts, credentials.json, RoE)
-        Phase 2: Deploy-SupplierDeliveryJob.ps1   (SQL Agent supplier delivery jobs)
         Phase 3: Deploy-HelpdeskSystem.ps1        (ITDeskDB, ASPX API, helpdesk UI)
-        Phase 4: Copy all_user_passwords.csv     (user creds for session + email simulators)
-        Phase 5: Deploy-OrderEndpoint.ps1         (customer order ASPX API, OrdersAppPool)
+        Phase 4: Copy all_user_passwords.csv     (user creds for the simulators, which work AS real staff)
         Phase 6: Deploy-MailServer.ps1            (hMailServer install, mailbox provisioning)
+        Phase 7: Deploy-BoxTracker.ps1            (BoxTracker 4: the live order system, UI + API)
+        Phase 8: Deploy-PurchasingPortal.ps1      (purchasing pages + supplier portal, vendor liaisons)
+
+    Retired (2026-12-20): Phase 2 (Deploy-SupplierDeliveryJob.ps1, scheduled tasks writing supplier
+    deliveries straight into SQL) and Phase 5 (Deploy-OrderEndpoint.ps1, an order API writing new
+    orders into the pre-2020 archive). That work now happens in the Phase 7/8 apps, done by the staff
+    whose job it is (sales reps, shipping, inventory control, vendor liaisons, receiving).
 
     Run this script after:
         1. Invoke-BadderBlood.ps1   (AD infrastructure)
@@ -24,8 +29,9 @@
         Invoke-LockoutSimulator.ps1      (Phase 3 - lockout generator)
         Invoke-HelpdeskAutoResolve.ps1   (Phase 3 - ticket auto-resolution)
         Invoke-UserSessionSimulator.ps1  (Phase 4 - SMB file session generator)
-        Invoke-OrderSimulator.ps1        (Phase 5 - customer order HTTP POST generator)
         Invoke-EmailSimulator.ps1        (Phase 6 - email traffic generator)
+        Invoke-OrderSimulator.ps1        (Phase 7 - sales reps enter orders, shipping ships them)
+        Invoke-SupplierSimulator.ps1     (Phase 8 - purchase orders, vendor liaisons, receiving)
 
 .PARAMETER SqlInstance
     SQL Server instance. Defaults to localhost\BADSQL (matches BadSQL.ps1).
@@ -40,9 +46,6 @@
 .PARAMETER SkipPhase1
     Skip Deploy-BlackTeamAccounts.ps1 (useful if accounts already exist).
 
-.PARAMETER SkipPhase2
-    Skip Deploy-SupplierDeliveryJob.ps1.
-
 .PARAMETER SkipPhase3
     Skip Deploy-HelpdeskSystem.ps1.
 
@@ -52,18 +55,20 @@
 .PARAMETER PasswordCsvPath
     Password CSV written by CreateUsers.ps1 during Invoke-BadderBlood (default: C:\all_user_passwords.csv).
 
-.PARAMETER SkipPhase5
-    Skip Deploy-OrderEndpoint.ps1.
-
 .PARAMETER SkipPhase6
     Skip Deploy-MailServer.ps1.
 
+.PARAMETER SkipPhase7
+    Skip Deploy-BoxTracker.ps1.
+
+.PARAMETER SkipPhase8
+    Skip Deploy-PurchasingPortal.ps1.
 
 .PARAMETER LabSubnet
     Lab network subnet for SMTP relay allowlist (e.g. "192.168.0.0/16"). Used by Phase 6.
 
 .PARAMETER Force
-    Pass -Force to Phase 2/3/5 to recreate resources even if they already exist.
+    Pass -Force to Phases 3/7/8 to recreate resources even if they already exist.
 
 .PARAMETER NonInteractive
     Never prompt; passed through to the phase scripts.
@@ -79,7 +84,7 @@
 
 .EXAMPLE
     # Re-run Phase 3 only (helpdesk system needs update)
-    .\Invoke-ContinuousActivitySimulator.ps1 -SkipPhase1 -SkipPhase2 -SkipPhase4 -SkipPhase5 -SkipPhase6
+    .\Invoke-ContinuousActivitySimulator.ps1 -SkipPhase1 -SkipPhase4 -SkipPhase6 -SkipPhase7 -SkipPhase8
 
 .EXAMPLE
     # Custom SQL instance + explicit sa password
@@ -91,7 +96,7 @@
 
 .NOTES
     Must be run as Domain Admin (for AD account creation in Phase 1).
-    Must have sysadmin / msdb dbo rights on the SQL instance (for Phases 2 & 3).
+    Must have sysadmin rights on the SQL instance (for Phases 3, 7 and 8).
     Must have local admin on the IIS host (for Phase 3 IIS configuration).
 
     Context: Educational / CTF / Active Directory Lab Environment
@@ -109,11 +114,11 @@ param(
     [string]$PasswordCsvPath          = "C:\all_user_passwords.csv",  # Written by CreateUsers.ps1
     [string]$LabSubnet                = "192.168.0.0/16",
     [switch]$SkipPhase1,
-    [switch]$SkipPhase2,
     [switch]$SkipPhase3,
     [switch]$SkipPhase4,
-    [switch]$SkipPhase5,
     [switch]$SkipPhase6,
+    [switch]$SkipPhase7,
+    [switch]$SkipPhase8,
     [switch]$Force,
     [switch]$NonInteractive
 )
@@ -183,8 +188,8 @@ if (-not $adminOU) {
 }
 Write-Log "Invoke-BadderBlood.ps1 artifact confirmed (OU=Admin exists)." "SUCCESS"
 
-# 3. Verify BadSQL NailInventoryDB exists (quick check via SQL)
-if (-not $SkipPhase2) {
+# 3. Verify BadSQL NailInventoryDB exists (quick check via SQL) - the purchasing apps (Phase 8) extend it
+if (-not $SkipPhase8) {
     # BadSQL's instance is "Automatic (Delayed Start)" (the SQL Server Express default), so for about
     # two minutes after every boot it is not running and the check below fails. When the instance is
     # on this machine, start it now and wait for it instead of failing the preflight.
@@ -215,13 +220,13 @@ if (-not $SkipPhase2) {
         $dbExists = [int]$cmd.ExecuteScalar()
         $conn.Close()
         if ($dbExists -eq 0) {
-            Write-Log "NailInventoryDB not found on $SqlInstance. Run BadSQL.ps1 before Phase 2." "ERROR"
+            Write-Log "NailInventoryDB not found on $SqlInstance. Run BadSQL.ps1 before Phase 8." "ERROR"
             exit 1
         }
         Write-Log "BadSQL.ps1 artifact confirmed (NailInventoryDB exists on $SqlInstance)." "SUCCESS"
     } catch {
-        Write-Log "Cannot connect to $SqlInstance for the Phase 2 preflight check (NailInventoryDB): $($_.Exception.Message)" "ERROR"
-        Write-Log "Fix SQL connectivity (instance name, SQL Browser/port, -SqlSaPassword or Windows auth rights) or pass -SkipPhase2." "ERROR"
+        Write-Log "Cannot connect to $SqlInstance for the Phase 8 preflight check (NailInventoryDB): $($_.Exception.Message)" "ERROR"
+        Write-Log "Fix SQL connectivity (instance name, SQL Browser/port, -SqlSaPassword or Windows auth rights) or pass -SkipPhase8." "ERROR"
         exit 1
     }
 }
@@ -259,75 +264,6 @@ if (-not $SkipPhase1) {
     }
 } else {
     Write-Log "Skipping Phase 1 (-SkipPhase1 specified)." "WARNING"
-}
-
-# ==============================================================================
-# PHASE 2
-# ==============================================================================
-
-if (-not $SkipPhase2) {
-    Write-Log "PHASE 2: Supplier Delivery SQL Agent Job" "STEP"
-
-    $phase2Script = Join-Path $ScriptRoot "Deploy-SupplierDeliveryJob.ps1"
-    if (-not (Test-Path $phase2Script)) {
-        Write-Log "Deploy-SupplierDeliveryJob.ps1 not found at $phase2Script" "ERROR"
-        exit 1
-    }
-
-    $phase2Args = @{
-        SqlInstance = $SqlInstance
-    }
-    if ($SqlSaPassword)  { $phase2Args.SqlSaPassword = $SqlSaPassword }
-    if ($Force)          { $phase2Args.Force = $true }
-    if ($NonInteractive) { $phase2Args.NonInteractive = $true }
-
-    try {
-        & $phase2Script @phase2Args
-        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 2 script exited with code $LASTEXITCODE" }
-
-        # The deploy script succeeding only means the scheduled tasks were
-        # REGISTERED. It says nothing about whether they run. They were exiting
-        # with Result 1 and delivering 0 rows while this still logged success,
-        # so run each one now and report what actually happened.
-        $phase2Tasks = @("BLACKTEAM - Supplier Delivery Simulation", "BLACKTEAM - Inventory Reorder Check")
-        $taskFailures = @()
-        # Explicit existence test (no -ErrorAction SilentlyContinue hiding real errors).
-        $registeredTasks = @(Get-ScheduledTask -ErrorAction Stop | Select-Object -ExpandProperty TaskName)
-        foreach ($tn in $phase2Tasks) {
-            if ($registeredTasks -notcontains $tn) { $taskFailures += "$tn was not registered"; continue }
-            try {
-                Start-ScheduledTask -TaskName $tn -ErrorAction Stop
-                $waited = 0
-                do {
-                    Start-Sleep -Seconds 2; $waited += 2
-                    $info = Get-ScheduledTaskInfo -TaskName $tn -ErrorAction Stop
-                } while ($info.LastTaskResult -eq 267009 -and $waited -lt 60)   # 267009 = still running
-
-                if ($info.LastTaskResult -eq 267009) {
-                    $taskFailures += "$tn was still running after 60 s"
-                } elseif ($info.LastTaskResult -ne 0) {
-                    $taskFailures += "$tn exited with result $($info.LastTaskResult)"
-                } else {
-                    Write-Log "  Task '$tn' ran and exited 0." "SUCCESS"
-                }
-            } catch {
-                $taskFailures += "$tn could not be started or queried: $($_.Exception.Message)"
-            }
-        }
-
-        if ($taskFailures.Count -gt 0) {
-            Write-Log "Phase 2 deployed but its scheduled tasks are NOT working:" "ERROR"
-            foreach ($tf in $taskFailures) { Write-Log "  - $tf" "ERROR" }
-            Write-Log "Phase 2 would generate no SQL activity. Check the task's Actions tab and the account it runs as, then re-run." "ERROR"
-            exit 1
-        }
-        Write-Log "Phase 2 completed successfully." "SUCCESS"
-    } catch {
-        Write-Log "Phase 2 failed: $_" "ERROR"
-        exit 1
-    }
-} else {
-    Write-Log "Skipping Phase 2 (-SkipPhase2 specified)." "WARNING"
 }
 
 # ==============================================================================
@@ -404,46 +340,6 @@ if (-not $SkipPhase4) {
 }
 
 # ==============================================================================
-# PHASE 5
-# ==============================================================================
-
-if (-not $SkipPhase5) {
-    Write-Log "PHASE 5: Customer Order Endpoint (ASPX API + OrdersAppPool)" "STEP"
-
-    $phase5Script = Join-Path $ScriptRoot "Deploy-OrderEndpoint.ps1"
-    if (-not (Test-Path $phase5Script)) {
-        Write-Log "Deploy-OrderEndpoint.ps1 not found at $phase5Script" "ERROR"
-        exit 1
-    }
-
-    # Phase 5 requires IIS base path
-    if (-not (Test-Path $IisBasePath)) {
-        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 5, pass -IisBasePath, or pass -SkipPhase5 to deliberately skip it." "ERROR"
-        exit 1
-    }
-
-    $phase5Args = @{
-        SqlInstance  = $SqlInstance
-        IisBasePath  = $IisBasePath
-    }
-    if ($SqlSaPassword)  { $phase5Args.SqlSaPassword  = $SqlSaPassword }
-    if ($SharedPassword) { $phase5Args.SharedPassword = $SharedPassword }
-    if ($Force)          { $phase5Args.Force          = $true }
-    if ($NonInteractive) { $phase5Args.NonInteractive = $true }
-
-    try {
-        & $phase5Script @phase5Args
-        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 5 script exited with code $LASTEXITCODE" }
-        Write-Log "Phase 5 completed successfully." "SUCCESS"
-    } catch {
-        Write-Log "Phase 5 failed: $_" "ERROR"
-        exit 1
-    }
-} else {
-    Write-Log "Skipping Phase 5 (-SkipPhase5 specified)." "WARNING"
-}
-
-# ==============================================================================
 # PHASE 6
 # ==============================================================================
 
@@ -478,6 +374,61 @@ if (-not $SkipPhase6) {
 }
 
 # ==============================================================================
+# PHASE 7 - BoxTracker 4 (the live order system)
+# ==============================================================================
+
+if (-not $SkipPhase7) {
+    Write-Log "PHASE 7: BoxTracker 4 - live order system (database, UI, API)" "STEP"
+    $phase7Script = Join-Path $ScriptRoot "Deploy-BoxTracker.ps1"
+    if (-not (Test-Path $phase7Script)) { Write-Log "Deploy-BoxTracker.ps1 not found at $phase7Script" "ERROR"; exit 1 }
+    if (-not (Test-Path $IisBasePath)) {
+        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 7, pass -IisBasePath, or pass -SkipPhase7 to deliberately skip it." "ERROR"
+        exit 1
+    }
+    $phase7Args = @{ SqlInstance = $SqlInstance; IisBasePath = $IisBasePath }
+    if ($SqlSaPassword)  { $phase7Args.SqlSaPassword  = $SqlSaPassword }
+    if ($Force)          { $phase7Args.Force          = $true }
+    if ($NonInteractive) { $phase7Args.NonInteractive = $true }
+    try {
+        & $phase7Script @phase7Args
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 7 script exited with code $LASTEXITCODE" }
+        Write-Log "Phase 7 completed successfully." "SUCCESS"
+    } catch {
+        Write-Log "Phase 7 failed: $_" "ERROR"
+        exit 1
+    }
+} else {
+    Write-Log "Skipping Phase 7 (-SkipPhase7 specified)." "WARNING"
+}
+
+# ==============================================================================
+# PHASE 8 - Purchasing + supplier portal
+# ==============================================================================
+
+if (-not $SkipPhase8) {
+    Write-Log "PHASE 8: Purchasing pages + supplier portal (vendor liaisons)" "STEP"
+    $phase8Script = Join-Path $ScriptRoot "Deploy-PurchasingPortal.ps1"
+    if (-not (Test-Path $phase8Script)) { Write-Log "Deploy-PurchasingPortal.ps1 not found at $phase8Script" "ERROR"; exit 1 }
+    if (-not (Test-Path $IisBasePath)) {
+        Write-Log "IIS base path '$IisBasePath' not found. Run BadIIS.ps1 before Phase 8, pass -IisBasePath, or pass -SkipPhase8 to deliberately skip it." "ERROR"
+        exit 1
+    }
+    $phase8Args = @{ SqlInstance = $SqlInstance; IisBasePath = $IisBasePath }
+    if ($SqlSaPassword)  { $phase8Args.SqlSaPassword  = $SqlSaPassword }
+    if ($Force)          { $phase8Args.Force          = $true }
+    if ($NonInteractive) { $phase8Args.NonInteractive = $true }
+    try {
+        & $phase8Script @phase8Args
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Phase 8 script exited with code $LASTEXITCODE" }
+        Write-Log "Phase 8 completed successfully." "SUCCESS"
+    } catch {
+        Write-Log "Phase 8 failed: $_" "ERROR"
+        exit 1
+    }
+} else {
+    Write-Log "Skipping Phase 8 (-SkipPhase8 specified)." "WARNING"
+}
+# ==============================================================================
 # FINAL SUMMARY
 # ==============================================================================
 
@@ -488,11 +439,11 @@ Write-Host "  ########################################################" -Foregro
 Write-Host ""
 Write-Log "Phases deployed:" "INFO"
 if (-not $SkipPhase1) { Write-Log "  [x] Phase 1 - Black Team Accounts + credentials.json + RoE" "SUCCESS" }
-if (-not $SkipPhase2) { Write-Log "  [x] Phase 2 - Supplier Delivery SQL Agent Jobs" "SUCCESS" }
 if (-not $SkipPhase3) { Write-Log "  [x] Phase 3 - Helpdesk System (ITDeskDB + ASPX)" "SUCCESS" }
 if (-not $SkipPhase4) { Write-Log "  [x] Phase 4 - User Password Export (all_user_passwords.csv)" "SUCCESS" }
-if (-not $SkipPhase5) { Write-Log "  [x] Phase 5 - Customer Order Endpoint (ASPX + OrdersAppPool)" "SUCCESS" }
 if (-not $SkipPhase6) { Write-Log "  [x] Phase 6 - Mail Server (hMailServer + mailboxes)" "SUCCESS" }
+if (-not $SkipPhase7) { Write-Log "  [x] Phase 7 - BoxTracker 4 (live order system)" "SUCCESS" }
+if (-not $SkipPhase8) { Write-Log "  [x] Phase 8 - Purchasing pages + supplier portal" "SUCCESS" }
 Write-Log "" "INFO"
 Write-Log "Files created:" "INFO"
 Write-Log "  $SimulatorPath\credentials.json" "INFO"
@@ -504,7 +455,8 @@ Write-Log "Then start the runtime scripts on the simulator VM:" "INFO"
 Write-Log "  Invoke-LockoutSimulator.ps1      (Phase 3 - continuous)" "INFO"
 Write-Log "  Invoke-HelpdeskAutoResolve.ps1   (Phase 3 - continuous)" "INFO"
 Write-Log "  Invoke-UserSessionSimulator.ps1  (Phase 4 - continuous)" "INFO"
-Write-Log "  Invoke-OrderSimulator.ps1        (Phase 5 - continuous)" "INFO"
 Write-Log "  Invoke-EmailSimulator.ps1        (Phase 6 - continuous)" "INFO"
+Write-Log "  Invoke-OrderSimulator.ps1        (Phase 7 - continuous)" "INFO"
+Write-Log "  Invoke-SupplierSimulator.ps1     (Phase 8 - continuous)" "INFO"
 Write-Log "Distribute Rules_of_Engagement.txt to Blue Team students before the exercise starts." "INFO"
 Write-Host ""

@@ -3,59 +3,59 @@
     Phase 3 - Helpdesk Auto-Resolution Engine. Runs continuously on the simulator VM.
 
 .DESCRIPTION
-    Polls ITDeskDB.Tickets every 2-5 minutes for Open tickets and automatically
-    resolves 80% of them by running Unlock-ADAccount against the DC.
+    Plays the company's helpdesk staff working the ticket queue: every 2-5 minutes one
+    technician is "on shift", unlocks 80% of the open lockout tickets and assigns the other
+    20% to the L1 queue for Blue Team students to work by hand in the helpdesk UI.
 
-    The remaining 20% are set to 'Assigned' status, leaving them as manual
-    work items for Blue Team students to complete via the helpdesk UI.
+    The technician is a real member of the helpdesk team, found by permission: whoever holds
+    the account-unlock delegation (WriteProperty on lockoutTime) on OU=People - BadderBlood's
+    helpdesk group. The script works AS that person, with their password from
+    all_user_passwords.csv, so the ticket's "resolved by", the IIS log and the DC's 4767
+    (account unlocked) event all name the same technician. No Black Team account unlocks
+    anything; BlackTeam_Scorebot only READS the delegation and the group membership.
 
     Workflow per cycle:
-      1. GET /apps/helpdesk/api/tickets.aspx?status=Open - fetch open tickets
-      2. For each open ticket, randomly decide: auto-resolve (80%) or assign (20%)
-      3. Auto-resolve path:
-           a. Run Unlock-ADAccount via LDAP (using BlackTeam_Scorebot creds)
-           b. POST /apps/helpdesk/api/resolve.aspx  { status: "Resolved" }
-           c. Log success/failure
-      4. Assign path:
-           POST /apps/helpdesk/api/resolve.aspx  { status: "Assigned", resolvedBy: "L1_HelpDesk" }
+      1. Find the team (scorebot, read-only): principals with the unlock delegation on
+         OU=People -> group members (nested), enabled users only
+      2. Pick the technician on shift: a team member with a known, working password
+      3. As the technician:
+           GET  /apps/helpdesk/api/tickets.aspx?status=Open
+           per ticket, 80%: unlock (lockoutTime = 0 over LDAP), then
+                POST resolve.aspx { status: "Resolved" }   (the app credits the logged-on user)
+           per ticket, 20%: POST resolve.aspx { status: "Assigned", assignTo: "L1_HelpDesk" }
 
-    This design means:
-      - Blue Team always has some non-zero manual tickets to work (realism)
-      - The auto-resolve loop proves Unlock-ADAccount connectivity (AD health scoring)
-      - Ticket volume grows over time but never explodes (80% drainage rate)
+    Blue Team changes show up the way they would in a company:
+      - rotated a technician's password: that technician is marked stale and skipped until
+        all_user_passwords.csv is re-read (every 30 min); others take the shift
+      - removed or re-scoped the delegation: the team follows the new delegation; with no one
+        able to unlock, tickets stay Open and the script reports why
 
-    No fallbacks: the scorebot credential in credentials.json is REQUIRED (used for
-    LDAP unlocks and for Windows auth to the helpdesk API); hosts are never
-    discovered or guessed; startup validates that the DC (LDAP 389) and helpdesk
-    host (HTTP) accept TCP connections and exits 1 if not. Failed API calls and
-    failed unlocks are logged as ERROR; after -MaxConsecutiveFailures failed
-    operations in a row the script exits 1.
+    No fallbacks: credentials.json (hosts + scorebot) and all_user_passwords.csv are required;
+    hosts are never discovered or guessed; startup validates that the DC (LDAP 389) and the
+    helpdesk host (HTTP) accept TCP connections and exits 1 if not. Failed operations are
+    logged as ERROR; after -MaxConsecutiveFailures in a row the script exits 1 (the
+    simulator VM's supervisor restarts it).
 
 .PARAMETER DCHostname
     IP or FQDN of the DC. If blank, hosts.dc.ip from credentials.json is used.
-    If neither is present the script exits 1.
-
 .PARAMETER HelpdeskBaseUrl
     Base URL for helpdesk API endpoints.
     Default: http://<hosts.iis.ip from credentials.json>/apps/helpdesk/api
-    (exits 1 if blank and credentials.json has no hosts.iis.ip).
-
 .PARAMETER CredentialFile
-    Path to credentials.json.
-
+    Path to credentials.json (hosts block + scorebot, used read-only).
+.PARAMETER UserPasswordFile
+    all_user_passwords.csv (written by CreateUsers.ps1): the technicians' passwords.
+.PARAMETER UnlockOU
+    The OU whose account-unlock delegation defines the helpdesk team, relative to the domain.
+    Default OU=People (where BadderBlood puts every employee).
 .PARAMETER AutoResolvePercent
     Percentage of open tickets to auto-resolve per cycle (default: 80).
-
 .PARAMETER MinIntervalSec / MaxIntervalSec
     Sleep range between polling cycles (default: 120-300 seconds = 2-5 minutes).
-
 .PARAMETER MaxTicketsPerCycle
     Maximum open tickets fetched per cycle (default: 20).
-
 .PARAMETER MaxConsecutiveFailures
-    Number of consecutive failed operations (ticket fetch, unlock, or resolve
-    POST) after which the script exits 1. Default 3.
-
+    Consecutive failed operations after which the script exits 1. Default 3.
 .PARAMETER ConnectTimeoutMs
     Timeout for the startup TCP reachability checks. Default 5000.
 
@@ -70,6 +70,8 @@ param(
     [string]$DCHostname         = "",
     [string]$HelpdeskBaseUrl    = "",
     [string]$CredentialFile     = "C:\Simulator\credentials.json",
+    [string]$UserPasswordFile   = "C:\Simulator\all_user_passwords.csv",
+    [string]$UnlockOU           = "OU=People",
     [int]$AutoResolvePercent    = 80,
     [int]$MinIntervalSec        = 120,
     [int]$MaxIntervalSec        = 300,
@@ -110,11 +112,9 @@ Write-Log "$(if ($DryRun) { '  DRY RUN MODE - no actual changes made' })" "WARNI
 Write-Log "=================================================================" "INFO"
 
 # ==============================================================================
-# CREDENTIAL HELPER
+# CREDENTIAL HELPERS
 # ==============================================================================
 
-# credentials.json is required: it holds the scorebot credential and the "hosts"
-# block written by Phase 1 (Deploy-BlackTeamAccounts.ps1).
 function Read-CredentialFile {
     if (-not (Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
         Write-Log "credentials.json not found at '$CredentialFile'. Run Phase 1 (Deploy-BlackTeamAccounts.ps1) on the DC and copy the Simulator folder to this VM, or pass -CredentialFile." "ERROR"
@@ -159,6 +159,22 @@ function Get-SimHostAddress {
     return [string]$h.$Role.ip
 }
 
+# The technicians' passwords (sam -> password). Exits 1 if the file cannot be read.
+function Import-StaffPasswords {
+    if (-not (Test-Path -LiteralPath $UserPasswordFile -PathType Leaf)) {
+        Write-Log "User password file not found at '$UserPasswordFile'. Run orchestrator Phase 4 (Invoke-ContinuousActivitySimulator.ps1) and copy the Simulator folder to this VM, or pass -UserPasswordFile." "ERROR"
+        exit 1
+    }
+    try { $rows = @(Import-Csv -LiteralPath $UserPasswordFile -Encoding UTF8 -ErrorAction Stop) } catch {
+        Write-Log "Cannot read '$UserPasswordFile' as CSV: $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+    $map = @{}
+    foreach ($r in $rows) { if ($r.SamAccountName -and $r.Password) { $map[$r.SamAccountName.ToLower()] = $r.Password } }
+    if ($map.Count -eq 0) { Write-Log "'$UserPasswordFile' has no SamAccountName/Password rows." "ERROR"; exit 1 }
+    return $map
+}
+
 # Startup reachability check - fail now rather than discovering it mid-loop.
 function Assert-TcpReachable {
     param([string]$Address, [int]$Port, [string]$What)
@@ -201,83 +217,147 @@ $resolveUrl = "$HelpdeskBaseUrl/resolve.aspx"
 Write-Log "DC: $DCHostname" "INFO"
 Write-Log "Helpdesk tickets: $ticketsUrl" "INFO"
 Write-Log "Helpdesk resolve: $resolveUrl" "INFO"
-Write-Log "Auto-resolve rate: $AutoResolvePercent% | Cycle: $MinIntervalSec-$MaxIntervalSec sec" "INFO"
+Write-Log "Auto-resolve rate: $AutoResolvePercent% | Cycle: $MinIntervalSec-$MaxIntervalSec sec | team: account-unlock delegation on $UnlockOU" "INFO"
 
 Assert-TcpReachable -Address $DCHostname -Port 389 -What "DC LDAP"
 Assert-TcpReachable -Address $helpdeskUri.Host -Port $helpdeskUri.Port -What "helpdesk API (IIS)"
 
-# Scorebot credential is required (LDAP unlocks + helpdesk Windows auth). Get-SimCredential exits 1 if missing.
+# Scorebot: read-only AD access to find the team. Get-SimCredential exits 1 if missing.
 $scorebotCred    = Get-SimCredential -Key "scorebot"
+$NetBiosDomain   = ($scorebotCred.UserName -split '\\')[0]
 $lastCredRefresh = [datetime]::Now
-Write-Log "Scorebot credentials loaded: $($scorebotCred.UserName)" "INFO"
+$StaffPasswords  = Import-StaffPasswords
+$lastCsvRefresh  = [datetime]::Now
+$Stale           = @{}    # technicians whose password no longer works (Blue Team rotated it)
+Write-Log "Scorebot (read-only) loaded: $($scorebotCred.UserName); $($StaffPasswords.Count) user passwords loaded" "INFO"
 
 # ==============================================================================
-# AD UNLOCK FUNCTION (via DirectoryServices - no AD module needed)
+# THE HELPDESK TEAM: whoever holds the account-unlock delegation on $UnlockOU
 # ==============================================================================
 
-# Returns "Unlocked", "NotFound" (the ticket names a user that is not in AD - a reported
-# outcome, e.g. Blue Team deleted the account) or "Error" (LDAP failure, logged as ERROR).
+function ConvertTo-LdapFilterValue([string]$s) { return ($s -replace '\\', '\5c' -replace '\*', '\2a' -replace '\(', '\28' -replace '\)', '\29') }
+
+# Returns @{ sam(lowercase) = group name } for the enabled users in groups that hold WriteProperty
+# on lockoutTime for $UnlockOU (explicit or inherited), read as the scorebot.
+function Get-UnlockTeam {
+    $u = $scorebotCred.UserName; $p = $scorebotCred.GetNetworkCredential().Password
+    $rootDse  = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname/RootDSE", $u, $p)
+    $domainDn = [string]$rootDse.Properties['defaultNamingContext'][0]
+    if (-not $script:LockoutGuid) {
+        $schema = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname/$([string]$rootDse.Properties['schemaNamingContext'][0])", $u, $p)
+        $hit = (New-Object System.DirectoryServices.DirectorySearcher($schema, '(lDAPDisplayName=lockoutTime)', [string[]]@('schemaIDGUID'))).FindOne()
+        if (-not $hit) { throw "lockoutTime is not in the schema at $DCHostname." }
+        $script:LockoutGuid = New-Object Guid (,[byte[]]$hit.Properties['schemaidguid'][0])
+    }
+    $ou = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname/$UnlockOU,$domainDn", $u, $p)
+    $ou.psbase.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+    $sids = @($ou.psbase.ObjectSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.AccessControlType -eq 'Allow' -and $_.ObjectType -eq $script:LockoutGuid -and
+        ($_.ActiveDirectoryRights -band [System.DirectoryServices.ActiveDirectoryRights]::WriteProperty) } |
+        ForEach-Object { $_.IdentityReference.Value } | Select-Object -Unique)
+    $base = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname/$domainDn", $u, $p)
+    $team = @{}
+    foreach ($sid in $sids) {
+        $g = (New-Object System.DirectoryServices.DirectorySearcher($base, "(&(objectClass=group)(objectSid=$sid))", [string[]]@('distinguishedName', 'name'))).FindOne()
+        if (-not $g) { continue }                                  # not a group (a user or a well-known SID)
+        $gName = [string]$g.Properties['name'][0]
+        if ($gName -like 'BlackTeam*') { continue }                # competition infrastructure is not the helpdesk
+        $gDn = ConvertTo-LdapFilterValue ([string]$g.Properties['distinguishedname'][0])
+        $ms = New-Object System.DirectoryServices.DirectorySearcher($base,
+            "(&(objectCategory=person)(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:=$gDn)(!(userAccountControl:1.2.840.113556.1.4.803:=2)))",
+            [string[]]@('sAMAccountName'))
+        $ms.PageSize = 500
+        foreach ($m in $ms.FindAll()) { $team[([string]$m.Properties['samaccountname'][0]).ToLower()] = $gName }
+    }
+    return $team
+}
+
+# Technician on shift: a team member with a known password that has not been found stale.
+function Select-Technician {
+    param([hashtable]$Team)
+    $ready = @($Team.Keys | Where-Object { $StaffPasswords.ContainsKey($_) -and -not $Stale.ContainsKey($_) })
+    if ($ready.Count -eq 0) { return $null }
+    $sam = $ready | Get-Random
+    $sec = ConvertTo-SecureString $StaffPasswords[$sam] -AsPlainText -Force
+    return [pscustomobject]@{ Sam = $sam; Group = $Team[$sam]; Cred = [PSCredential]::new("$NetBiosDomain\$sam", $sec) }
+}
+
+function Set-TechnicianStale {
+    param([string]$Sam, [string]$Why)
+    $script:Stale[$Sam] = $true
+    Write-Log "Technician $Sam marked stale ($Why) - skipped until $UserPasswordFile is re-read." "WARNING"
+}
+
+# ==============================================================================
+# AD UNLOCK (via DirectoryServices - no AD module needed), AS THE TECHNICIAN
+# ==============================================================================
+
+# Returns "Unlocked", "NotFound" (the ticket names a user that is not in AD - a reported outcome,
+# e.g. Blue Team deleted the account), "BadCredential" (the technician's password no longer works),
+# "Denied" (the technician lacks the unlock permission on that user) or "Error".
 function Invoke-UnlockAccount {
-    param([string]$Sam, [PSCredential]$Cred)
+    param([string]$Sam, $Tech)
 
     if ($DryRun) {
-        Write-Log "[DRY RUN] Would unlock: $Sam" "WARNING"
+        Write-Log "[DRY RUN] Would unlock $Sam as $($Tech.Sam)" "WARNING"
         return "Unlocked"
     }
-
+    $u = $Tech.Cred.UserName; $p = $Tech.Cred.GetNetworkCredential().Password
     try {
-        $ldapPath = "LDAP://$DCHostname"
-        $de = New-Object System.DirectoryServices.DirectoryEntry(
-            $ldapPath, $Cred.UserName, $Cred.GetNetworkCredential().Password)
+        $de = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname", $u, $p)
         $searcher = New-Object System.DirectoryServices.DirectorySearcher($de)
-
-        $searcher.Filter = "(&(objectClass=user)(sAMAccountName=$Sam))"
+        $searcher.Filter = "(&(objectClass=user)(sAMAccountName=$(ConvertTo-LdapFilterValue $Sam)))"
         $searcher.PropertiesToLoad.Add("distinguishedName") | Out-Null
         $result = $searcher.FindOne()
         if (-not $result) {
-            Write-Log "User '$Sam' from the ticket was not found in AD via $ldapPath - nothing to unlock." "WARNING"
+            Write-Log "User '$Sam' from the ticket was not found in AD - nothing to unlock." "WARNING"
             return "NotFound"
         }
-
         $userDN = $result.Properties["distinguishedname"][0]
-        $userDE = New-Object System.DirectoryServices.DirectoryEntry(
-            "LDAP://$DCHostname/$userDN",
-            $Cred.UserName,
-            $Cred.GetNetworkCredential().Password)
-
-        # Clear lockout: set lockoutTime to 0
+        $userDE = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$DCHostname/$userDN", $u, $p)
         $userDE.Properties["lockoutTime"].Value = 0
         $userDE.CommitChanges()
         $userDE.Dispose()
-        Write-Log "Unlocked: $Sam" "SUCCESS"
+        Write-Log "Unlocked: $Sam (as $($Tech.Sam))" "SUCCESS"
         return "Unlocked"
     } catch {
-        Write-Log "Failed to unlock $Sam via LDAP://$DCHostname as $($Cred.UserName): $($_.Exception.Message)" "ERROR"
+        $hr = 0
+        $ex = $_.Exception
+        while ($ex) { if ($ex -is [System.Runtime.InteropServices.COMException]) { $hr = $ex.ErrorCode; break }; $ex = $ex.InnerException }
+        if ($hr -eq -2147023570) {        # 0x8007052E: unknown user name or bad password
+            Set-TechnicianStale -Sam $Tech.Sam -Why 'LDAP bind rejected the password'
+            return "BadCredential"
+        }
+        if ($hr -eq -2147024891) {        # 0x80070005: access denied
+            Write-Log "$($Tech.Sam) may not unlock $Sam (access denied): the account-unlock delegation no longer covers this user." "ERROR"
+            return "Denied"
+        }
+        Write-Log "Failed to unlock $Sam via LDAP://$DCHostname as $($Tech.Sam): $($_.Exception.Message)" "ERROR"
         return "Error"
     }
 }
 
 # ==============================================================================
-# FETCH OPEN TICKETS
+# HELPDESK API, AS THE TECHNICIAN
 # ==============================================================================
 
-# A workgroup simulator VM has no domain identity of its own, so authenticate to the
-# Windows-auth helpdesk API as the scorebot account (required). -UseBasicParsing: PS 5.1
-# otherwise needs the IE engine, which isn't there on Server Core or under SYSTEM.
+# Windows-auth helpdesk API. -UseBasicParsing: PS 5.1 otherwise needs the IE engine, which isn't
+# there on Server Core or under SYSTEM. A 401 means the technician's password no longer works.
+function Test-Unauthorized($ErrorRecord) {
+    $r = $ErrorRecord.Exception.Response
+    return ($r -and [int]$r.StatusCode -eq 401)
+}
 
 # Returns the ticket array (possibly empty) on success, or $null on failure (logged as ERROR).
 function Get-OpenTickets {
+    param($Tech)
     # ${...}: a bare $ticketsUrl?status would parse as one variable named "ticketsUrl?status"
     $url = "${ticketsUrl}?status=Open&max=$MaxTicketsPerCycle"
     try {
-        $response = Invoke-WebRequest -Uri $url `
-            -Method GET `
-            -UseBasicParsing `
-            -TimeoutSec 15 `
-            -Credential $script:scorebotCred `
-            -ErrorAction Stop
+        $response = Invoke-WebRequest -Uri $url -Method GET -UseBasicParsing -TimeoutSec 15 -Credential $Tech.Cred -ErrorAction Stop
     } catch {
-        Write-Log "Could not fetch open tickets from $url (as $($script:scorebotCred.UserName)): $($_.Exception.Message)" "ERROR"
+        if (Test-Unauthorized $_) { Set-TechnicianStale -Sam $Tech.Sam -Why 'the helpdesk app returned 401' }
+        Write-Log "Could not fetch open tickets from $url (as $($Tech.Sam)): $($_.Exception.Message)" "ERROR"
         return $null
     }
     try {
@@ -294,41 +374,23 @@ function Get-OpenTickets {
     return ,@($json.tickets)
 }
 
-# ==============================================================================
-# POST RESOLVE
-# ==============================================================================
-
+# Resolved: the app credits the authenticated technician. Assigned: -AssignTo names the queue.
 function Resolve-Ticket {
-    param(
-        [int]$TicketId,
-        [string]$ResolvedBy,
-        [string]$Resolution,
-        [string]$Status = "Resolved"
-    )
+    param([int]$TicketId, $Tech, [string]$Resolution, [string]$Status = "Resolved", [string]$AssignTo = "")
 
     if ($DryRun) {
-        Write-Log "[DRY RUN] Would set ticket $TicketId -> $Status by $ResolvedBy" "WARNING"
+        Write-Log "[DRY RUN] Would set ticket $TicketId -> $Status as $($Tech.Sam)" "WARNING"
         return $true
     }
-
-    $body = @{
-        ticketId   = $TicketId
-        resolvedBy = $ResolvedBy
-        resolution = $Resolution
-        status     = $Status
-    } | ConvertTo-Json -Compress
-
+    $fields = @{ ticketId = $TicketId; resolution = $Resolution; status = $Status }
+    if ($AssignTo) { $fields.assignTo = $AssignTo }
+    $body = $fields | ConvertTo-Json -Compress
     try {
-        $response = Invoke-WebRequest -Uri $resolveUrl `
-            -Method POST `
-            -Body $body `
-            -ContentType "application/json" `
-            -UseBasicParsing `
-            -TimeoutSec 15 `
-            -Credential $script:scorebotCred `
-            -ErrorAction Stop
+        $response = Invoke-WebRequest -Uri $resolveUrl -Method POST -Body $body -ContentType "application/json" `
+            -UseBasicParsing -TimeoutSec 15 -Credential $Tech.Cred -ErrorAction Stop
     } catch {
-        Write-Log "Resolve POST to $resolveUrl failed for ticket $TicketId (status $Status, as $($script:scorebotCred.UserName)): $($_.Exception.Message)" "ERROR"
+        if (Test-Unauthorized $_) { Set-TechnicianStale -Sam $Tech.Sam -Why 'the helpdesk app returned 401' }
+        Write-Log "Resolve POST to $resolveUrl failed for ticket $TicketId (status $Status, as $($Tech.Sam)): $($_.Exception.Message)" "ERROR"
         return $false
     }
     try {
@@ -349,13 +411,13 @@ function Resolve-Ticket {
 # ==============================================================================
 
 $AutoResolutions = @(
-    "Account unlocked via automated monitoring. User notified to clear stale cached credentials."
-    "Unlock-ADAccount executed successfully. Root cause: cached credentials on mobile device."
+    "Account unlocked. User notified to clear stale cached credentials."
+    "Unlock-ADAccount executed. Root cause: cached credentials on mobile device."
     "Account restored. User advised to update saved passwords in browser and mobile mail client."
     "Lockout cleared. Probable cause: old password stored in Windows Credential Manager."
     "Account unlocked. User confirmed: was using old password after recent rotation."
-    "Automated unlock complete. Recommended: enroll in SSPR to reduce future helpdesk calls."
-    "Account lockout resolved. No malicious activity detected in lockout source logs."
+    "Unlock complete. Recommended: enroll in SSPR to reduce future helpdesk calls."
+    "Account lockout resolved. No malicious activity seen in the lockout source logs."
     "Unlock complete. Monitoring for recurrence over next 24 hours."
 )
 
@@ -379,7 +441,7 @@ function Register-Failure {
     $script:consecutiveFailures++
     Write-Log "$What (consecutive failures: $($script:consecutiveFailures)/$MaxConsecutiveFailures)" "ERROR"
     if ($script:consecutiveFailures -ge $MaxConsecutiveFailures) {
-        Write-Log "$($script:consecutiveFailures) consecutive helpdesk/AD operations failed - exiting. See the ERROR lines above; check the helpdesk app (Phase 3, Deploy-HelpdeskSystem.ps1) at $HelpdeskBaseUrl, LDAP on $DCHostname, and the scorebot account in $CredentialFile." "ERROR"
+        Write-Log "$($script:consecutiveFailures) consecutive helpdesk/AD operations failed - exiting. See the ERROR lines above; check the helpdesk app (Phase 3, Deploy-HelpdeskSystem.ps1) at $HelpdeskBaseUrl, LDAP on $DCHostname, the account-unlock delegation on $UnlockOU, and the passwords in $UserPasswordFile." "ERROR"
         exit 1
     }
 }
@@ -387,86 +449,88 @@ function Register-Failure {
 Write-Log "Starting auto-resolve loop..." "INFO"
 
 while ($true) {
-    # Refresh credentials every 5 minutes (honours credentials.json updates).
-    # Get-SimCredential exits 1 if the file or the scorebot entry has gone.
+    # Refresh the scorebot every 5 minutes and the password list every 30 (honours updates;
+    # both exit 1 if their file has gone). Re-reading the list clears the stale technicians.
     if (([datetime]::Now - $lastCredRefresh).TotalMinutes -gt 5) {
         $scorebotCred    = Get-SimCredential -Key "scorebot"
         $lastCredRefresh = [datetime]::Now
-        Write-Log "Scorebot credentials loaded: $($scorebotCred.UserName)" "INFO"
+    }
+    if (([datetime]::Now - $lastCsvRefresh).TotalMinutes -gt 30) {
+        $StaffPasswords = Import-StaffPasswords
+        $Stale          = @{}
+        $lastCsvRefresh = [datetime]::Now
+        Write-Log "Re-read $UserPasswordFile ($($StaffPasswords.Count) passwords); stale technicians cleared" "INFO"
     }
 
     $cycleCount++
     Write-Log "--- Cycle $cycleCount | $(Get-Date -Format 'HH:mm:ss') ---" "INFO"
 
-    # Fetch open tickets ($null = fetch failed, already logged)
-    $openTickets = Get-OpenTickets
-    if ($null -eq $openTickets) {
-        Register-Failure "Ticket fetch failed in cycle $cycleCount."
-    } elseif ($openTickets.Count -eq 0) {
-        $consecutiveFailures = 0
-        Write-Log "No open tickets found. Sleeping..." "INFO"
-    } else {
-        $consecutiveFailures = 0
-        Write-Log "Found $($openTickets.Count) open ticket(s)." "INFO"
+    $tech = $null
+    try {
+        $team = Get-UnlockTeam
+        $tech = Select-Technician -Team $team
+        if (-not $tech) {
+            Register-Failure "Nobody to work the queue: $($team.Count) user(s) hold the account-unlock delegation on $UnlockOU, none with a known, working password. Tickets stay open."
+        }
+    } catch {
+        Register-Failure "Could not read the helpdesk team from AD as $($scorebotCred.UserName): $($_.Exception.Message)"
+    }
 
-        $autoResolved = 0
-        $assigned     = 0
-        $failed       = 0
+    if ($tech) {
+        Write-Log "On shift: $($tech.Sam) ($($tech.Group), $($team.Count) on the team)" "INFO"
+        $openTickets = Get-OpenTickets -Tech $tech
+        if ($null -eq $openTickets) {
+            Register-Failure "Ticket fetch failed in cycle $cycleCount."
+        } elseif ($openTickets.Count -eq 0) {
+            $consecutiveFailures = 0
+            Write-Log "No open tickets found. Sleeping..." "INFO"
+        } else {
+            $consecutiveFailures = 0
+            Write-Log "Found $($openTickets.Count) open ticket(s)." "INFO"
+            $autoResolved = 0; $assigned = 0; $failed = 0
 
-        foreach ($ticket in $openTickets) {
-            $tid  = $ticket.ticketId
-            $tnum = $ticket.ticketNumber
-            $sam  = $ticket.userSam
-            $name = $ticket.displayName
+            foreach ($ticket in $openTickets) {
+                if ($Stale.ContainsKey($tech.Sam)) { break }   # password rotated mid-shift: next cycle, next technician
+                $tid  = $ticket.ticketId
+                $tnum = $ticket.ticketNumber
+                $sam  = $ticket.userSam
 
-            # Randomly decide: auto-resolve or assign (80/20 split)
-            $roll = Get-Random -Minimum 1 -Maximum 101
-            if ($roll -le $AutoResolvePercent) {
-                # Auto-resolve path
-                Write-Log "Auto-resolving $tnum ($sam)..." "INFO"
-
-                $unlock     = Invoke-UnlockAccount -Sam $sam -Cred $scorebotCred
-                if ($unlock -eq "Error") {
-                    # Do NOT mark the ticket resolved when the unlock itself failed - leave it Open.
-                    $failed++
-                    Register-Failure "Unlock of $sam failed; ticket $tnum left Open."
-                } else {
-                    $resolution = ($AutoResolutions | Get-Random)
-                    if ($unlock -eq "NotFound") {
-                        $resolution = "Unlock not performed: user not found in AD. " + $resolution
+                $roll = Get-Random -Minimum 1 -Maximum 101
+                if ($roll -le $AutoResolvePercent) {
+                    Write-Log "Auto-resolving $tnum ($sam) as $($tech.Sam)..." "INFO"
+                    $unlock = Invoke-UnlockAccount -Sam $sam -Tech $tech
+                    if ($unlock -in 'Error', 'Denied', 'BadCredential') {
+                        # Do NOT mark the ticket resolved when the unlock itself failed - leave it Open.
+                        $failed++
+                        Register-Failure "Unlock of $sam as $($tech.Sam) failed ($unlock); ticket $tnum left Open."
+                    } else {
+                        $resolution = ($AutoResolutions | Get-Random)
+                        if ($unlock -eq "NotFound") { $resolution = "Unlock not performed: user not found in AD. " + $resolution }
+                        if (Resolve-Ticket -TicketId $tid -Tech $tech -Resolution $resolution -Status "Resolved") {
+                            Write-Log "Resolved: $tnum - $sam (by $($tech.Sam))" "SUCCESS"
+                            $autoResolved++
+                            $consecutiveFailures = 0
+                        } else {
+                            $failed++
+                            Register-Failure "API update (Resolved) failed for $tnum."
+                        }
                     }
-
-                    if (Resolve-Ticket -TicketId $tid -ResolvedBy "AutoResolve_Bot" `
-                            -Resolution $resolution -Status "Resolved") {
-                        Write-Log "Resolved: $tnum - $sam" "SUCCESS"
-                        $autoResolved++
+                } else {
+                    Write-Log "Assigning $tnum ($sam) to the L1 queue (triaged by $($tech.Sam))..." "INFO"
+                    if (Resolve-Ticket -TicketId $tid -Tech $tech -Resolution ($L1Assignments | Get-Random) -Status "Assigned" -AssignTo "L1_HelpDesk") {
+                        Write-Log "Assigned: $tnum - $sam" "SUCCESS"
+                        $assigned++
                         $consecutiveFailures = 0
                     } else {
                         $failed++
-                        Register-Failure "API update (Resolved) failed for $tnum."
+                        Register-Failure "API update (Assigned) failed for $tnum."
                     }
                 }
-            } else {
-                # Assign to L1 for manual work
-                Write-Log "Assigning $tnum ($sam) to L1 staff..." "INFO"
-                $note = ($L1Assignments | Get-Random)
-
-                if (Resolve-Ticket -TicketId $tid -ResolvedBy "L1_HelpDesk" `
-                        -Resolution $note -Status "Assigned") {
-                    Write-Log "Assigned: $tnum - $sam" "SUCCESS"
-                    $assigned++
-                    $consecutiveFailures = 0
-                } else {
-                    $failed++
-                    Register-Failure "API update (Assigned) failed for $tnum."
-                }
+                # Brief pause between tickets to avoid hammering the API
+                Start-Sleep -Milliseconds (Get-Random -Minimum 500 -Maximum 2000)
             }
-
-            # Brief pause between tickets to avoid hammering the API
-            Start-Sleep -Milliseconds (Get-Random -Minimum 500 -Maximum 2000)
+            Write-Log "Cycle $cycleCount summary ($($tech.Sam)): AutoResolved=$autoResolved, Assigned=$assigned, Failed=$failed" "SUCCESS"
         }
-
-        Write-Log "Cycle $cycleCount summary: AutoResolved=$autoResolved, Assigned=$assigned, Failed=$failed" "SUCCESS"
     }
 
     $sleepSec = Get-Random -Minimum $MinIntervalSec -Maximum $MaxIntervalSec

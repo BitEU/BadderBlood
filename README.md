@@ -47,7 +47,7 @@ Automated alternative: [VM_setup/README.md](VM_setup/README.md) builds the whole
 7. Download this repo and copy its contents to the root of the C drive, so you end up with ```C:\BadderBlood```, ```C:\content```, ```C:\ADServices```, and ```C:\Simulator```
 8. Run ```Get-ChildItem -Path C:\BadderBlood, C:\content, C:\ADServices, C:\Simulator -Recurse | Unblock-File```
 9. ```powershell.exe -ExecutionPolicy Bypass -File C:\BadderBlood\Invoke-BadderBlood.ps1```
-10. The answer key and the draw.io org charts are generated automatically as the last phase of step 9, into a timestamped folder under ```C:\content\```. You get `OrgChart_Company.drawio` plus one chart per department, because the company-wide chart is unreadable at 1200 people. Nothing else to run.
+10. The answer key and the draw.io org charts are generated automatically as the last phase of step 9, into a timestamped folder under ```C:\content\```. You get `OrgChart_Company.drawio` plus one chart per department, because the company-wide chart is unreadable at 1200 people. Nothing else to run. Students who get Domain Admin can read anything on the DC, so copy the answer key off it and delete `C:\content` (and the `C:\BadderBlood` / `C:\ADServices` scripts) before they get access; the [VM_setup](VM_setup/README.md) build does this for you.
     - Skip it with ```-SkipAnswerKey``` if you want the domain built without the instructor bundle.
     - Re-run it any time with ```powershell.exe -ExecutionPolicy Bypass -File C:\content\BadderBloodAnswerKey.ps1 -IncludeGPOAnalysis```
     - Want only a chart, without re-auditing the domain? ```powershell.exe -ExecutionPolicy Bypass -File C:\content\AnswerKey_Sections\AK_OrgChart.ps1 -Department PRD```

@@ -7,7 +7,6 @@
 #   - OpenSSH: firewall rule BLACKTEAM-OpenSSH-Server-In-TCP, scoped to the management NIC (Black Team
 #     access is out of band; nothing on the lab network reaches sshd), and the sshd display name
 #   - the lab key in administrators_authorized_keys: comment 'BLACKTEAM-lab-management-key'
-#   - DC01: the scheduled tasks that simulate supplier deliveries / reorders ('SBF - ...' -> 'BLACKTEAM - ...')
 #   - DC01: hMailServer's SMTP rules lose the 'BadderBlood-' name prefix (company infrastructure, no label)
 # Exit 0 = success; anything else = failure.
 $ErrorActionPreference = 'Stop'
@@ -47,20 +46,6 @@ try {
             [IO.File]::WriteAllText($ak, (($new -join "`n") + "`n"), (New-Object System.Text.ASCIIEncoding))
             Write-Step 'lab key in administrators_authorized_keys: comment -> BLACKTEAM-lab-management-key (was the instructor PC name)'
         } else { Write-Step 'lab key comment already labelled' }
-    }
-
-    # ---- DC01: simulation scheduled tasks ------------------------------------------------------
-    foreach ($pair in @(@('SBF - Supplier Delivery Simulation', 'BLACKTEAM - Supplier Delivery Simulation'), @('SBF - Inventory Reorder Check', 'BLACKTEAM - Inventory Reorder Check'))) {
-        $t = Get-ScheduledTask -TaskPath '\' -TaskName $pair[0] -ErrorAction SilentlyContinue
-        if (-not $t) { continue }
-        if ($t.Principal.UserId -notin 'SYSTEM', 'NT AUTHORITY\SYSTEM') { throw "Task '$($pair[0])' runs as $($t.Principal.UserId), not SYSTEM: re-registering it would need that account's password." }
-        $desc = '<Description>Competition infrastructure (Black Team): simulated business activity. Off-limits (Rules of Engagement).</Description>'
-        $xml = (Export-ScheduledTask -TaskPath '\' -TaskName $pair[0]) -replace '<URI>[^<]*</URI>', '' -replace '<Description>[^<]*</Description>', ''
-        $xml = $xml -replace '<RegistrationInfo>', "<RegistrationInfo>$desc" -replace '<RegistrationInfo\s*/>', "<RegistrationInfo>$desc</RegistrationInfo>"
-        Register-ScheduledTask -TaskPath '\' -TaskName $pair[1] -Xml $xml -User 'SYSTEM' -Force | Out-Null
-        if (-not (Get-ScheduledTask -TaskPath '\' -TaskName $pair[1] -ErrorAction SilentlyContinue)) { throw "Task '$($pair[1])' is not registered after Register-ScheduledTask." }
-        Unregister-ScheduledTask -TaskPath '\' -TaskName $pair[0] -Confirm:$false
-        Write-Step "scheduled task '$($pair[0])' -> '$($pair[1])'"
     }
 
     # ---- DC01: hMailServer SMTP rules (company infrastructure: plain names) --------------------

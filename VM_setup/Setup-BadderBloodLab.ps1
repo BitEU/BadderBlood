@@ -14,9 +14,14 @@
     what failed and what to do. Nothing is silently substituted, guessed or skipped.
 
     Stages (in order):  download, sshkey, configiso, install-os, promote-dc, prereqs,
-                        badderblood, services, mail, simulator, labnet, simulator-vm
+                        badderblood, services, mail, simulator, labnet, simulator-vm, finalize
     Snapshots:          clean-os, dc-promoted, pre-badderblood, badderblood, services, mail, full-lab,
-                        lab-network, simulator-vm (dc01.qcow2); simulator-vm (sim.qcow2)
+                        lab-network, simulator-vm, student-ready (dc01.qcow2); simulator-vm (sim.qcow2)
+
+    The answer key is generated on DC01 during the badderblood stage, then moved off it: the
+    simulator-vm stage copies it to the simulator VM (C:\BLACKTEAM\AnswerKey) and to
+    <WorkDir>\answer-key, and the finalize stage deletes it - with the other build leftovers students
+    could read (the BadderBlood/ADServices scripts, the user password list, C:\BBSetup) - from DC01.
 
     Lab network: DC01 has a second NIC on the shared lab segment (VM_setup\LabNetwork.ps1: a MAC-learning
     switch process on 127.0.0.1, 10.10.0.0/24, DC01 = 10.10.0.10). Every VM start makes sure it runs; the
@@ -44,10 +49,12 @@
     Gracefully shut the lab down (simulator VM first, then DC01: Stop-Computer over SSH) and stop QEMU.
 .PARAMETER RevertToSnapshot
     With the VMs stopped, revert dc01.qcow2 to the named snapshot (does not change state.txt). For
-    'simulator-vm' the simulator VM's disk is reverted too.
+    'simulator-vm' and 'student-ready' the simulator VM's disk is reverted (to its simulator-vm
+    snapshot) too.
 .PARAMETER SyncRepo
     With a re-run (typically -FromStage), copy the CURRENT repo folders over the guest's copies
-    at the start of the first guest stage that runs (generated files in the guest are kept).
+    at the start of the first guest stage that runs (generated files in the guest, and the
+    Simulator\credentials.json the simulator stage writes, are kept).
 .PARAMETER AllowNonElevated
     Run without administrator rights. Only the host installs need them (Windows Hypervisor
     Platform, OpenSSH client, QEMU); with this switch those stop with an error if they are needed,
@@ -58,7 +65,7 @@
 param(
     [string]$WorkDir = (Join-Path $env:USERPROFILE 'BadderBloodLab'),
 
-    [ValidateSet('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')]
+    [ValidateSet('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm', 'finalize')]
     [string]$FromStage,
 
     [switch]$PreflightOnly,
@@ -82,7 +89,7 @@ param(
     [ValidateRange(1, 65535)][int]$SimSshPort = 2223,
     [ValidateRange(1, 65535)][int]$SimRdpPort = 3391,
     [ValidateRange(1, 65535)][int]$SimMonitorPort = 4445,
-    [ValidateRange(5, 120)][int]$SimVerifyMinutes = 25,
+    [ValidateRange(5, 120)][int]$SimVerifyMinutes = 40,    # the supplier chain (reorder -> vendor ships -> received) takes ~20 min
 
     [string]$AdminPassword = 'BadderBl00d!Lab',        # guest Administrator AND DSRM password
     [string]$HMailServerInstaller,                     # optional: local hMailServer 5.6.8 .exe
@@ -112,8 +119,8 @@ $HMailSize        = 4377845
 $HMailSha256      = 'B7239676CD5EB9F21BF49C9AE170E7004B8ABECB7EEA08108930866A37D72659'
 $HMailBrowserUrl  = 'https://www.hmailserver.com/download_getfile?performdownload=1&downloadid=271'
 
-$AllStages   = @('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')
-$GuestStages = @('install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')
+$AllStages   = @('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm', 'finalize')
+$GuestStages = @('install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm', 'finalize')
 $StageSnapshot = @{
     'install-os'   = 'clean-os'
     'promote-dc'   = 'dc-promoted'
@@ -124,13 +131,17 @@ $StageSnapshot = @{
     'simulator'    = 'full-lab'
     'labnet'       = 'lab-network'
     'simulator-vm' = 'simulator-vm'    # also the name of the simulator VM's own snapshot (sim.qcow2)
+    'finalize'     = 'student-ready'   # the lab as students get it; the reset point
 }
 # Runtime generators the simulator VM runs (Simulator\); the rest of that folder is DC-side deployment
-$SimGenerators = @('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator')
+$SimGenerators = @('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator', 'Invoke-SupplierSimulator')
 $SimComputerName = 'SBF-SIM'
 $RepoFolders = @('BadderBlood', 'content', 'ADServices', 'Simulator', 'tests')
 # Generated by the lab itself (see the root .gitignore); never shipped into the guest.
 $RepoGeneratedFiles = @('content\employee_master.csv', 'content\all_user_passwords.csv')
+# Repo files the deployment rewrites in place in the guest; -SyncRepo never copies these over the
+# guest's copy. credentials.json is written by the simulator stage (BlackTeam passwords, 'hosts').
+$GuestWrittenRepoFiles = @('Simulator\credentials.json')
 
 $QemuDir      = Join-Path $env:ProgramFiles 'qemu'
 $QemuExe      = Join-Path $QemuDir 'qemu-system-x86_64.exe'
@@ -992,16 +1003,33 @@ function Invoke-Guest {
     return (Invoke-Native -FilePath $SshExe -Arguments $sshArgs -Description 'ssh' -NoThrow -TimeoutSeconds $TimeoutSeconds -Stream:$Stream -StreamPrefix '[guest] ' -QuietCommandLine:$Quiet -TimeoutIsResult:$TimeoutIsResult -Redact $Redact)
 }
 
+# Runs a short, repeatable ssh/scp call and retries it when the connection itself failed (exit 255).
+# Win32-OpenSSH in the guest now and then drops a connection before authentication (sshd logs
+# 'ssh_dispatch_run_fatal ... Unknown error [preauth]'), and a build opens hundreds of them.
+# Only for calls that are safe to repeat: a 255 from a long guest script means a crash or reboot.
+function Invoke-SshRetry {
+    param([Parameter(Mandatory = $true)][scriptblock]$Call, [Parameter(Mandatory = $true)][string]$What)
+    for ($attempt = 1; ; $attempt++) {
+        $res = & $Call
+        if ($res.ExitCode -ne 255 -or $attempt -ge 3) { return $res }
+        Write-Log "$What : SSH connection dropped (exit 255, attempt $attempt of 3): $(($res.StdErr + ' ' + $res.StdOut).Trim()) - retrying in 5 s" 'WARN'
+        Start-Sleep -Seconds 5
+    }
+}
+
 function Copy-ToGuest {
     param([Parameter(Mandatory = $true)][string]$LocalPath, [Parameter(Mandatory = $true)][string]$RemoteName)
     if ($RemoteName -match '[\s"'']') { throw "Internal error: remote file name must not contain spaces or quotes: $RemoteName" }
     $len = (Get-Item -LiteralPath $LocalPath).Length
-    $r = Invoke-Guest -Command "New-Item -ItemType Directory -Path $GuestScriptDir -Force | Out-Null" -TimeoutSeconds 120
+    $r = Invoke-SshRetry -What "Creating $GuestScriptDir in the guest" -Call { Invoke-Guest -Command "New-Item -ItemType Directory -Path $GuestScriptDir -Force | Out-Null" -TimeoutSeconds 120 }
     if ($r.ExitCode -ne 0) { throw (New-SetupError -Attempted "Creating $GuestScriptDir in the guest" -Failed "ssh exit $($r.ExitCode): $($r.StdOut)$($r.StdErr)" -Fix "Check SSH connectivity (see $LogFile).") }
     $remote = "$GuestUser@127.0.0.1:" + (($GuestScriptDir -replace '\\', '/') + '/' + $RemoteName)
     $scpArgs = (Get-SshOptions) + @('-P', [string]$SshPort, $LocalPath, $remote)
-    [void](Invoke-Native -FilePath $ScpExe -Arguments $scpArgs -Description "scp $RemoteName to guest" -TimeoutSeconds 900)
-    $r = Invoke-Guest -Command "(Get-Item -LiteralPath $GuestScriptDir\$RemoteName).Length" -TimeoutSeconds 120 -Quiet
+    $r = Invoke-SshRetry -What "scp $RemoteName to guest" -Call { Invoke-Native -FilePath $ScpExe -Arguments $scpArgs -Description "scp $RemoteName to guest" -TimeoutSeconds 900 -NoThrow }
+    if ($r.ExitCode -ne 0) {
+        throw (New-SetupError -Attempted "scp $LocalPath to guest $GuestScriptDir\$RemoteName" -Failed "Exit code $($r.ExitCode). Output:`r`n$(Get-TextTail ($r.StdOut + "`r`n" + $r.StdErr) 40)" -Fix "Read the output above and $LogFile, fix the cause, then re-run (completed stages are skipped).")
+    }
+    $r = Invoke-SshRetry -What "Checking $GuestScriptDir\$RemoteName in the guest" -Call { Invoke-Guest -Command "(Get-Item -LiteralPath $GuestScriptDir\$RemoteName).Length" -TimeoutSeconds 120 -Quiet }
     if ($r.ExitCode -ne 0 -or $r.StdOut.Trim() -ne [string]$len) {
         throw (New-SetupError -Attempted "Verifying $GuestScriptDir\$RemoteName after scp" -Failed "Expected $len bytes, guest reports [$($r.StdOut.Trim())] (ssh exit $($r.ExitCode)) $($r.StdErr)" -Fix "Re-run; check free space in the guest.")
     }
@@ -1346,7 +1374,7 @@ function Invoke-Preflight {
     $missing = @()
     foreach ($d in $RepoFolders) { if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $d) -PathType Container)) { $missing += "$RepoRoot\$d" } }
     foreach ($f in @('autounattend.xml', 'setup\FirstLogon.ps1', 'guest\Guest-PromoteDC.ps1', 'guest\Guest-Prereqs.ps1', 'guest\Guest-InstallHMailServer.ps1', 'guest\Guest-Probe.ps1', 'guest\Guest-LabNetwork.ps1', 'LabNetwork.ps1',
-                     'guest\Guest-SimulatorDcPrep.ps1', 'guest\Guest-SimulatorVerify.ps1', 'guest\Guest-BlackTeamLabels.ps1', 'LabSwitch.ps1',
+                     'guest\Guest-SimulatorDcPrep.ps1', 'guest\Guest-SimulatorVerify.ps1', 'guest\Guest-BlackTeamLabels.ps1', 'guest\Guest-Finalize.ps1', 'LabSwitch.ps1',
                      'simulator-vm\Guest-SimulatorVm.ps1', 'simulator-vm\Start-SimulatorLoop.ps1',
                      'desktop\Build-SbfDesktopTemplate.ps1', 'desktop\unattend-clone-template.xml')) {
         if (-not (Test-Path -LiteralPath (Join-Path $ScriptDir $f) -PathType Leaf)) { $missing += "$ScriptDir\$f" }
@@ -1499,7 +1527,10 @@ function Get-StringSha256 {
 
 $ProbeFirstLogon = 'if (Test-Path C:\FirstLogon.failed) { Get-Content C:\FirstLogon.failed; exit 77 }; if (Test-Path C:\FirstLogon.done) { hostname; exit 0 }; exit 1'
 $ProbeHostname   = 'hostname; exit 0'
-$ProbeDomain     = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuestScriptDir\Guest-Probe.ps1 -Check Domain -Expected $DomainName; exit `$LASTEXITCODE"
+# Inline (no file in the guest): the finalize stage deletes C:\BBSetup, and -StartVm boots that lab.
+# AD Web Services can take minutes after boot; an error means "not ready yet" (exit 1).
+$ProbeDomain     = ('try { Import-Module ActiveDirectory -ErrorAction Stop; $d = Get-ADDomain -ErrorAction Stop } catch { ''Get-ADDomain not ready: '' + $_.Exception.Message; exit 1 }; ' +
+                    'if ($d.DNSRoot -ne ''@@DOMAIN@@'') { ''Get-ADDomain DNSRoot is '' + $d.DNSRoot + '', expected @@DOMAIN@@''; exit 77 }; ''DNSRoot='' + $d.DNSRoot + '' PDC='' + $d.PDCEmulator; exit 0').Replace('@@DOMAIN@@', $DomainName)
 
 function Invoke-StageInstallOs {
     Assert-QemuStopped
@@ -1619,6 +1650,21 @@ function New-SimulatorBundle {
     }
     Copy-Item -LiteralPath (Join-Path $ScriptDir 'simulator-vm\Start-SimulatorLoop.ps1') -Destination $dir
     foreach ($f in 'credentials.json', 'all_user_passwords.csv') { Copy-FromGuest -RemotePath "C:\Simulator\$f" -LocalPath (Join-Path $dir $f) }
+
+    # The answer key leaves DC01 (the finalize stage deletes it there): it goes to the simulator VM
+    # (C:\BLACKTEAM\AnswerKey) and stays in WorkDir\answer-key on this PC for the instructor.
+    $st = Read-State
+    if (-not $st.Values.ContainsKey('AnswerKeyPath')) { throw (New-SetupError -Attempted 'Collecting the answer key for the simulator VM' -Failed 'state.txt has no AnswerKeyPath (the badderblood stage records it).' -Fix 'Re-run from the badderblood stage.') }
+    $ak = $st.Values['AnswerKeyPath']
+    $akName = Split-Path -Leaf $ak
+    $r = Invoke-Guest -Command "Compress-Archive -Path $ak -DestinationPath $GuestScriptDir\answerkey.zip -Force; exit 0" -TimeoutSeconds 300
+    if ($r.ExitCode -ne 0) { throw (New-SetupError -Attempted "Zipping the answer key $ak on DC01" -Failed "ssh exit $($r.ExitCode): $($r.StdOut) $($r.StdErr)" -Fix 'Check that the folder exists on DC01.') }
+    $hostAk = Join-Path $WorkDir 'answer-key'
+    New-Item -ItemType Directory -Force -Path $hostAk | Out-Null
+    $akZip = Join-Path $hostAk "$akName.zip"
+    Copy-FromGuest -RemotePath "$GuestScriptDir\answerkey.zip" -LocalPath $akZip
+    Expand-Archive -LiteralPath $akZip -DestinationPath (Join-Path $dir 'AnswerKey')
+    Write-Log "Answer key $akName -> $akZip (instructor copy) and into the simulator VM bundle" 'OK'
     Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip
     Remove-Item -LiteralPath $dir -Recurse -Force
     return $zip
@@ -1701,6 +1747,19 @@ function Invoke-StageSimulatorVm {
     Use-Vm dc
 }
 
+# Last stage: removes what the build left on DC01 that students (Domain Admins) could read - the answer
+# key, the scripts that create every weakness, the user password list, C:\BBSetup itself - and fixes
+# what must survive a reboot (SQL on TCP 1433, the lab NIC's firewall profile). See Guest-Finalize.ps1.
+function Invoke-StageFinalize {
+    # The student-visible IT docs (BadIIS /about and /it_docs/network) were written during the services
+    # stage, before the lab network existed, with DC01's management address. Republish their network
+    # facts from the lab segment only (ADServices\Publish-ITDocs.ps1; re-run whenever student-visible
+    # infrastructure changes).
+    Copy-ToGuest -LocalPath (Join-Path $RepoRoot 'ADServices\Publish-ITDocs.ps1') -RemoteName 'Publish-ITDocs.ps1'
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Publish-ITDocs.ps1" -Arguments "-Subnets $LabSubnet" -Description "IT docs: network facts from the lab segment $LabSubnet only"
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-Finalize.ps1" -Description 'Finalize DC01 for students: remove build leftovers and answer-key material, SQL on TCP 1433, NLA after AD DS'
+}
+
 # Boots the simulator VM (after DC01: its generators need the DC) and waits until every generator task
 # runs. Does nothing before the simulator-vm stage has built it.
 function Start-SimulatorVm {
@@ -1725,6 +1784,13 @@ function Sync-RepoToGuest {
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
     New-Item -ItemType Directory -Path $tmp | Out-Null
     Copy-RepoTo -Destination $tmp
+    foreach ($g in $GuestWrittenRepoFiles) {
+        $p = Join-Path $tmp $g
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            Remove-Item -LiteralPath $p -Force
+            Write-Log "-SyncRepo: $g not synced (the guest's copy is written by the deployment and is kept)" 'INFO'
+        }
+    }
     Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $zip
     Copy-ToGuest -LocalPath $zip -RemoteName 'repo-sync.zip'
     $r = Invoke-Guest -Command "Expand-Archive -LiteralPath $GuestScriptDir\repo-sync.zip -DestinationPath C:\ -Force; Get-ChildItem -LiteralPath C:\BadderBlood,C:\content,C:\ADServices,C:\Simulator,C:\tests -Recurse -File | Unblock-File; exit 0" -TimeoutSeconds 600
@@ -1777,6 +1843,7 @@ function Invoke-Stage {
             Assert-DesktopTemplate     # before DC01 boots: building the template takes ~90 min
             Invoke-GuestStage -Stage $Stage -Body { Invoke-StageSimulatorVm }
         }
+        'finalize'    { Invoke-GuestStage -Stage $Stage -Body { Invoke-StageFinalize } }
     }
     Set-StageComplete -Stage $Stage
     Write-Log ("Stage '{0}' took {1:N1} min" -f $Stage, ((Get-Date) - $t0).TotalMinutes) 'OK'
@@ -1801,7 +1868,7 @@ function Write-Summary {
         "  SSH:   `"$SshExe`" -i `"$KeyPath`" -p $SshPort -o UserKnownHostsFile=`"$KnownHostsPath`" $GuestUser@127.0.0.1",
         "  RDP:   mstsc /v:localhost:$RdpPort    user: SPBOXFACTORY\$GuestUser   password: $AdminPassword",
         "  hMailServer admin password: MyP@ssw0rd123!",
-        "  Answer key (in the guest): $ak   (C:\content\AnswerKey_*)",
+        $(if ($st.Complete.ContainsKey('finalize')) { "  Answer key: $(Join-Path $WorkDir 'answer-key')\$(Split-Path -Leaf $ak).zip and on the simulator VM in C:\BLACKTEAM\AnswerKey (removed from DC01)" } else { "  Answer key (in the guest): $ak   (C:\content\AnswerKey_*)" }),
         "  Snapshots in $DiskPath :",
         "      $($Snapshots -join ', ')",
         "  Lab network: $($LabNet.Prefix).0/$($LabNet.PrefixLength) (switch '$($LabNet.SwitchName)' on 127.0.0.1, $LogsDir\labswitch.log); DC01 = $(Get-LabIp $LabNet.DcSlot)"
@@ -1816,6 +1883,7 @@ function Write-Summary {
             "      generators: tasks \BLACKTEAM\*, logs C:\Simulator\Logs, credentials C:\Simulator\credentials.json"
         )
     }
+    if ($st.Complete.ContainsKey('finalize')) { $resetTo = $StageSnapshot['finalize'] }
     $lines += @(
         "  Reset:  Setup-BadderBloodLab.ps1 -StopVm ; Setup-BadderBloodLab.ps1 -RevertToSnapshot $resetTo ; Setup-BadderBloodLab.ps1 -StartVm",
         "  This run: $mins min, cold restarts this run: $($script:ColdRestarts), all runs: $total",
@@ -1865,8 +1933,10 @@ function Main {
         if ($simDisk) { Use-Vm sim; Assert-QemuStopped; Use-Vm dc }
         Restore-DiskSnapshot -Name $RevertToSnapshot
         if ($simDisk) {
-            if ($RevertToSnapshot -eq $StageSnapshot['simulator-vm']) {
-                Use-Vm sim; Restore-DiskSnapshot -Name $RevertToSnapshot; Use-Vm dc
+            # The simulator VM has one snapshot, taken by the simulator-vm stage; it matches DC01 from
+            # that stage on (finalize only changes DC01).
+            if ($RevertToSnapshot -in $StageSnapshot['simulator-vm'], $StageSnapshot['finalize']) {
+                Use-Vm sim; Restore-DiskSnapshot -Name $StageSnapshot['simulator-vm']; Use-Vm dc
             } else {
                 Write-Log "The simulator VM's disk ($SimDiskPath) was left as it is. DC01 is now at '$RevertToSnapshot', from before the simulator-vm stage: its settings for the simulator (credentials.json hosts, SMTP relay and firewall) are gone and the generators will fail. -FromStage simulator-vm rebuilds both." 'WARN'
             }

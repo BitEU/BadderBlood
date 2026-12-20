@@ -82,6 +82,16 @@ try { UnlockUserAccount -objGroup $helpdeskGroup -objOU $peopleOU -inheritanceTy
 # MISCONFIGURATION: Also grant on Tier 1 OU (covers admin accounts!)
 try { ResetUserPasswords -objGroup $helpdeskGroup -objOU $tier1OU -inheritanceType 'Descendents' } catch { throw }
 Write-Host "    [!] Helpdesk '$($helpdeskGroup.Name)' has password reset on Tier 1 OU" -ForegroundColor Yellow
+# The helpdesk staff are the members of this delegation (an empty group left both the intended
+# rights and the Tier 1 misconfiguration dormant). The activity simulator's helpdesk auto-resolver
+# finds the team the same way - whoever holds the unlock delegation on People - and works as them.
+$helpdeskStaff = @(Get-ADUser -Filter { Enabled -eq $true } -Properties Title -Server $setDC -ResultSetSize $null |
+    Where-Object { $_.Title -in 'Helpdesk Analyst', 'Desktop Support Technician', 'Service Desk Supervisor', 'Service Desk Lead' })
+if ($helpdeskStaff.Count -eq 0) {
+    throw "Scenario 1: no enabled users titled Helpdesk Analyst / Desktop Support Technician / Service Desk Supervisor / Service Desk Lead to staff '$($helpdeskGroup.Name)' - check CreateUsers and jobtitles.csv."
+}
+try { Add-ADGroupMember -Identity $helpdeskGroup -Members $helpdeskStaff -Server $setDC -ErrorAction Stop } catch { throw "Scenario 1: adding the $($helpdeskStaff.Count) helpdesk staff to '$($helpdeskGroup.Name)' failed: $($_.Exception.Message)" }
+Write-Host "    [+] Helpdesk '$($helpdeskGroup.Name)' staffed with $($helpdeskStaff.Count) helpdesk/service desk users" -ForegroundColor Green
 
 # =========================================================================
 # SCENARIO 2: IT group with FullControl on specific department OUs

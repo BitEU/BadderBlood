@@ -473,6 +473,10 @@ if (-not (Test-Path -LiteralPath $tcpRegPath)) {
     exit 1
 }
 Set-ItemProperty -LiteralPath $tcpRegPath -Name "Enabled" -Value 1 -ErrorAction Stop
+# A named instance (Express) listens on a DYNAMIC port by default, which the TCP 1433 firewall rule
+# below would not cover: pin it to 1433 on all addresses (IPAll), as the documentation here promises.
+Set-ItemProperty -LiteralPath "$tcpRegPath\IPAll" -Name "TcpDynamicPorts" -Value "" -ErrorAction Stop
+Set-ItemProperty -LiteralPath "$tcpRegPath\IPAll" -Name "TcpPort" -Value "1433" -ErrorAction Stop
 
 # Open firewall for SQL
 Write-Log "Opening firewall port 1433 (SQL) and 1434 (SQL Browser)..." "INFO"
@@ -489,7 +493,15 @@ if ($LASTEXITCODE -ne 0) {
 
 # Restart SQL so TCP/IP takes effect
 Restart-Service -Name $sqlSvcName -Force -ErrorAction Stop
-Start-Sleep -Seconds 8
+$tcpDeadline = (Get-Date).AddSeconds(90)
+while (-not (Get-NetTCPConnection -LocalPort 1433 -State Listen -ErrorAction SilentlyContinue)) {
+    if ((Get-Date) -gt $tcpDeadline) {
+        Write-Log "SQL Server ($sqlSvcName) is not listening on TCP 1433 90 s after the restart (IPAll TcpPort=1433 was set)." "ERROR"
+        exit 1
+    }
+    Start-Sleep -Seconds 3
+}
+Write-Log "SQL Server listening on TCP 1433 (static port, covered by the firewall rule)" "SUCCESS"
 
 # ==============================================================================
 # 5. SQL HELPER FUNCTIONS

@@ -28,6 +28,12 @@
     running elsewhere. There is no automatic substitute.
 .PARAMETER SharePath
     Root of the generated file shares to scan. Must exist.
+.PARAMETER GeneratedBefore
+    On a lab that has already been used (the VM_setup simulator VM copies and edits files in home
+    folders), pass the time content generation finished - for a VM_setup build, the 'services' stage
+    time in state.txt. Files created at or after it are later activity and are left out of the two
+    metadata checks, because a Windows copy legitimately keeps the modified time and gets a new
+    creation time. Without it every file is judged (right for a fresh build).
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\tests\Test-DeployedRealism.ps1
 .EXAMPLE
@@ -38,7 +44,8 @@ param(
     [string]$DataDir    = "C:\BadderBlood\AD_Data",
     [int]$SampleSize    = 600,
     [switch]$Full,
-    [switch]$SkipAD
+    [switch]$SkipAD,
+    [datetime]$GeneratedBefore      # see .PARAMETER GeneratedBefore
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,6 +79,7 @@ foreach ($d in $depts) {
 }
 
 $failures = [System.Collections.Generic.List[string]]::new()
+$script:vanished = 0
 $stats    = [ordered]@{ ADUsers = 0; Files = 0; TitleRefs = 0; PeopleRefs = 0; Groups = 0 }
 
 # ---------------------------------------------------------------------------
@@ -84,6 +92,8 @@ if ($SkipAD) {
     try {
         Import-Module ActiveDirectory -ErrorAction Stop
         $users = @(Get-ADUser -Filter { Enabled -eq $true } -Properties Title, Department, DisplayName -ErrorAction Stop)
+        # A document may name a disabled account (e.g. the built-in Guest in a group roster): it exists
+        $disabled = @(Get-ADUser -Filter { Enabled -eq $false } -Properties DisplayName -ErrorAction Stop)
     } catch {
         Stop-Test "Active Directory is not reachable ($($_.Exception.Message)). This test must run on the built DC; pass -SkipAD only to deliberately skip the AD checks."
     }
@@ -92,6 +102,10 @@ if ($SkipAD) {
     }
     & {
         $stats.ADUsers = $users.Count
+        foreach ($u in $disabled) {
+            if ($u.Name)        { $adNames[$u.Name] = $true }
+            if ($u.DisplayName) { $adNames[$u.DisplayName] = $true }
+        }
         foreach ($u in $users) {
             if ($u.Name)        { $adNames[$u.Name] = $true }
             if ($u.DisplayName) { $adNames[$u.DisplayName] = $true }
@@ -123,11 +137,15 @@ if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
     $stats.Files = $textFiles.Count
 
     foreach ($f in $textFiles) {
-        $content = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop
+        # A live lab's share changes while it is scanned (the user-session simulator renames and
+        # deletes files): a file gone since the listing is counted, not an error.
+        try { $content = Get-Content -LiteralPath $f.FullName -Raw -ErrorAction Stop }
+        catch [System.Management.Automation.ItemNotFoundException] { $script:vanished++; continue }
         # An empty file names nothing; that is a result, not a read failure.
         if (-not $content) { continue }
 
-        foreach ($m in [regex]::Matches($content, '(?m)^\s*Title:\s*(.+?)\s*$')) {
+        # [ \t] not \s: an empty "Title:" field must not swallow the next line ("Department: ...")
+        foreach ($m in [regex]::Matches($content, '(?m)^[ \t]*Title:[ \t]*(.+?)[ \t]*\r?$')) {
             $t = $m.Groups[1].Value.Trim()
             if (-not $t -or $t -match '^\$|^<') { continue }
             $stats.TitleRefs++
@@ -137,7 +155,7 @@ if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
         }
 
         if (-not $SkipAD) {
-            foreach ($m in [regex]::Matches($content, '(?m)^\s*Name:\s*(.+?)\s*$')) {
+            foreach ($m in [regex]::Matches($content, '(?m)^[ \t]*Name:[ \t]*(.+?)[ \t]*\r?$')) {
                 $n = $m.Groups[1].Value.Trim()
                 if (-not $n -or $n -match '^\$|^<|^-') { continue }
                 $stats.PeopleRefs++
@@ -158,6 +176,16 @@ if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
     $allFiles = @(Get-ChildItem -Path $SharePath -Recurse -File -ErrorAction Stop)
     if (-not $Full -and $allFiles.Count -gt ($SampleSize * 4)) {
         $allFiles = $allFiles | Get-Random -Count ($SampleSize * 4)
+    }
+
+    # Activity after generation is judged by Windows' rules, not the generator's: copying a file keeps
+    # its modified time and gives the copy a new creation time, so on a lab that has been used (the
+    # user-session simulator copies files) "modified before created" and identical copies with
+    # different creation times are normal. -GeneratedBefore leaves such later files out of both checks.
+    if ($GeneratedBefore) {
+        $later = @($allFiles | Where-Object { $_.CreationTime -ge $GeneratedBefore }).Count
+        $allFiles = @($allFiles | Where-Object { $_.CreationTime -lt $GeneratedBefore })
+        Write-Host "Metadata checks: $later file(s) created at or after $GeneratedBefore are later activity and are not judged"
     }
 
     $futureCount = 0
@@ -184,6 +212,7 @@ if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
     $textForHash = @($allFiles | Where-Object { $_.Extension -in '.txt', '.md' -and $_.Length -gt 0 -and $_.Length -lt 512KB })
     $byHash = @{}
     foreach ($f in $textForHash) {
+        if (-not (Test-Path -LiteralPath $f.FullName -PathType Leaf)) { $script:vanished++; continue }   # see section 2
         $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm MD5 -ErrorAction Stop).Hash
         if (-not $byHash.ContainsKey($h)) { $byHash[$h] = [System.Collections.Generic.List[object]]::new() }
         $byHash[$h].Add($f)
@@ -208,6 +237,7 @@ if (-not (Test-Path -LiteralPath $SharePath -PathType Container)) {
 Write-Host ""
 Write-Host ("Totals: {0} AD users, {1} documents, {2} title refs, {3} people refs" -f `
     $stats.ADUsers, $stats.Files, $stats.TitleRefs, $stats.PeopleRefs)
+if ($script:vanished) { Write-Host "$($script:vanished) file(s) disappeared while being scanned (live share: renamed or deleted since the listing)" }
 Write-Host ""
 
 if ($failures.Count) {

@@ -11,7 +11,7 @@
 # stopped service does not burn the generator's failure budget while IIS/SQL are still coming up.
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator')]
+    [ValidateSet('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator', 'Invoke-SupplierSimulator')]
     [string]$Generator,
     [int]$RestartDelaySec = 120,
     [string]$SimulatorDir = 'C:\Simulator'

@@ -19,7 +19,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-$Generators = @('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator')
+$Generators = @('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator', 'Invoke-SupplierSimulator')
 $TaskPath = '\BLACKTEAM\'
 
 function Write-Step([string]$Message) { Write-Output "[simvm] $Message" }
@@ -76,6 +76,14 @@ try {
     $need = @($Generators | ForEach-Object { "$_.ps1" }) + @('Start-SimulatorLoop.ps1', 'credentials.json', 'all_user_passwords.csv')
     $missing = @($need | Where-Object { -not (Test-Path -LiteralPath (Join-Path $SimulatorDir $_) -PathType Leaf) })
     if ($missing.Count -gt 0) { throw "The bundle is missing: $($missing -join ', ')" }
+    # The answer key lives here, out of band, and nowhere students can reach (the DC copy is deleted)
+    $akSrc = Join-Path $SimulatorDir 'AnswerKey'
+    if (-not (Test-Path -LiteralPath $akSrc -PathType Container)) { throw "The bundle has no AnswerKey folder." }
+    New-Item -ItemType Directory -Force -Path 'C:\BLACKTEAM' | Out-Null
+    if (Test-Path -LiteralPath 'C:\BLACKTEAM\AnswerKey') { Remove-Item -LiteralPath 'C:\BLACKTEAM\AnswerKey' -Recurse -Force }
+    Move-Item -LiteralPath $akSrc -Destination 'C:\BLACKTEAM\AnswerKey'
+    Write-Step "answer key: C:\BLACKTEAM\AnswerKey ($(@(Get-ChildItem -LiteralPath 'C:\BLACKTEAM\AnswerKey' -Recurse -File).Count) files)"
+
     $creds = Get-Content -LiteralPath (Join-Path $SimulatorDir 'credentials.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $wrong = @('dc', 'iis', 'sql', 'smb', 'smtp' | Where-Object { $creds.hosts.$_.ip -ne $DcIp })
     if ($wrong.Count -gt 0) { throw "credentials.json hosts $($wrong -join ', ') do not point at $DcIp." }

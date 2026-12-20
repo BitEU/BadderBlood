@@ -13,8 +13,9 @@
          /apps/helpdesk/api/status  - returns open ticket count (for scoring)
          /apps/helpdesk/index.html  - Blue Team ticket management UI
 
-    3. Wires up the ASPX app pool as a Windows Auth identity
-       (survives when Blue Team disables Basic Auth)
+    3. Runs the app in its own app pool (ApplicationPoolIdentity, with its own SQL login) behind
+       Windows Auth (survives when Blue Team disables Basic Auth); the app credits whoever is
+       logged on, never a name sent by the client
 
     The lockout generator and auto-resolve engine (Invoke-LockoutSimulator.ps1
     and Invoke-HelpdeskAutoResolve.ps1) run separately on the simulator VM.
@@ -25,12 +26,11 @@
 
 .PARAMETER DomainNB
     Domain NetBIOS name override. The domain is always read from AD (Get-ADDomain); this
-    only overrides the NetBIOS name used for the BlackTeam_SQLBot login/pool identity.
+    only overrides the NetBIOS name used for the BlackTeam_SQLBot SQL login (read access for scoring).
 
 .PARAMETER SharedPassword
-    Password of the BlackTeam accounts (as set by Deploy-BlackTeamAccounts.ps1). Used as the
-    HelpdeskAppPool identity password (DOMAIN\BlackTeam_SQLBot). Defaults to the same
-    shared password Phase 1 uses when it is not supplied.
+    Password of the BlackTeam accounts (as set by Deploy-BlackTeamAccounts.ps1). Kept for the
+    orchestrator's call; no longer used (the app pool no longer runs as a BlackTeam account).
 
 .NOTES
     Run AFTER:
@@ -484,19 +484,40 @@ VALUES ('$sam', '$name', '$dept', '$iss', '$pri', 'Automated',
     if (Invoke-Sql -Database "ITDeskDB" -Query $seedSql -StepName "seed ticket for $sam") { $insertedCount++ }
 }
 
-# Mark ~75% of seed tickets as already resolved (history)
+# Mark ~75% of seed tickets as already resolved (history), each by a real member of the helpdesk
+# staff (the people BadderBlood puts in the account-unlock delegation), never by a bot name.
+try {
+    $helpdeskStaff = @(Get-ADUser -Filter { Enabled -eq $true } -Properties Title -ErrorAction Stop |
+        Where-Object { $_.Title -in 'Helpdesk Analyst', 'Desktop Support Technician', 'Service Desk Supervisor', 'Service Desk Lead' } |
+        ForEach-Object { $_.SamAccountName })
+} catch {
+    Write-Log "Get-ADUser for the helpdesk staff (seeded ticket history) failed: $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+if ($helpdeskStaff.Count -eq 0) {
+    Write-Log "No enabled users titled Helpdesk Analyst / Desktop Support Technician / Service Desk Supervisor / Service Desk Lead: nobody to credit the seeded ticket history to. Run BadderBlood (CreateUsers) first." "ERROR"
+    exit 1
+}
+$staffValues = ($helpdeskStaff | ForEach-Object { "(N'$($_.Replace("'", "''"))')" }) -join ','
 $seedResolve = @"
-UPDATE Tickets
+DECLARE @staff TABLE (i INT IDENTITY(0,1), sam NVARCHAR(50));
+INSERT INTO @staff (sam) VALUES $staffValues;
+DECLARE @n INT = (SELECT COUNT(*) FROM @staff);
+
+-- JOIN on a per-ticket hash: a NEWID() inside a subquery is evaluated per staff row and matches several
+UPDATE t
 SET Status       = 'Resolved',
-    ResolvedBy   = 'AutoResolve_Bot',
-    ResolvedDate = DATEADD(minute, 15, CreatedDate),
+    ResolvedBy   = s.sam,
+    ResolvedDate = DATEADD(minute, 15, t.CreatedDate),
     Resolution   = 'Account unlocked via Unlock-ADAccount. User notified.'
-WHERE TicketID % 4 != 0;   -- leave 25% open
+FROM Tickets t
+JOIN @staff s ON s.i = ABS(CHECKSUM(t.TicketID, t.UserSam)) % @n
+WHERE t.TicketID % 4 != 0;   -- leave 25% open
 
 INSERT INTO TicketHistory (TicketID, Action, PerformedBy, Details)
-SELECT TicketID, 'Resolved', 'AutoResolve_Bot', 'Automatic unlock - account restored'
+SELECT TicketID, 'Resolved', ResolvedBy, 'Account unlocked by the helpdesk'
 FROM Tickets
-WHERE Status = 'Resolved' AND ResolvedBy = 'AutoResolve_Bot';
+WHERE Status = 'Resolved';
 "@
 $null = Invoke-Sql -Database "ITDeskDB" -Query $seedResolve -StepName "mark seed tickets resolved"
 Write-Log "Seeded $insertedCount tickets ($([int]($insertedCount * 0.75)) auto-resolved, $([int]($insertedCount * 0.25)) open)." "SUCCESS"
@@ -900,7 +921,7 @@ function submitResolve() {
     fetch('/apps/helpdesk/api/resolve.aspx', {
         method: 'POST',
         headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ ticketId: parseInt(id), resolvedBy: 'BluTeam_ITStaff', resolution: res })
+        body: JSON.stringify({ ticketId: parseInt(id), resolution: res })
     })
     .then(r => r.json())
     .then(() => { closeModal(); refreshAll(); })
@@ -1027,9 +1048,13 @@ $resolveAspx = @"
         try {
             string body       = new StreamReader(Request.InputStream).ReadToEnd();
             string ticketIdStr = ExtractJson(body, "ticketId")   ?? "0";
-            string resolvedBy  = ExtractJson(body, "resolvedBy") ?? "BluTeam_ITStaff";
             string resolution  = ExtractJson(body, "resolution") ?? "Resolved by Blue Team.";
             string status      = ExtractJson(body, "status")     ?? "Resolved";
+            // Who did it is the authenticated Windows user (the app allows no anonymous access);
+            // a name in the request only says which queue an Assigned ticket goes to.
+            string actor = Context.User.Identity.Name;
+            if (actor.Contains("\\")) actor = actor.Substring(actor.IndexOf('\\') + 1);
+            string resolvedBy = status == "Assigned" ? (ExtractJson(body, "assignTo") ?? ExtractJson(body, "resolvedBy") ?? actor) : actor;
             int ticketId = int.Parse(ticketIdStr);
 
             using (var conn = new SqlConnection(ConnStr)) {
@@ -1120,15 +1145,11 @@ function Wait-AppPoolState {
 try {
     # WebAdministration was imported (and verified) in section 4.
 
-    # Create dedicated app pool for the helpdesk.
-    # Must run as a Windows identity that has SQL access to ITDeskDB.
-    # BlackTeam_SQLBot already has db_datareader/db_datawriter on ITDeskDB
-    # (granted in section 7 above), so we use it as the pool identity.
-    # This matches the OrdersAppPool pattern (which runs as BlackTeam_WebBot).
+    # Dedicated app pool for the helpdesk, running as its own ApplicationPoolIdentity (like the other
+    # company apps). No Black Team account runs a company app: those are competition infrastructure,
+    # and a rotated BlackTeam password must never be what takes the helpdesk down.
     $poolName = "HelpdeskAppPool"
-    $helpdeskIdentity = "$DomainNB\BlackTeam_SQLBot"
-    # BlackTeam shared password (-SharedPassword; same one Deploy-BlackTeamAccounts sets)
-    $helpdeskPassword = [System.Net.NetworkCredential]::new('', $SharedPassword).Password
+    $helpdeskIdentity = "IIS APPPOOL\$poolName"
 
     if (-not (Test-Path "IIS:\AppPools\$poolName")) {
         New-WebAppPool -Name $poolName -ErrorAction Stop | Out-Null
@@ -1150,16 +1171,28 @@ try {
 
     # Use appcmd for identity -- Set-ItemProperty is unreliable for processModel
     # nested properties when the pool already exists (the values silently don't stick).
-    Invoke-AppCmd -Description "set identity of app pool '$poolName' to $helpdeskIdentity" `
-        -Arguments @('set', 'apppool', $poolName,
-                     '/processModel.identityType:SpecificUser',
-                     "/processModel.userName:$helpdeskIdentity",
-                     "/processModel.password:$helpdeskPassword") `
-        -LogArguments "set apppool $poolName /processModel.identityType:SpecificUser /processModel.userName:$helpdeskIdentity /processModel.password:<redacted>"
+    Invoke-AppCmd -Description "set identity of app pool '$poolName' to ApplicationPoolIdentity" `
+        -Arguments @('set', 'apppool', $poolName, '/processModel.identityType:ApplicationPoolIdentity')
 
     Start-WebAppPool -Name $poolName -ErrorAction Stop
     Wait-AppPoolState -Name $poolName -State 'Started'
     Write-Log "App pool '$poolName' configured (identity: $helpdeskIdentity)." "SUCCESS"
+
+    # SQL access for the pool's virtual account - only resolvable once the pool exists
+    $poolSql = @"
+IF NOT EXISTS (SELECT 1 FROM sys.server_principals WHERE name = N'$helpdeskIdentity')
+    CREATE LOGIN [$helpdeskIdentity] FROM WINDOWS WITH DEFAULT_DATABASE=[ITDeskDB];
+"@
+    $null = Invoke-Sql -Query $poolSql -StepName "create login $helpdeskIdentity"
+    $poolDb = @"
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$helpdeskIdentity')
+    CREATE USER [$helpdeskIdentity] FOR LOGIN [$helpdeskIdentity];
+ALTER ROLE db_datareader ADD MEMBER [$helpdeskIdentity];
+ALTER ROLE db_datawriter ADD MEMBER [$helpdeskIdentity];
+GRANT EXECUTE TO [$helpdeskIdentity];
+"@
+    $null = Invoke-Sql -Database "ITDeskDB" -Query $poolDb -StepName "grant ITDeskDB access to $helpdeskIdentity"
+    Write-Log "SQL: $helpdeskIdentity may read/write ITDeskDB and run its procedures." "SUCCESS"
 
     # Create the IIS application (Get-WebApplication returns nothing when it does not exist)
     $siteName = "SpringfieldBoxFactory"

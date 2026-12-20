@@ -564,6 +564,13 @@ $global:ConstructiveFeedback = @(
 # SECTION 2: HELPER FUNCTIONS
 # ==============================================================================
 
+# One random generator for the hot paths. In Windows PowerShell 5.1 every cmdlet or function
+# call costs ~0.15 ms, and '$list | Get-Random' also enumerates the whole list: picking one of
+# 1,261 AD users that way took 6.7 ms on DC01, against ~0.01 ms for
+# $list[$global:BBRng.Next($list.Count)]. Code run once per document can keep Get-Random;
+# anything run per row, per sentence or per person uses this.
+$global:BBRng = [System.Random]::new()
+
 function Get-RandomString {
     param([int]$Length = 10)
     $chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -590,154 +597,160 @@ function Get-RandomSSN {
     return "{0:d3}-{1:d2}-{2:d4}" -f (Get-Random -Min 100 -Max 999), (Get-Random -Min 10 -Max 99), (Get-Random -Min 1000 -Max 9999)
 }
 
+# --- MASSIVE JARGON EXPANSION ---
+# Get-CorporateIpsum's word lists and sentence templates, built once rather than on every call
+# (rebuilding them cost ~10 ms per call). In a template {0} is the verb, {1} the adjective,
+# {2} the noun and {3} a second noun for complex sentences.
+$global:IpsumVerbs = @(
+    "leverage", "synergize", "actualize", "incentivize", "streamline", "optimize", 
+    "pivot", "align", "orchestrate", "architect", "benchmark", "conceptualize", 
+    "deploy", "empower", "facilitate", "incubate", "innovate", "integrate", 
+    "maximize", "monetize", "network", "scale", "transition", "transform", 
+    "operationalize", "whiteboard", "fast-track", "double-down on", "drill down into",
+    "future-proof", "gamify", "growth-hack", "flesh out", "circle back to",
+    "ideate", "iterate", "socialize", "champion", "spearhead", "onboard", 
+    "offboard", "upskill", "reskill", "right-size", "solution", "mobilize", 
+    "catalyze", "drive", "execute", "expedite", "mitigate", "normalize", 
+    "scope", "sunset", "supercharge", "track", "validate", "vet", 
+    "wireframe", "unpack", "un-silo", "cross-pollinate", "greenlight", "interface", 
+    "workshop", "re-engineer", "recontextualize", "democratize", "surface", "escalate", 
+    "baseline", "map", "parse", "repurpose", "synchronize", "future-cast", 
+    "backfill", "calibrate", "triage", "dogfood", "lean into", "push back", 
+    "tee up", "touch base", "dial in", "level up", "value-engineer", "blue-sky", 
+    "ping", "crowdsource", "bucket", "action", "productize", "platformize", 
+    "index on", "boil the ocean", "move the needle on", "table", "synthesize", 
+    "quantify", "qualify", "contextualize"
+)
+
+$global:IpsumAdjectives = @(
+    "seamless", "value-added", "cross-platform", "robust", "scalable", "granular", 
+    "mission-critical", "frictionless", "bleeding-edge", "next-generation", 
+    "client-centric", "core", "out-of-the-box", "plug-and-play", "best-of-breed", 
+    "end-to-end", "synergistic", "proactive", "dynamic", "agile", "lean", 
+    "holistic", "disruptive", "turnkey", "enterprise-grade", "data-driven",
+    "bespoke", "cloud-native", "modular", "omni-channel", "ubiquitous", "high-level", 
+    "high-impact", "low-level", "atomic", "extensible", "future-ready", "best-in-class", 
+    "state-of-the-art", "paradigm-shifting", "game-changing", "forward-looking", 
+    "thought-leading", "sticky", "strategic", "tactical", "actionable", 
+    "immersive", "cross-functional", "purpose-built", "cloud-first", "mobile-first", 
+    "user-centric", "customer-facing", "front-end", "back-end", "full-stack", 
+    "top-down", "bottom-up", "macro", "micro", "asynchronous", "synchronous", 
+    "organic", "grassroots", "value-driven", "outcome-oriented", "process-oriented", 
+    "high-fidelity", "low-fidelity", "native", "hybrid", "transformational", 
+    "transactional", "predictive", "prescriptive", "hyper-local", "zero-sum"
+)
+
+$global:IpsumNouns = @(
+    "synergies", "paradigms", "action items", "deliverables", "moving parts", 
+    "bandwidth", "alignment", "core competencies", "low-hanging fruit", 
+    "pain points", "deep dives", "touchpoints", "mindshare", "wheelhouses", 
+    "value propositions", "bottlenecks", "ecosystems", "methodologies", 
+    "optics", "metrics", "milestones", "swimlanes", "key performance indicators",
+    "market trends", "change management protocols",
+    "best practices", "learnings", "takeaways", "stand-ups", "syncs", 
+    "cadences", "roadmaps", "trajectories", "runways", "guardrails", 
+    "thought leadership", "core values", "verticals", "horizontals", "value streams", 
+    "flywheels", "quick wins", "white space", "silos", "face time", 
+    "heavy lifting", "game changers", "paradigm shifts", "delta", "ROI", 
+    "OKRs", "single source of truth", "North Star", "ideation", "cross-pollination", 
+    "buy-in", "pushback", "critical mass", "moving target", "tipping point", 
+    "landscape", "footprint", "workflows", "lifecycles", "pipelines", 
+    "funnels", "sweet spot", "bottom line", "10,000-foot view", "helicopter view", 
+    "blue ocean", "growth hacking", "tech debt", "scope creep", "burn rate"
+)
+
+# Expanded sentence structures to prevent repetitive cadence
+$global:IpsumTemplates = @(
+    "We need to effectively {0} our {2} to ensure a {1} approach across the board.",
+    "By focusing on {1} {2}, we can execute and {0} the upcoming {3}.",
+    "Our primary objective is to {0}, leveraging {1} {2} to maximize {3}.",
+    "To maintain our {1} edge, we must aggressively target the {2} via a new strategy.",
+    "Let's take a deep dive into {2} and see how we can {0} our {3}.",
+    "Going forward, we need more {2} to adequately {0} our {1} {3}.",
+    "The optics on our {2} aren't great, so let's {0} and re-align our {3}.",
+    "If we {0} the {2}, we can clear the {3} and achieve a {1} state.",
+    "Please ensure that the {1} {2} are ready before we {0} the next phase.",
+    "We are currently lacking the bandwidth to {0}, so let's shift our focus to {1} {3}.",
+    "To move the needle on {2}, leadership wants us to {0} and adopt {1} {3}.",
+    "Let's circle back on the {2} and make sure we {0} before Q4.",
+    "This is highly {1}; we must {0} our {2} to prevent further issues with the {3}.",
+    "We need to {0} our {2} to drive a {1} culture of innovation.",
+    "At the end of the day, it's about how we {0} the {1} {2}.",
+    "Let's {0} the {2} to ensure we are {1} with our core mission.",
+    "It's time to {0} and double down on {1} {2} for better {3}.",
+    "Can we {0} the {2} to create a more {1} ecosystem?",
+    "We should {0} our {2} to foster {1} growth in the {3} space.",
+    "Our {1} {2} is the key driver for how we {0} the {3}.",
+    "We must {0} the {2} to capture the {1} value of our {3}.",
+    "Let's look for {1} ways to {0} the {2} and reduce {3} overhead.",
+    "By the time we {0} the {2}, the {1} landscape will have shifted.",
+    "We need a {1} post-mortem to {0} the {2} and improve the {3}.",
+    "The {1} paradigm shift requires us to {0} our {2} immediately.",
+    "If we don't {0} the {2}, we risk losing our {1} {3} position.",
+    "Let's {0} the {2} to create a {1} roadmap for the {3}.",
+    "We need to {0} our {2} to optimize for {1} {3} outcomes.",
+    "Success depends on our ability to {0} the {1} {2} across the {3}.",
+    "We should {0} our {2} to ensure {1} scalability for the {3}.",
+    "Let's {0} the {2} and create a {1} value proposition for the {3}.",
+    "The {1} nature of our {2} allows us to {0} the {3} seamlessly.",
+    "We must {0} our {2} to achieve {1} synergy within the {3}.",
+    "Our {2} is {1}, so let's {0} and pivot toward the {3}.",
+    "Let's {0} the {2} to unlock {1} potential in our {3}.",
+    "We need to {0} our {2} to provide a {1} experience for the {3}.",
+    "The {2} requires a {1} {3} to {0} the overall strategy.",
+    "We should {0} the {2} to maintain {1} momentum on the {3}.",
+    "Let's {0} the {2} to create a {1} framework for {3} development.",
+    "Our {2} is the {1} foundation we need to {0} the {3}.",
+    "We must {0} our {2} to drive {1} transformation of the {3}.",
+    "Let's {0} the {2} to align with the {1} {3} vision.",
+    "We need to {0} the {2} to ensure {1} integration with the {3}.",
+    "The {2} is a {1} asset that helps us {0} the {3}.",
+    "We should {0} our {2} to deliver {1} results for the {3}.",
+    "Let's {0} the {2} to establish a {1} footprint in the {3} market.",
+    "Our {2} allows us to {0} the {3} in a {1} way.",
+    "We must {0} the {2} to maximize the {1} impact of our {3}.",
+    "Let's {0} our {2} to achieve a {1} balance with the {3}.",
+    "We need to {0} the {2} to leverage the {1} power of the {3}.",
+    "The {2} is the {1} catalyst we need to {0} the {3}.",
+    "We should {0} our {2} to ensure {1} sustainability of the {3}.",
+    "Let's {0} the {2} to create a {1} journey for the {3}.",
+    "Our {2} provides a {1} platform to {0} the {3}.",
+    "We must {0} the {2} to drive {1} innovation across the {3}.",
+    "Let's {0} our {2} to align with {1} {3} best practices.",
+    "We need to {0} the {2} to optimize {1} {3} performance.",
+    "The {2} is a {1} driver of our ability to {0} the {3}.",
+    "We should {0} our {2} to foster {1} collaboration on the {3}.",
+    "Let's {0} the {2} to create a {1} environment for the {3}.",
+    "Our {2} is essential to {0} the {1} {3} effectively.",
+    "We must {0} the {2} to achieve {1} excellence in the {3}.",
+    "Let's {0} our {2} to ensure {1} alignment with the {3} goals.",
+    "We need to {0} the {2} to capture {1} {3} opportunities.",
+    "The {2} will {0} our {1} {3} and strengthen our market position."
+)
+
 function Get-CorporateIpsum {
     param(
         [int]$Sentences = 5,
         [array]$JargonPool = @()
     )
-    
-    # --- MASSIVE JARGON EXPANSION ---
-    $verbs = @(
-        "leverage", "synergize", "actualize", "incentivize", "streamline", "optimize", 
-        "pivot", "align", "orchestrate", "architect", "benchmark", "conceptualize", 
-        "deploy", "empower", "facilitate", "incubate", "innovate", "integrate", 
-        "maximize", "monetize", "network", "scale", "transition", "transform", 
-        "operationalize", "whiteboard", "fast-track", "double-down on", "drill down into",
-        "future-proof", "gamify", "growth-hack", "flesh out", "circle back to",
-        "ideate", "iterate", "socialize", "champion", "spearhead", "onboard", 
-        "offboard", "upskill", "reskill", "right-size", "solution", "mobilize", 
-        "catalyze", "drive", "execute", "expedite", "mitigate", "normalize", 
-        "scope", "sunset", "supercharge", "track", "validate", "vet", 
-        "wireframe", "unpack", "un-silo", "cross-pollinate", "greenlight", "interface", 
-        "workshop", "re-engineer", "recontextualize", "democratize", "surface", "escalate", 
-        "baseline", "map", "parse", "repurpose", "synchronize", "future-cast", 
-        "backfill", "calibrate", "triage", "dogfood", "lean into", "push back", 
-        "tee up", "touch base", "dial in", "level up", "value-engineer", "blue-sky", 
-        "ping", "crowdsource", "bucket", "action", "productize", "platformize", 
-        "index on", "boil the ocean", "move the needle on", "table", "synthesize", 
-        "quantify", "qualify", "contextualize"
-    )
 
-    $adjectives = @(
-        "seamless", "value-added", "cross-platform", "robust", "scalable", "granular", 
-        "mission-critical", "frictionless", "bleeding-edge", "next-generation", 
-        "client-centric", "core", "out-of-the-box", "plug-and-play", "best-of-breed", 
-        "end-to-end", "synergistic", "proactive", "dynamic", "agile", "lean", 
-        "holistic", "disruptive", "turnkey", "enterprise-grade", "data-driven",
-        "bespoke", "cloud-native", "modular", "omni-channel", "ubiquitous", "high-level", 
-        "high-impact", "low-level", "atomic", "extensible", "future-ready", "best-in-class", 
-        "state-of-the-art", "paradigm-shifting", "game-changing", "forward-looking", 
-        "thought-leading", "sticky", "strategic", "tactical", "actionable", 
-        "immersive", "cross-functional", "purpose-built", "cloud-first", "mobile-first", 
-        "user-centric", "customer-facing", "front-end", "back-end", "full-stack", 
-        "top-down", "bottom-up", "macro", "micro", "asynchronous", "synchronous", 
-        "organic", "grassroots", "value-driven", "outcome-oriented", "process-oriented", 
-        "high-fidelity", "low-fidelity", "native", "hybrid", "transformational", 
-        "transactional", "predictive", "prescriptive", "hyper-local", "zero-sum"
-    )
-
-    $nouns = @(
-        "synergies", "paradigms", "action items", "deliverables", "moving parts", 
-        "bandwidth", "alignment", "core competencies", "low-hanging fruit", 
-        "pain points", "deep dives", "touchpoints", "mindshare", "wheelhouses", 
-        "value propositions", "bottlenecks", "ecosystems", "methodologies", 
-        "optics", "metrics", "milestones", "swimlanes", "key performance indicators",
-        "market trends", "change management protocols",
-        "best practices", "learnings", "takeaways", "stand-ups", "syncs", 
-        "cadences", "roadmaps", "trajectories", "runways", "guardrails", 
-        "thought leadership", "core values", "verticals", "horizontals", "value streams", 
-        "flywheels", "quick wins", "white space", "silos", "face time", 
-        "heavy lifting", "game changers", "paradigm shifts", "delta", "ROI", 
-        "OKRs", "single source of truth", "North Star", "ideation", "cross-pollination", 
-        "buy-in", "pushback", "critical mass", "moving target", "tipping point", 
-        "landscape", "footprint", "workflows", "lifecycles", "pipelines", 
-        "funnels", "sweet spot", "bottom line", "10,000-foot view", "helicopter view", 
-        "blue ocean", "growth hacking", "tech debt", "scope creep", "burn rate"
-    )
-
+    $verbs = $global:IpsumVerbs
+    $nouns = $global:IpsumNouns
     # Blend department-specific jargon dynamically so the text remains highly contextual
     if ($JargonPool.Count -gt 0) {
-        $nouns += $JargonPool
+        $nouns = $nouns + $JargonPool
         # Add a bit of randomness to ensure the custom jargon also gets used as verbs where appropriate
-        $verbs += $JargonPool 
+        $verbs = $verbs + $JargonPool
     }
+    $adjectives = $global:IpsumAdjectives
+    $templates  = $global:IpsumTemplates
+    $rng        = $global:BBRng
 
-    $paragraph = @()
+    $paragraph = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $Sentences; $i++) {
-        $v = $verbs | Get-Random
-        $a = $adjectives | Get-Random
-        $n = $nouns | Get-Random
-        $n2 = $nouns | Get-Random # Second noun for complex sentences
-        
-        # Expanded sentence structures to prevent repetitive cadence
-        $templates = @(
-            "We need to effectively $v our $n to ensure a $a approach across the board.",
-            "By focusing on $a $n, we can execute and $v the upcoming $n2.",
-            "Our primary objective is to $v, leveraging $a $n to maximize $n2.",
-            "To maintain our $a edge, we must aggressively target the $n via a new strategy.",
-            "Let's take a deep dive into $n and see how we can $v our $n2.",
-            "Going forward, we need more $n to adequately $v our $a $n2.",
-            "The optics on our $n aren't great, so let's $v and re-align our $n2.",
-            "If we $v the $n, we can clear the $n2 and achieve a $a state.",
-            "Please ensure that the $a $n are ready before we $v the next phase.",
-            "We are currently lacking the bandwidth to $v, so let's shift our focus to $a $n2.",
-            "To move the needle on $n, leadership wants us to $v and adopt $a $n2.",
-            "Let's circle back on the $n and make sure we $v before Q4.",
-            "This is highly $a; we must $v our $n to prevent further issues with the $n2.",
-            "We need to $v our $n to drive a $a culture of innovation.",
-            "At the end of the day, it's about how we $v the $a $n.",
-            "Let's $v the $n to ensure we are $a with our core mission.",
-            "It's time to $v and double down on $a $n for better $n2.",
-            "Can we $v the $n to create a more $a ecosystem?",
-            "We should $v our $n to foster $a growth in the $n2 space.",
-            "Our $a $n is the key driver for how we $v the $n2.",
-            "We must $v the $n to capture the $a value of our $n2.",
-            "Let's look for $a ways to $v the $n and reduce $n2 overhead.",
-            "By the time we $v the $n, the $a landscape will have shifted.",
-            "We need a $a post-mortem to $v the $n and improve the $n2.",
-            "The $a paradigm shift requires us to $v our $n immediately.",
-            "If we don't $v the $n, we risk losing our $a $n2 position.",
-            "Let's $v the $n to create a $a roadmap for the $n2.",
-            "We need to $v our $n to optimize for $a $n2 outcomes.",
-            "Success depends on our ability to $v the $a $n across the $n2.",
-            "We should $v our $n to ensure $a scalability for the $n2.",
-            "Let's $v the $n and create a $a value proposition for the $n2.",
-            "The $a nature of our $n allows us to $v the $n2 seamlessly.",
-            "We must $v our $n to achieve $a synergy within the $n2.",
-            "Our $n is $a, so let's $v and pivot toward the $n2.",
-            "Let's $v the $n to unlock $a potential in our $n2.",
-            "We need to $v our $n to provide a $a experience for the $n2.",
-            "The $n requires a $a $n2 to $v the overall strategy.",
-            "We should $v the $n to maintain $a momentum on the $n2.",
-            "Let's $v the $n to create a $a framework for $n2 development.",
-            "Our $n is the $a foundation we need to $v the $n2.",
-            "We must $v our $n to drive $a transformation of the $n2.",
-            "Let's $v the $n to align with the $a $n2 vision.",
-            "We need to $v the $n to ensure $a integration with the $n2.",
-            "The $n is a $a asset that helps us $v the $n2.",
-            "We should $v our $n to deliver $a results for the $n2.",
-            "Let's $v the $n to establish a $a footprint in the $n2 market.",
-            "Our $n allows us to $v the $n2 in a $a way.",
-            "We must $v the $n to maximize the $a impact of our $n2.",
-            "Let's $v our $n to achieve a $a balance with the $n2.",
-            "We need to $v the $n to leverage the $a power of the $n2.",
-            "The $n is the $a catalyst we need to $v the $n2.",
-            "We should $v our $n to ensure $a sustainability of the $n2.",
-            "Let's $v the $n to create a $a journey for the $n2.",
-            "Our $n provides a $a platform to $v the $n2.",
-            "We must $v the $n to drive $a innovation across the $n2.",
-            "Let's $v our $n to align with $a $n2 best practices.",
-            "We need to $v the $n to optimize $a $n2 performance.",
-            "The $n is a $a driver of our ability to $v the $n2.",
-            "We should $v our $n to foster $a collaboration on the $n2.",
-            "Let's $v the $n to create a $a environment for the $n2.",
-            "Our $n is essential to $v the $a $n2 effectively.",
-            "We must $v the $n to achieve $a excellence in the $n2.",
-            "Let's $v our $n to ensure $a alignment with the $n2 goals.",
-            "We need to $v the $n to capture $a $n2 opportunities.",
-            "The $n will $v our $a $n2 and strengthen our market position."
-        )
-        $paragraph += $templates | Get-Random
+        $template = $templates[$rng.Next($templates.Count)]
+        $paragraph.Add(($template -f $verbs[$rng.Next($verbs.Count)], $adjectives[$rng.Next($adjectives.Count)],
+                                     $nouns[$rng.Next($nouns.Count)], $nouns[$rng.Next($nouns.Count)]))
     }
     return $paragraph -join " "
 }
@@ -763,6 +776,7 @@ function ConvertTo-PersonObj {
             Title          = $ADUser.Title
             EmailAddress   = $emp.WorkEmail
             Manager        = $ADUser.Manager
+            Sid            = $ADUser.SID
         }
     }
     if ($MasterRow) {
@@ -781,13 +795,20 @@ function ConvertTo-PersonObj {
     Stop-BadFS "ConvertTo-PersonObj called with neither an AD user nor a master row."
 }
 
+# Every person a document can name, built on first use. Callers only read these hashtables.
+$global:PeoplePool = $null
+
 function Get-FakeUser {
     # Returns a hashtable for a random REAL person: an AD user with a master
     # record, or (only under -ForceLocalMode) a master-record row.
-    if ($ForceLocalMode) {
-        return (ConvertTo-PersonObj -MasterRow ($global:EmployeeMaster | Get-Random))
+    if ($null -eq $global:PeoplePool) {
+        if ($ForceLocalMode) {
+            $global:PeoplePool = @($global:EmployeeMaster | ForEach-Object { ConvertTo-PersonObj -MasterRow $_ })
+        } else {
+            $global:PeoplePool = @($global:AllADUsers | ForEach-Object { ConvertTo-PersonObj -ADUser $_ })
+        }
     }
-    return (ConvertTo-PersonObj -ADUser ($global:AllADUsers | Get-Random))
+    return $global:PeoplePool[$global:BBRng.Next($global:PeoplePool.Count)]
 }
 
 # ==============================================================================
@@ -1122,21 +1143,25 @@ function New-FinancialReportCSV {
     $categories = @("Corrugated Roll Stock", "Flexo Ink", "Corrugating Starch", "Die and Tooling", "Freight - Outbound", "Freight - Inbound", "Pallets", "Equipment Parts", "Contract Maintenance", "Utilities - Plant", "Safety Supplies and PPE", "Legal Retainer", "Office Supplies", "Compliance Audit Fee")
     $statuses = @("Cleared", "Pending", "In Dispute", "Reconciled", "Flagged for Review", "Rejected")
 
-    $numRows = Get-Random -Minimum 50 -Maximum 200
+    # Up to 200 rows: every pick below uses $global:BBRng (see section 2) - with Get-Random and
+    # Get-FakeUser per row this one document took ~0.9 s.
+    $rng = $global:BBRng
+    $deptNames = @($global:DepartmentContexts.Values | ForEach-Object { $_.FullName })
+    $today = Get-Date
+    $numRows = $rng.Next(50, 200)
     for ($i = 0; $i -lt $numRows; $i++) {
-        $tid = "TXN-$(Get-Random -Min 100000 -Max 999999)"
-        $date = Get-RandomDate -DaysBack 90
-        $cc = "CC-$(Get-Random -Min 100 -Max 999)" # Added Cost Center
-        
-        $deptAcronym = $global:DepartmentContexts.Keys | Get-Random
-        $deptFull = (Get-DeptContext -DeptAcronym $deptAcronym).FullName
-        
-        $cat = $categories | Get-Random
-        $amount = (Get-Random -Min 50 -Max 25000) + ([math]::Round((Get-Random -Minimum 0.0 -Maximum 0.99), 2))
-        $status = $statuses | Get-Random
-        
+        $tid = "TXN-$($rng.Next(100000, 999999))"
+        $date = $today.AddDays(-$rng.Next(1, 90)).ToString("yyyy-MM-dd")
+        $cc = "CC-$($rng.Next(100, 999))" # Added Cost Center
+
+        $deptFull = $deptNames[$rng.Next($deptNames.Count)]
+
+        $cat = $categories[$rng.Next($categories.Count)]
+        $amount = $rng.Next(50, 25000) + [math]::Round($rng.NextDouble() * 0.99, 2)
+        $status = $statuses[$rng.Next($statuses.Count)]
+
         $approver = (Get-FakeUser).Name
-        
+
         $rows.Add("$tid,$date,$deptFull,$cc,$cat,$amount,$status,$approver")
     }
     return $rows -join "`n"
@@ -1221,6 +1246,8 @@ Counterparty Signatory: Authorized Signatory
     return $content
 }
 
+$global:DeptPeopleNames = @{}
+
 function New-ProjectSpecContent {
     param($DeptFullName, $DeptAcronym, $ProjectName = $null)
     
@@ -1233,15 +1260,19 @@ function New-ProjectSpecContent {
     if ($DeptAcronym -eq 'CORP') {
         $leadName = (Get-FakeUser).Name
     } else {
-        $deptPeople = if ($ForceLocalMode) {
-            @($global:EmployeeMaster | Where-Object { $_.DeptCode -eq $DeptAcronym } | ForEach-Object { $_.DisplayName })
-        } else {
-            @($global:AllADUsers | Where-Object { $_.Department -eq $deptData.FullName } | ForEach-Object { $_.Name })
+        # Filtering every person on every charter cost ~40 ms; each department's list is built once.
+        if (-not $global:DeptPeopleNames.ContainsKey($DeptAcronym)) {
+            if ($ForceLocalMode) {
+                $global:DeptPeopleNames[$DeptAcronym] = @($global:EmployeeMaster | Where-Object { $_.DeptCode -eq $DeptAcronym } | ForEach-Object { $_.DisplayName })
+            } else {
+                $global:DeptPeopleNames[$DeptAcronym] = @($global:AllADUsers | Where-Object { $_.Department -eq $deptData.FullName } | ForEach-Object { $_.Name })
+            }
         }
+        $deptPeople = $global:DeptPeopleNames[$DeptAcronym]
         if ($deptPeople.Count -eq 0) {
             Stop-BadFS "New-ProjectSpecContent: no people found in department '$DeptAcronym' ($($deptData.FullName)) to lead project '$projName'."
         }
-        $leadName = $deptPeople | Get-Random
+        $leadName = $deptPeople[$global:BBRng.Next($deptPeople.Count)]
     }
 
     # Dynamic Scopes and Risks
@@ -2300,15 +2331,17 @@ function New-DocTimestamp {
     $span = if ($PSBoundParameters.ContainsKey('ClusterDays')) { $ClusterDays } else { Get-FolderSpan -FolderPath $FolderPath }
     if ($span -lt 1) { $span = 1 }
 
-    $created = $epoch.AddDays((Get-Random -Minimum 0 -Maximum $span))
-    $created = $created.Date.AddHours((Get-Random -Minimum 7 -Maximum 18)).AddMinutes((Get-Random -Minimum 0 -Maximum 60))
+    # Runs for every file written, so it uses $global:BBRng (section 2) rather than Get-Random.
+    $rng = $global:BBRng
+    $created = $epoch.AddDays($rng.Next(0, $span))
+    $created = $created.Date.AddHours($rng.Next(7, 18)).AddMinutes($rng.Next(0, 60))
     while ($created.DayOfWeek -eq [DayOfWeek]::Saturday -or $created.DayOfWeek -eq [DayOfWeek]::Sunday) {
         $created = $created.AddDays(1)
     }
 
     # Most documents are written once; a third get revised within a few days.
-    $modified = if ((Get-Random -Minimum 1 -Maximum 100) -le 35) {
-        $created.AddHours((Get-Random -Minimum 1 -Maximum 200))
+    $modified = if ($rng.Next(1, 100) -le 35) {
+        $created.AddHours($rng.Next(1, 200))
     } else {
         $created
     }
@@ -2382,19 +2415,24 @@ function Format-DocDate {
 
 function New-ProductionScheduleContent {
     param([datetime]$DocDate = (Get-Date))
-    $rows = @("Date,Shift,Line,Customer,Order,BoardGrade,QtyMSF,RunRateSqFtHr,Status")
-    for ($i = 0; $i -lt (Get-Random -Minimum 18 -Maximum 40); $i++) {
-        $d = $DocDate.AddDays((Get-Random -Minimum 0 -Maximum 7))
-        $rows += "{0},{1},Line {2},{3},SO-{4},{5},{6},{7},{8}" -f `
-            (Format-DocDate $d),
-            ($global:ShiftNames | Get-Random),
-            (Get-Random -Minimum 1 -Maximum 4),
-            ($global:Customers | Get-Random),
-            (Get-Random -Minimum 100000 -Maximum 999999),
-            ($global:BoardGrades | Get-Random),
-            (Get-Random -Minimum 5 -Maximum 400),
-            (Get-Random -Minimum 9000 -Maximum 26000),
-            (@("Scheduled","Running","Complete","Held - Material","Held - Tooling") | Get-Random)
+    $rows = [System.Collections.Generic.List[string]]::new()
+    $rows.Add("Date,Shift,Line,Customer,Order,BoardGrade,QtyMSF,RunRateSqFtHr,Status")
+    # Per-row picks use $global:BBRng (section 2).
+    $rng      = $global:BBRng
+    $statuses = @("Scheduled","Running","Complete","Held - Material","Held - Tooling")
+    $numRows  = $rng.Next(18, 40)
+    for ($i = 0; $i -lt $numRows; $i++) {
+        $d = $DocDate.AddDays($rng.Next(0, 7))
+        $rows.Add(("{0},{1},Line {2},{3},SO-{4},{5},{6},{7},{8}" -f `
+            $d.ToString('yyyy-MM-dd'),
+            $global:ShiftNames[$rng.Next($global:ShiftNames.Count)],
+            $rng.Next(1, 4),
+            $global:Customers[$rng.Next($global:Customers.Count)],
+            $rng.Next(100000, 999999),
+            $global:BoardGrades[$rng.Next($global:BoardGrades.Count)],
+            $rng.Next(5, 400),
+            $rng.Next(9000, 26000),
+            $statuses[$rng.Next($statuses.Count)]))
     }
     return ($rows -join "`n")
 }
@@ -2467,17 +2505,23 @@ function New-BillOfLadingContent {
 
 function New-CycleCountContent {
     param([datetime]$DocDate = (Get-Date), $Owner = $null)
-    $rows = @("CountDate,Location,SKU,Description,SystemQty,CountedQty,Variance,CountedBy")
+    $rows = [System.Collections.Generic.List[string]]::new()
+    $rows.Add("CountDate,Location,SKU,Description,SystemQty,CountedQty,Variance,CountedBy")
     $who = Get-OwnerOrAny -Owner $Owner
-    for ($i = 0; $i -lt (Get-Random -Minimum 15 -Maximum 45); $i++) {
-        $sys = Get-Random -Minimum 0 -Maximum 900
-        $var = if ((Get-Random -Minimum 1 -Maximum 100) -le 22) { Get-Random -Minimum -30 -Maximum 30 } else { 0 }
-        $rows += "{0},{1}-{2:D2}-{3:D2},SKU-{4},{5},{6},{7},{8},{9}" -f `
-            (Format-DocDate $DocDate),
-            (@("A","B","C","D") | Get-Random), (Get-Random -Minimum 1 -Maximum 40), (Get-Random -Minimum 1 -Maximum 8),
-            (Get-Random -Minimum 10000 -Maximum 99999),
-            ("RSC " + ($global:BoardGrades | Get-Random)),
-            $sys, ($sys + $var), $var, $who.Name
+    # Per-row picks use $global:BBRng (section 2).
+    $rng   = $global:BBRng
+    $aisles = @("A","B","C","D")
+    $countDate = Format-DocDate $DocDate
+    $numRows = $rng.Next(15, 45)
+    for ($i = 0; $i -lt $numRows; $i++) {
+        $sys = $rng.Next(0, 900)
+        $var = if ($rng.Next(1, 100) -le 22) { $rng.Next(-30, 30) } else { 0 }
+        $rows.Add(("{0},{1}-{2:D2}-{3:D2},SKU-{4},{5},{6},{7},{8},{9}" -f `
+            $countDate,
+            $aisles[$rng.Next($aisles.Count)], $rng.Next(1, 40), $rng.Next(1, 8),
+            $rng.Next(10000, 99999),
+            ("RSC " + $global:BoardGrades[$rng.Next($global:BoardGrades.Count)]),
+            $sys, ($sys + $var), $var, $who.Name))
     }
     return ($rows -join "`n")
 }
@@ -2644,20 +2688,27 @@ function New-DieLineSpecContent {
 
 function New-MaintenanceLogContent {
     param([datetime]$DocDate = (Get-Date), $Owner = $null)
-    $rows = @("Date,Equipment,WorkOrder,Type,Technician,DowntimeMin,PartsUsed,Notes")
-    for ($i = 0; $i -lt (Get-Random -Minimum 14 -Maximum 40); $i++) {
+    $rows = [System.Collections.Generic.List[string]]::new()
+    $rows.Add("Date,Equipment,WorkOrder,Type,Technician,DowntimeMin,PartsUsed,Notes")
+    # Per-row picks use $global:BBRng (section 2).
+    $rng   = $global:BBRng
+    $types = @("Preventive","Breakdown","Preventive","Inspection","Calibration")
+    $parts = @("Bearing","Belt","Glue nozzle","Anilox roll","Blade","Sensor","None","Chain","Motor")
+    $notes = @("Returned to service","Monitoring","Temporary repair - order part","Completed on schedule")
+    $numRows = $rng.Next(14, 40)
+    for ($i = 0; $i -lt $numRows; $i++) {
         # The log in a technician's own folder is mostly their own work.
-        $tech = if ($Owner -and (Get-Random -Minimum 1 -Maximum 100) -le 60) { $Owner } else { Get-DocPerson }
-        $d = $DocDate.AddDays(-(Get-Random -Minimum 0 -Maximum 30))
-        $rows += "{0},{1},WO-{2},{3},{4},{5},{6},{7}" -f `
-            (Format-DocDate $d),
-            ($global:PlantEquipment | Get-Random),
-            (Get-Random -Minimum 10000 -Maximum 99999),
-            (@("Preventive","Breakdown","Preventive","Inspection","Calibration") | Get-Random),
+        $tech = if ($Owner -and $rng.Next(1, 100) -le 60) { $Owner } else { Get-DocPerson }
+        $d = $DocDate.AddDays(-$rng.Next(0, 30))
+        $rows.Add(("{0},{1},WO-{2},{3},{4},{5},{6},{7}" -f `
+            $d.ToString('yyyy-MM-dd'),
+            $global:PlantEquipment[$rng.Next($global:PlantEquipment.Count)],
+            $rng.Next(10000, 99999),
+            $types[$rng.Next($types.Count)],
             $tech.Name,
-            (Get-Random -Minimum 0 -Maximum 480),
-            (@("Bearing","Belt","Glue nozzle","Anilox roll","Blade","Sensor","None","Chain","Motor") | Get-Random),
-            (@("Returned to service","Monitoring","Temporary repair - order part","Completed on schedule") | Get-Random)
+            $rng.Next(0, 480),
+            $parts[$rng.Next($parts.Count)],
+            $notes[$rng.Next($notes.Count)]))
     }
     return ($rows -join "`n")
 }
@@ -2813,10 +2864,9 @@ $script:_bbFileWriteWorker = {
     $ErrorActionPreference = 'Stop'
 
     if ($UseFsutil) {
-        $fsOut = & fsutil file createnew $FilePath $SizeInBytes
-        if ($LASTEXITCODE -ne 0) {
-            throw "fsutil file createnew '$FilePath' $SizeInBytes failed (exit code $LASTEXITCODE): $fsOut"
-        }
+        # A zero-filled file of the given size, as 'fsutil file createnew' makes, in-process.
+        $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+        try { $fs.SetLength($SizeInBytes) } finally { $fs.Dispose() }
     } else {
         [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
     }
@@ -2883,10 +2933,10 @@ function Write-GeneratedFile {
 
     try {
         if ($UseFsutil) {
-            $fsOut = & fsutil file createnew $FilePath $SizeInBytes
-            if ($LASTEXITCODE -ne 0) {
-                throw "fsutil file createnew '$FilePath' $SizeInBytes failed (exit code $LASTEXITCODE): $fsOut"
-            }
+            # A zero-filled file of the given size, as 'fsutil file createnew' makes, without
+            # starting a process per file (~20 ms each on DC01).
+            $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write)
+            try { $fs.SetLength($SizeInBytes) } finally { $fs.Dispose() }
         } else {
             [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.Encoding]::UTF8)
         }
@@ -3239,12 +3289,19 @@ foreach ($DeptAcronym in $Departments) {
             Register-FolderTimeline -FolderPath $ProjectPath -SpanDays (Get-Random -Minimum 60 -Maximum 540)
             Write-Verbose "Created project folder: $SafeGroupName"
             
-            # Get actual team members from the group
+            # Get actual team members from the group: its Members attribute (read with the
+            # groups in section 0) against the AD users already loaded. Get-ADGroupMember and a
+            # Get-ADUser per member cost ~0.1 s per group on DC01. Members that are not loaded
+            # users (nested groups, computers, built-ins) are read one by one.
             $TeamMemberNames = @()
-            try {
-                $GroupMembers = @(Get-ADGroupMember -Identity $Group.SamAccountName -ErrorAction Stop)
-            } catch {
-                Stop-BadFS "Get-ADGroupMember -Identity '$($Group.SamAccountName)' ($($Group.DistinguishedName)) failed: $($_.Exception.Message)"
+            $GroupMembers = @()
+            foreach ($memberDn in @($Group.Members)) {
+                if ($global:ADUsersByDN.ContainsKey($memberDn)) { $GroupMembers += $global:ADUsersByDN[$memberDn]; continue }
+                try {
+                    $GroupMembers += Get-ADObject -Identity $memberDn -Properties sAMAccountName -ErrorAction Stop
+                } catch {
+                    Stop-BadFS "Get-ADObject -Identity '$memberDn' (member of '$($Group.Name)', $($Group.DistinguishedName)) failed: $($_.Exception.Message)"
+                }
             }
             if ($GroupMembers.Count -eq 0) {
                 Write-Verbose "Group '$($Group.Name)' has no members - no team roster written for $ProjectPath."
@@ -3280,10 +3337,15 @@ foreach ($DeptAcronym in $Departments) {
                             $RosterContent += "- $($Member.Name) ($($Member.SamAccountName))"
                             continue
                         }
-                        try {
-                            $UserDetails = Get-ADUser -Identity $Member.SamAccountName -Properties Title, Department, EmailAddress -ErrorAction Stop
-                        } catch {
-                            Stop-BadFS "Get-ADUser -Identity '$($Member.SamAccountName)' (member of '$($Group.Name)') failed: $($_.Exception.Message)"
+                        # Loaded users already carry Title, Department and EmailAddress (section 0).
+                        if ($global:ADUsersByDN.ContainsKey($Member.DistinguishedName)) {
+                            $UserDetails = $Member
+                        } else {
+                            try {
+                                $UserDetails = Get-ADUser -Identity $Member.DistinguishedName -Properties Title, Department, EmailAddress -ErrorAction Stop
+                            } catch {
+                                Stop-BadFS "Get-ADUser -Identity '$($Member.DistinguishedName)' (member of '$($Group.Name)') failed: $($_.Exception.Message)"
+                            }
                         }
                         $RosterContent += "Name: $($UserDetails.Name)"
                         $RosterContent += "  Title: $($UserDetails.Title)"
@@ -3369,8 +3431,10 @@ foreach ($User in $TargetUsers) {
     # A home folder belongs to its user: Modify on it and everything later written into it. Without
     # this only the inherited BUILTIN\Users read applied and nobody could edit their own H: files.
     if (-not $ForceLocalMode) {
+        # The SID came with the user from the Get-ADUser -Filter * read in section 0.
+        $homeSid = $User.Sid
+        if (-not $homeSid) { Stop-BadFS "AD user '$($User.SamAccountName)' has no SID in the Get-ADUser -Filter * results (section 0); cannot grant Modify on '$UserDirPath'." }
         try {
-            $homeSid = (Get-ADUser -Identity $User.SamAccountName -ErrorAction Stop).SID
             $homeAcl = Get-Acl -LiteralPath $UserDirPath
             $homeAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($homeSid, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
             Set-Acl -LiteralPath $UserDirPath -AclObject $homeAcl -ErrorAction Stop
@@ -3591,10 +3655,12 @@ try {
     $domain     = $env:USERDOMAIN
     $computer   = $env:COMPUTERNAME
     $dnsDomain  = $env:USERDNSDOMAIN
+    # Adapters named BLACKTEAM* (e.g. BLACKTEAM-Management) are competition infrastructure,
+    # not company network: their addresses never go on the wallpaper.
     $ipAddrs    = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop |
-                   Where-Object { $_.InterfaceAlias -notmatch 'Loopback' } |
+                   Where-Object { $_.InterfaceAlias -notmatch 'Loopback' -and $_.InterfaceAlias -notlike 'BLACKTEAM*' } |
                    Select-Object -ExpandProperty IPAddress) -join ', '
-    if (-not $ipAddrs) { Fail "Get-NetIPAddress returned no non-loopback IPv4 address." }
+    if (-not $ipAddrs) { Fail "Get-NetIPAddress returned no IPv4 address outside loopback and BLACKTEAM* adapters (IPv4 adapters: $((Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { $_.InterfaceAlias }) -join ', '))." }
 
     $displayName = $username
     $title       = ''

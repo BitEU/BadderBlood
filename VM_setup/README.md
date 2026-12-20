@@ -36,7 +36,8 @@ Everything below assumes the default ports and work folder.
 * **RDP:** `mstsc /v:localhost:3390`, user `SPBOXFACTORY\Administrator`, password `BadderBl00d!Lab`
   (or your `-AdminPassword`). The DSRM password is the same.
 * **hMailServer** admin password: `MyP@ssw0rd123!`
-* **Answer key** (in the guest): `C:\content\AnswerKey_<timestamp>\`
+* **Answer key:**  `%USERPROFILE%\BadderBloodLab\answer-key\AnswerKey_<timestamp>.zip`, 
+  and `C:\BLACKTEAM\AnswerKey` on the simulator VM.
 * Ports listen on 127.0.0.1 only. The guest sits on QEMU's user-mode network `10.0.2.0/24`.
 
 ## Start, stop, reset
@@ -46,12 +47,13 @@ From an elevated PowerShell in `VM_setup\`:
 ```
 .\Setup-BadderBloodLab.ps1 -StartVm                       # DC01, then the simulator VM
 .\Setup-BadderBloodLab.ps1 -StopVm                        # simulator VM first, then DC01
-.\Setup-BadderBloodLab.ps1 -RevertToSnapshot simulator-vm # VMs must be stopped; reverts both disks
+.\Setup-BadderBloodLab.ps1 -RevertToSnapshot student-ready # VMs must be stopped; reverts both disks
 ```
 
 List snapshots with `"C:\Program Files\qemu\qemu-img.exe" snapshot -l "%USERPROFILE%\BadderBloodLab\dc01.qcow2"`
 (VM stopped). Snapshots: `clean-os`, `dc-promoted`, `pre-badderblood`, `badderblood`, `services`,
-`mail`, `full-lab`, `lab-network`, `simulator-vm`; the simulator VM's `sim.qcow2` has `simulator-vm`.
+`mail`, `full-lab`, `lab-network`, `simulator-vm`, `student-ready`; the simulator VM's `sim.qcow2` has
+`simulator-vm`.
 `-RevertToSnapshot` does not change `state.txt`. Reverting DC01 to a snapshot from before
 `simulator-vm` leaves the simulator VM as it is, and its generators then fail (the run says so).
 
@@ -71,18 +73,20 @@ Slots, ports and MACs: `LabNetwork.ps1`.
 
 ## Simulator VM
 
-The last stage, `simulator-vm`, clones the SBF Desktop template (`desktop\`, built first if it is
-missing) into `SBF-SIM`, a workgroup VM at `10.10.0.20` that runs the five runtime activity generators
-(`Simulator\Invoke-*.ps1`: lockouts, helpdesk auto-resolve, user sessions, orders, email) against
-DC01. Each generator runs under a supervisor (`simulator-vm\Start-SimulatorLoop.ps1`, one scheduled
+The `simulator-vm` stage clones the SBF Desktop template (`desktop\`, built first if it is
+missing) into `SBF-SIM`, a workgroup VM at `10.10.0.20` that runs the six runtime activity generators
+(`Simulator\Invoke-*.ps1`: lockouts, helpdesk auto-resolve, user sessions, orders, purchasing and
+suppliers, email) against DC01. Each does its work as the staff whose job it is (helpdesk technicians,
+sales reps, shipping and receiving clerks, inventory control, vendor liaisons), with their own accounts,
+so app records and DC events name real people. Each generator runs under a supervisor (`simulator-vm\Start-SimulatorLoop.ps1`, one scheduled
 task per generator under `\BLACKTEAM\`, at startup, as SYSTEM). Before every start it waits until
 DC01 is fully up (LDAP, SMB, SMTP and the helpdesk API serving), and it restarts the generator 2
 minutes after it exits, so activity resumes on its own after DC01 reboots or a Blue Team change is fixed.
 
 Everything that exists for lab reasons rather than as company infrastructure is named `BLACKTEAM`
 (`guest\Guest-BlackTeamLabels.ps1`): the management NIC (`BLACKTEAM-Management`), the OpenSSH
-firewall rule (only on that NIC) and service, the lab SSH key, the simulation scheduled tasks on DC01,
-and on the simulator VM its tasks and firewall rule. The Rules of Engagement tell students that
+firewall rule (only on that NIC) and service, the lab SSH key, and on the simulator VM its tasks and
+firewall rule. The Rules of Engagement tell students that
 anything named BLACKTEAM is off-limits and not a finding.
 
 * **SSH:** `ssh -i "%USERPROFILE%\BadderBloodLab\lab_key" -p 2223 -o UserKnownHostsFile="%USERPROFILE%\BadderBloodLab\known_hosts-sim" Administrator@127.0.0.1`
@@ -90,6 +94,18 @@ anything named BLACKTEAM is off-limits and not a finding.
 * **Logs:** `C:\Simulator\Logs` (one per generator, plus `Supervisor_*.log`). **Credentials:**
   `C:\Simulator\credentials.json`, which Blue Team asks the instructor to update after rotating a
   BlackTeam password (Rules of Engagement).
+
+
+## Resetting a box
+
+Just like how CCDC box resets cost 30 pts, we have a reset method as well. The command to invoke it 
+is below, and reverts it to the original state which discards the team's hardening and password changes:
+
+```
+.\Setup-BadderBloodLab.ps1 -StopVm ; .\Setup-BadderBloodLab.ps1 -RevertToSnapshot student-ready ; .\Setup-BadderBloodLab.ps1 -StartVm
+```
+
+It takes about 3 minutes. Pick and announce the price before the exercise.
 
 Don't close the QEMU console or display windows while the setup runs. The watchdog would cold-restart
 the VM, and that counts as a crash.
