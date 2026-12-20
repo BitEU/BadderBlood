@@ -482,7 +482,9 @@ function Import-CredentialFile {
         }
     }
     $Script:MailDomain   = $creds.smtp.mailDomain
-    $Script:SmtpUser     = $creds.smtp.username
+    # hMailServer logs accounts on by full address (no default domain is set), so the bare username
+    # always failed AUTH - and after 3 failures its auto-ban dropped the simulator's connections.
+    $Script:SmtpUser     = if ([string]$creds.smtp.username -like '*@*') { [string]$creds.smtp.username } else { "$($creds.smtp.username)@$($creds.smtp.mailDomain)" }
     $Script:SmtpPassword = $creds.smtp.password
 
     Write-Log "Credentials loaded. SMTP host: $($Script:ResolvedHost) | User: $($Script:SmtpUser)" "SUCCESS"

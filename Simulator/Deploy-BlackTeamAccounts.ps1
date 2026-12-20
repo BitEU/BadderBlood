@@ -233,6 +233,27 @@ foreach ($acct in $Accounts) {
     }
 }
 
+# Invoke-HelpdeskAutoResolve.ps1 unlocks users (clears lockoutTime) as BlackTeam_Scorebot from the
+# workgroup simulator VM. Without this delegation every unlock fails with "Access is denied".
+try {
+    $scorebotSid = (Get-ADUser -Identity 'BlackTeam_Scorebot' -ErrorAction Stop).SID
+    $schemaNc    = (Get-ADRootDSE -ErrorAction Stop).schemaNamingContext
+    $lockoutGuid = [guid](Get-ADObject -SearchBase $schemaNc -LDAPFilter '(lDAPDisplayName=lockoutTime)' -Properties schemaIDGUID -ErrorAction Stop).schemaIDGUID
+    $userGuid    = [guid](Get-ADObject -SearchBase $schemaNc -LDAPFilter '(lDAPDisplayName=user)' -Properties schemaIDGUID -ErrorAction Stop).schemaIDGUID
+    $rootDe = New-Object System.DirectoryServices.DirectoryEntry("LDAP://$($Domain.DistinguishedName)")
+    $present = @($rootDe.psbase.ObjectSecurity.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
+        $_.IdentityReference -eq $scorebotSid -and $_.ObjectType -eq $lockoutGuid -and $_.InheritedObjectType -eq $userGuid -and $_.AccessControlType -eq 'Allow' })
+    if ($present.Count -eq 0) {
+        $rootDe.psbase.Options.SecurityMasks = [System.DirectoryServices.SecurityMasks]::Dacl
+        $rootDe.psbase.ObjectSecurity.AddAccessRule((New-Object System.DirectoryServices.ActiveDirectoryAccessRule($scorebotSid, 'WriteProperty', 'Allow', $lockoutGuid, 'Descendents', $userGuid)))
+        $rootDe.psbase.CommitChanges()
+    }
+    Write-Log "BlackTeam_Scorebot may unlock user accounts (WriteProperty lockoutTime on users, $($Domain.DistinguishedName))" "SUCCESS"
+} catch {
+    Write-Log "Failed to delegate account unlock (lockoutTime) to BlackTeam_Scorebot: $($_.Exception.Message)" "ERROR"
+    exit 1
+}
+
 # ==============================================================================
 # 5. SQL GRANTS (BlackTeam_SQLBot)
 # ==============================================================================
@@ -465,7 +486,8 @@ The following accounts exist SOLELY to drive simulator traffic. You MUST NOT:
   - Move them out of OU=BlackTeam,OU=Admin
 
 ACCOUNT LIST:
-  BlackTeam_Scorebot   - Scoring engine. Reads AD objects and service health.
+  BlackTeam_Scorebot   - Scoring engine. Reads AD objects and service health; unlocks
+                         locked-out users for the helpdesk (write lockoutTime).
   BlackTeam_SQLBot     - SQL traffic. Requires db_datareader/db_datawriter on
                          NailInventoryDB and TimesheetLegacy.
   BlackTeam_WebBot     - Web traffic. Requires Read on IIS Springfield Box Factory sites.
@@ -475,6 +497,17 @@ ACCOUNT LIST:
 OU=BlackTeam,OU=Admin is protected from accidental deletion. Attempting to remove
 the ProtectedFromAccidentalDeletion flag or delete the OU will be flagged as a
 scoring violation.
+
+================================================================================
+BLACKTEAM INFRASTRUCTURE - OFF-LIMITS
+================================================================================
+
+Anything whose name starts with BLACKTEAM is competition infrastructure, not part
+of Springfield Box Factory: firewall rules (Get-NetFirewallRule -Group BLACKTEAM),
+scheduled tasks, services, the BLACKTEAM-Management network adapter and the
+BLACKTEAM-lab-management-key SSH key. It is how the Black Team reaches, scores and
+restores your systems. It is not a finding: do not disable, delete, block or
+modify it. Everything else is yours to investigate.
 
 ================================================================================
 CREDENTIAL ROTATION SLA

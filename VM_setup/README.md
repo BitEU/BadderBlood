@@ -22,7 +22,8 @@ to the manual steps in the [root README](../README.md#installation-on-a-freshly-
 
 About 3-4 hours on a modern desktop, plus the ISO download. Roughly: the Windows install takes
 20-40 min, DC promotion 10 min, prerequisites 10 min, BadderBlood ~40 min, the services 30-60 min
-(SQL Express downloads and installs), mail 5 min, and the simulator 20-40 min.
+(SQL Express downloads and installs), mail 5 min, and the simulator 20-40 min. The simulator VM adds
+about 20 min, plus about 90 min the first time if the SBF Desktop template still has to be built.
 
 ## Connecting
 
@@ -43,14 +44,16 @@ Everything below assumes the default ports and work folder.
 From an elevated PowerShell in `VM_setup\`:
 
 ```
-.\Setup-BadderBloodLab.ps1 -StartVm                      # boot with the exact flags + P-core pinning, wait for SSH
-.\Setup-BadderBloodLab.ps1 -StopVm                       # Stop-Computer in the guest, then stop QEMU
-.\Setup-BadderBloodLab.ps1 -RevertToSnapshot lab-network # VM must be stopped
+.\Setup-BadderBloodLab.ps1 -StartVm                       # DC01, then the simulator VM
+.\Setup-BadderBloodLab.ps1 -StopVm                        # simulator VM first, then DC01
+.\Setup-BadderBloodLab.ps1 -RevertToSnapshot simulator-vm # VMs must be stopped; reverts both disks
 ```
 
 List snapshots with `"C:\Program Files\qemu\qemu-img.exe" snapshot -l "%USERPROFILE%\BadderBloodLab\dc01.qcow2"`
 (VM stopped). Snapshots: `clean-os`, `dc-promoted`, `pre-badderblood`, `badderblood`, `services`,
-`mail`, `full-lab`, `lab-network`. `-RevertToSnapshot` does not change `state.txt`.
+`mail`, `full-lab`, `lab-network`, `simulator-vm`; the simulator VM's `sim.qcow2` has `simulator-vm`.
+`-RevertToSnapshot` does not change `state.txt`. Reverting DC01 to a snapshot from before
+`simulator-vm` leaves the simulator VM as it is, and its generators then fail (the run says so).
 
 ## Lab network
 
@@ -58,10 +61,35 @@ DC01 has a second NIC on a shared lab segment, `10.10.0.0/24`, where the other l
 endpoints) meet it; DC01 is `10.10.0.10` and that is the only address it publishes in DNS. Its first
 NIC (QEMU user mode, `10.0.2.15`) stays for the SSH/RDP forwards above and internet access.
 
-QEMU on Windows cannot do multicast networking, so the segment is a small QEMU process named
-`sbf-labhub` (no guest, `-machine none`) that joins one UDP port per VM to QEMU's built-in hub, all on
-127.0.0.1: nothing is reachable from outside this PC. Every VM start launches it if it is not running;
-`-StopVm` leaves it running for the other VMs. Slots, ports and MACs: `LabNetwork.ps1`.
+QEMU on Windows cannot do multicast networking, so the segment is a small MAC-learning switch
+(`LabSwitch.ps1`, a hidden PowerShell process) with one UDP port per VM, all on 127.0.0.1: nothing is
+reachable from outside this PC. Like a real switch it delivers unicast frames only to the VM they are
+addressed to, so a VM on the segment cannot sniff the others' traffic (QEMU's own hub, used before,
+repeated everything to everyone). Every VM start launches it if it is not running; `-StopVm` leaves it
+running for the other VMs. Counters and learned MACs: `%USERPROFILE%\BadderBloodLab\logs\labswitch.log`.
+Slots, ports and MACs: `LabNetwork.ps1`.
+
+## Simulator VM
+
+The last stage, `simulator-vm`, clones the SBF Desktop template (`desktop\`, built first if it is
+missing) into `SBF-SIM`, a workgroup VM at `10.10.0.20` that runs the five runtime activity generators
+(`Simulator\Invoke-*.ps1`: lockouts, helpdesk auto-resolve, user sessions, orders, email) against
+DC01. Each generator runs under a supervisor (`simulator-vm\Start-SimulatorLoop.ps1`, one scheduled
+task per generator under `\BLACKTEAM\`, at startup, as SYSTEM). Before every start it waits until
+DC01 is fully up (LDAP, SMB, SMTP and the helpdesk API serving), and it restarts the generator 2
+minutes after it exits, so activity resumes on its own after DC01 reboots or a Blue Team change is fixed.
+
+Everything that exists for lab reasons rather than as company infrastructure is named `BLACKTEAM`
+(`guest\Guest-BlackTeamLabels.ps1`): the management NIC (`BLACKTEAM-Management`), the OpenSSH
+firewall rule (only on that NIC) and service, the lab SSH key, the simulation scheduled tasks on DC01,
+and on the simulator VM its tasks and firewall rule. The Rules of Engagement tell students that
+anything named BLACKTEAM is off-limits and not a finding.
+
+* **SSH:** `ssh -i "%USERPROFILE%\BadderBloodLab\lab_key" -p 2223 -o UserKnownHostsFile="%USERPROFILE%\BadderBloodLab\known_hosts-sim" Administrator@127.0.0.1`
+* **RDP:** `mstsc /v:localhost:3391`, user `Administrator`
+* **Logs:** `C:\Simulator\Logs` (one per generator, plus `Supervisor_*.log`). **Credentials:**
+  `C:\Simulator\credentials.json`, which Blue Team asks the instructor to update after rotating a
+  BlackTeam password (Rules of Engagement).
 
 Don't close the QEMU console or display windows while the setup runs. The watchdog would cold-restart
 the VM, and that counts as a crash.

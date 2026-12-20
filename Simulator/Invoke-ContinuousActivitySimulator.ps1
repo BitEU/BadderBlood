@@ -289,7 +289,7 @@ if (-not $SkipPhase2) {
         # REGISTERED. It says nothing about whether they run. They were exiting
         # with Result 1 and delivering 0 rows while this still logged success,
         # so run each one now and report what actually happened.
-        $phase2Tasks = @("SBF - Supplier Delivery Simulation", "SBF - Inventory Reorder Check")
+        $phase2Tasks = @("BLACKTEAM - Supplier Delivery Simulation", "BLACKTEAM - Inventory Reorder Check")
         $taskFailures = @()
         # Explicit existence test (no -ErrorAction SilentlyContinue hiding real errors).
         $registeredTasks = @(Get-ScheduledTask -ErrorAction Stop | Select-Object -ExpandProperty TaskName)

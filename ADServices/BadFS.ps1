@@ -3366,6 +3366,19 @@ foreach ($User in $TargetUsers) {
     New-Item -Path $UserDirPath -ItemType Directory -Force | Out-Null
     $script:_bbUserPaths.Add($UserDirPath)
 
+    # A home folder belongs to its user: Modify on it and everything later written into it. Without
+    # this only the inherited BUILTIN\Users read applied and nobody could edit their own H: files.
+    if (-not $ForceLocalMode) {
+        try {
+            $homeSid = (Get-ADUser -Identity $User.SamAccountName -ErrorAction Stop).SID
+            $homeAcl = Get-Acl -LiteralPath $UserDirPath
+            $homeAcl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($homeSid, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+            Set-Acl -LiteralPath $UserDirPath -AclObject $homeAcl -ErrorAction Stop
+        } catch {
+            Stop-BadFS "Granting '$($User.SamAccountName)' Modify on their home folder '$UserDirPath' failed: $($_.Exception.Message)"
+        }
+    }
+
     # Nothing in someone's home folder can predate the day they were hired.
     # Tenure also sets how far back their files spread: a twenty-year veteran
     # has two decades of clutter, a new starter has a fortnight of it.

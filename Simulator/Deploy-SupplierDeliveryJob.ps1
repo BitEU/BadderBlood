@@ -202,7 +202,7 @@ if (-not (Test-Path $scriptDir)) {
 
 # --- Supplier Delivery T-SQL ---
 $deliverySQL = @"
--- SBF - Supplier Delivery Simulation
+-- BLACKTEAM - Supplier Delivery Simulation
 -- Runs as Windows Auth (whoever the scheduled task runs as)
 -- Uses BlackTeam_SQLBot identity via EXECUTE AS if needed
 USE [NailInventoryDB];
@@ -287,7 +287,7 @@ Write-Log "Written: $deliveryScriptPath" "SUCCESS"
 
 # --- Reorder Check T-SQL ---
 $reorderSQL = @"
--- SBF - Inventory Reorder Check
+-- BLACKTEAM - Inventory Reorder Check
 -- Find inventory items below reorder point and log them as pending orders
 USE [NailInventoryDB];
 
@@ -349,8 +349,8 @@ Write-Log "Written: $reorderScriptPath" "SUCCESS"
 
 Write-Log "Creating Windows Scheduled Tasks..." "STEP"
 
-$deliveryTaskName = "SBF - Supplier Delivery Simulation"
-$reorderTaskName  = "SBF - Inventory Reorder Check"
+$deliveryTaskName = "BLACKTEAM - Supplier Delivery Simulation"
+$reorderTaskName  = "BLACKTEAM - Inventory Reorder Check"
 
 # Explicit existence test: returns the task or $null when it is not registered, but lets a
 # real Task Scheduler error (service down, access denied) fail the script.

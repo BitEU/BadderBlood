@@ -30,7 +30,8 @@ You MUST NOT:
 
 ACCOUNT          ROLE                          MINIMUM PERMISSIONS REQUIRED
 ---------------  ----------------------------  --------------------------------
-BlackTeam_Scorebot  Scoring engine             AD Read (no write needed)
+BlackTeam_Scorebot  Scoring engine             AD Read; write lockoutTime on users
+                                               (helpdesk unlocks)
 BlackTeam_SQLBot    SQL traffic generator      db_datareader + db_datawriter
                                                on NailInventoryDB, TimesheetLegacy
 BlackTeam_WebBot    IIS traffic generator      Read on IIS Springfield Box Factory sites
@@ -39,6 +40,17 @@ BlackTeam_MailBot   Email traffic generator    SMTP relay permission
 
 The BlackTeam OU is protected from accidental deletion. Attempting to remove
 ProtectedFromAccidentalDeletion or delete the OU will be flagged as a violation.
+
+================================================================================
+BLACKTEAM INFRASTRUCTURE - OFF-LIMITS
+================================================================================
+
+Anything whose name starts with BLACKTEAM is competition infrastructure, not part
+of Springfield Box Factory: firewall rules (Get-NetFirewallRule -Group BLACKTEAM),
+scheduled tasks, services, the BLACKTEAM-Management network adapter and the
+BLACKTEAM-lab-management-key SSH key. It is how the Black Team reaches, scores and
+restores your systems. It is not a finding: do not disable, delete, block or
+modify it. Everything else is yours to investigate.
 
 ================================================================================
 CREDENTIAL ROTATION SLA - 5 MINUTE WINDOW
@@ -85,8 +97,9 @@ WHAT YOU ARE NOT ALLOWED TO DO
   [-] Shut down or restart the DC, SQL server, IIS server, or file server without
       a declared maintenance window (5-minute warning to instructor)
   [-] Access or tamper with the simulator VM (you don't have credentials for it)
-  [-] Disable the SQL Server Agent service
-  [-] Remove the SQL Agent job: "SBF - Supplier Delivery Simulation"
+  [-] Disable, delete, block or modify anything named BLACKTEAM (see above), including
+      the "BLACKTEAM - Supplier Delivery Simulation" and "BLACKTEAM - Inventory
+      Reorder Check" scheduled tasks
   [-] Block the simulator VM's IP at the firewall without instructor approval
 
 ================================================================================

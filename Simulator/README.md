@@ -72,8 +72,8 @@ Creates two SQL Server Agent jobs on **NailInventoryDB** owned by `DOMAIN\BlackT
 
 | Job | Schedule | Activity |
 |---|---|---|
-| SBF - Supplier Delivery Simulation | Every 15 min | Inserts random nail deliveries into Inventory + PurchaseOrders |
-| SBF - Inventory Reorder Check | Every 30 min | Checks low-stock items, inserts reorder POs |
+| BLACKTEAM - Supplier Delivery Simulation | Every 15 min | Inserts random nail deliveries into Inventory + PurchaseOrders |
+| BLACKTEAM - Inventory Reorder Check | Every 30 min | Checks low-stock items, inserts reorder POs |
 
 T-SQL uses `WITH (TABLOCKX)` on Inventory — intentional contention defenders can observe.
 

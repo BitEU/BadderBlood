@@ -14,13 +14,19 @@
     what failed and what to do. Nothing is silently substituted, guessed or skipped.
 
     Stages (in order):  download, sshkey, configiso, install-os, promote-dc, prereqs,
-                        badderblood, services, mail, simulator, labnet
+                        badderblood, services, mail, simulator, labnet, simulator-vm
     Snapshots:          clean-os, dc-promoted, pre-badderblood, badderblood, services, mail, full-lab,
-                        lab-network
+                        lab-network, simulator-vm (dc01.qcow2); simulator-vm (sim.qcow2)
 
-    Lab network: DC01 has a second NIC on the shared lab segment (VM_setup\LabNetwork.ps1: a QEMU hub
-    process on 127.0.0.1, 10.10.0.0/24, DC01 = 10.10.0.10). Every VM start makes sure the hub runs; the
+    Lab network: DC01 has a second NIC on the shared lab segment (VM_setup\LabNetwork.ps1: a MAC-learning
+    switch process on 127.0.0.1, 10.10.0.0/24, DC01 = 10.10.0.10). Every VM start makes sure it runs; the
     labnet stage gives DC01 its lab address and makes it the only address the DC publishes in DNS.
+
+    Simulator VM: the simulator-vm stage clones the SBF Desktop template (VM_setup\desktop; built
+    first if missing, ~90 min) into SBF-SIM, a workgroup VM at 10.10.0.20 that runs the five runtime
+    activity generators (Simulator\Invoke-*.ps1) as supervised startup tasks. It is out of scope for
+    students: all inbound traffic from the lab network is blocked, and its random Administrator
+    password is only in <WorkDir>\simulator-admin-password.txt. -StartVm / -StopVm handle both VMs.
 
     Normally started by double-clicking Start-BadderBloodLab.cmd (self-elevates).
 
@@ -32,11 +38,13 @@
 .PARAMETER PreflightOnly
     Read-only: run every preflight check, print PASS/FAIL for each, change nothing, exit 0/1.
 .PARAMETER StartVm
-    Just boot the lab VM (exact QEMU flags, P-core pinning, cold-restart watchdog) and wait for SSH.
+    Just boot the lab (DC01, then the simulator VM once it exists) with the exact QEMU flags, P-core
+    pinning and the cold-restart watchdog, and wait for each to answer over SSH.
 .PARAMETER StopVm
-    Gracefully shut the lab VM down (Stop-Computer over SSH) and stop QEMU.
+    Gracefully shut the lab down (simulator VM first, then DC01: Stop-Computer over SSH) and stop QEMU.
 .PARAMETER RevertToSnapshot
-    With the VM stopped, revert dc01.qcow2 to the named snapshot (does not change state.txt).
+    With the VMs stopped, revert dc01.qcow2 to the named snapshot (does not change state.txt). For
+    'simulator-vm' the simulator VM's disk is reverted too.
 .PARAMETER SyncRepo
     With a re-run (typically -FromStage), copy the CURRENT repo folders over the guest's copies
     at the start of the first guest stage that runs (generated files in the guest are kept).
@@ -50,7 +58,7 @@
 param(
     [string]$WorkDir = (Join-Path $env:USERPROFILE 'BadderBloodLab'),
 
-    [ValidateSet('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet')]
+    [ValidateSet('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')]
     [string]$FromStage,
 
     [switch]$PreflightOnly,
@@ -67,6 +75,14 @@ param(
     [ValidateRange(1, 65535)][int]$SshPort = 2222,
     [ValidateRange(1, 65535)][int]$RdpPort = 3390,
     [ValidateRange(1, 65535)][int]$MonitorPort = 4444,
+
+    # Simulator VM (stage simulator-vm)
+    [ValidateRange(2, 64)][int]$SimMemoryGB = 4,
+    [ValidateRange(1, 16)][int]$SimCpus = 2,
+    [ValidateRange(1, 65535)][int]$SimSshPort = 2223,
+    [ValidateRange(1, 65535)][int]$SimRdpPort = 3391,
+    [ValidateRange(1, 65535)][int]$SimMonitorPort = 4445,
+    [ValidateRange(5, 120)][int]$SimVerifyMinutes = 25,
 
     [string]$AdminPassword = 'BadderBl00d!Lab',        # guest Administrator AND DSRM password
     [string]$HMailServerInstaller,                     # optional: local hMailServer 5.6.8 .exe
@@ -85,7 +101,6 @@ $ErrorActionPreference = 'Stop'
 # CONSTANTS
 # =====================================================================================
 $DomainName       = 'spboxfactory.com'
-$LabSubnet        = '10.0.2.0/24'     # QEMU user-mode network
 $GuestUser        = 'Administrator'
 $GuestScriptDir   = 'C:\BBSetup'
 $ServerIsoUrl     = 'https://go.microsoft.com/fwlink/p/?LinkID=2195280&clcid=0x409&culture=en-us&country=US'
@@ -97,18 +112,22 @@ $HMailSize        = 4377845
 $HMailSha256      = 'B7239676CD5EB9F21BF49C9AE170E7004B8ABECB7EEA08108930866A37D72659'
 $HMailBrowserUrl  = 'https://www.hmailserver.com/download_getfile?performdownload=1&downloadid=271'
 
-$AllStages   = @('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet')
-$GuestStages = @('install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet')
+$AllStages   = @('download', 'sshkey', 'configiso', 'install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')
+$GuestStages = @('install-os', 'promote-dc', 'prereqs', 'badderblood', 'services', 'mail', 'simulator', 'labnet', 'simulator-vm')
 $StageSnapshot = @{
-    'install-os'  = 'clean-os'
-    'promote-dc'  = 'dc-promoted'
-    'prereqs'     = 'pre-badderblood'
-    'badderblood' = 'badderblood'
-    'services'    = 'services'
-    'mail'        = 'mail'
-    'simulator'   = 'full-lab'
-    'labnet'      = 'lab-network'
+    'install-os'   = 'clean-os'
+    'promote-dc'   = 'dc-promoted'
+    'prereqs'      = 'pre-badderblood'
+    'badderblood'  = 'badderblood'
+    'services'     = 'services'
+    'mail'         = 'mail'
+    'simulator'    = 'full-lab'
+    'labnet'       = 'lab-network'
+    'simulator-vm' = 'simulator-vm'    # also the name of the simulator VM's own snapshot (sim.qcow2)
 }
+# Runtime generators the simulator VM runs (Simulator\); the rest of that folder is DC-side deployment
+$SimGenerators = @('Invoke-LockoutSimulator', 'Invoke-HelpdeskAutoResolve', 'Invoke-UserSessionSimulator', 'Invoke-OrderSimulator', 'Invoke-EmailSimulator')
+$SimComputerName = 'SBF-SIM'
 $RepoFolders = @('BadderBlood', 'content', 'ADServices', 'Simulator', 'tests')
 # Generated by the lab itself (see the root .gitignore); never shipped into the guest.
 $RepoGeneratedFiles = @('content\employee_master.csv', 'content\all_user_passwords.csv')
@@ -125,8 +144,9 @@ $ScriptDir    = $PSScriptRoot
 $RepoRoot     = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $WorkDir      = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($WorkDir)
 
-# Shared lab segment: $LabNet, Get-LabNicQemuArgs, Start-LabHub (also used by the endpoint tooling)
+# Shared lab segment: $LabNet, Get-LabNicQemuArgs, Start-LabSwitch (also used by the endpoint tooling)
 . (Join-Path $ScriptDir 'LabNetwork.ps1')
+$LabSubnet = '{0}.0/{1}' -f $LabNet.Prefix, $LabNet.PrefixLength    # hMailServer's open-relay range (simulator stage)
 
 $LogFile        = Join-Path $WorkDir 'setup.log'
 $StateFile      = Join-Path $WorkDir 'state.txt'
@@ -143,6 +163,12 @@ $TmpDir         = Join-Path $WorkDir 'tmp'
 $DownloadsDir   = Join-Path $WorkDir 'downloads'
 $QemuStderr     = Join-Path $WorkDir 'qemu-stderr.log'
 $QemuStdout     = Join-Path $WorkDir 'qemu-stdout.log'
+# Simulator VM
+$SimDiskPath      = Join-Path $WorkDir 'sim.qcow2'
+$SimConfigIsoPath = Join-Path $WorkDir 'sim-config.iso'
+$SimPasswordPath  = Join-Path $WorkDir 'simulator-admin-password.txt'
+$TemplatePath     = Join-Path $WorkDir 'templates\sbf-desktop-template.qcow2'
+$TemplateBuilder  = Join-Path $ScriptDir 'desktop\Build-SbfDesktopTemplate.ps1'
 
 $script:LogReady        = $false
 $script:Utf8NoBom       = New-Object System.Text.UTF8Encoding($false)
@@ -153,6 +179,26 @@ $script:CpuInfo         = $null
 $script:WhpxAccel       = $null   # -accel value, set by Invoke-Preflight from what this QEMU supports
 $script:RepoSynced      = $false
 $script:RunStart        = Get-Date
+
+# Two VMs share the QEMU / SSH / snapshot helpers below. Those read $DiskPath, $SshPort, $RdpPort,
+# $MonitorPort, $KnownHostsPath, $QemuStderr, $QemuStdout and $script:QemuProc; Use-Vm points them at
+# one VM: 'dc' (DC01, the default) or 'sim' (the simulator VM).
+$script:Vms = @{
+    dc  = @{ Name = 'BadderBlood-DC01'; Disk = $DiskPath; Ssh = $SshPort; Rdp = $RdpPort; Mon = $MonitorPort; KnownHosts = $KnownHostsPath
+             Stderr = $QemuStderr; Stdout = $QemuStdout; MemGB = $VmMemoryGB; Cdroms = @($ServerIsoPath, $ConfigIsoPath); Slot = $LabNet.DcSlot; Proc = $null }
+    sim = @{ Name = 'BadderBlood-SIM'; Disk = $SimDiskPath; Ssh = $SimSshPort; Rdp = $SimRdpPort; Mon = $SimMonitorPort; KnownHosts = (Join-Path $WorkDir 'known_hosts-sim')
+             Stderr = (Join-Path $WorkDir 'qemu-sim-stderr.log'); Stdout = (Join-Path $WorkDir 'qemu-sim-stdout.log'); MemGB = $SimMemoryGB; Cdroms = @(); Slot = $LabNet.SimSlot; Proc = $null }
+}
+$script:ActiveVm = 'dc'
+function Use-Vm {
+    param([Parameter(Mandatory = $true)][ValidateSet('dc', 'sim')][string]$Vm)
+    $script:Vms[$script:ActiveVm].Proc = $script:QemuProc
+    $v = $script:Vms[$Vm]
+    $script:DiskPath = $v.Disk; $script:SshPort = $v.Ssh; $script:RdpPort = $v.Rdp; $script:MonitorPort = $v.Mon
+    $script:KnownHostsPath = $v.KnownHosts; $script:QemuStderr = $v.Stderr; $script:QemuStdout = $v.Stdout
+    $script:QemuProc = $v.Proc
+    $script:ActiveVm = $Vm
+}
 
 # =====================================================================================
 # LOGGING / ERRORS
@@ -555,7 +601,9 @@ function Get-PortOwnerText {
 }
 
 function Assert-PortsFree {
-    foreach ($pair in @(@('SSH (-SshPort)', $SshPort), @('RDP (-RdpPort)', $RdpPort), @('QEMU monitor (-MonitorPort)', $MonitorPort))) {
+    $p = ''
+    if ($script:ActiveVm -eq 'sim') { $p = 'Sim' }
+    foreach ($pair in @(@("SSH (-${p}SshPort)", $SshPort), @("RDP (-${p}RdpPort)", $RdpPort), @("QEMU monitor (-${p}MonitorPort)", $MonitorPort))) {
         if (@(Get-PortListener -Port $pair[1]).Count -gt 0) {
             throw (New-SetupError -Attempted "Checking that TCP port $($pair[1]) for $($pair[0]) is free on this host" -Failed "Port $($pair[1]) is already in use ($(Get-PortOwnerText $pair[1]))." -Fix "Stop whatever uses port $($pair[1]), or run Setup-BadderBloodLab.ps1 with a different $($pair[0].Split('(')[1].TrimEnd(')')) value.")
         }
@@ -630,17 +678,23 @@ function Save-Screenshot {
 # =====================================================================================
 function Get-QemuArgs {
     param([switch]$InstallBoot)
-    $smp = $script:VmCpuCount
+    $v = $script:Vms[$script:ActiveVm]
+    $smp = $SimCpus
+    if ($script:ActiveVm -eq 'dc') { $smp = $script:VmCpuCount }
     if (-not $script:WhpxAccel) { throw (New-SetupError -Attempted 'Building the QEMU command line' -Failed 'The -accel value was not determined (Invoke-Preflight did not run its QEMU check).' -Fix 'This is a script bug: Get-QemuArgs must only be called after Invoke-Preflight.') }
     $a = @(
-        '-name', 'BadderBlood-DC01',
+        '-name', $v.Name,
         '-accel', $script:WhpxAccel, '-machine', 'q35',            # NEVER kernel-irqchip=off (guest hangs at 100% CPU)
         '-cpu', 'Haswell-v4,vendor=GenuineIntel,-xsave',           # no +hypervisor / +kvm_pv_unhalt / xsave (WHPX crashes)
-        '-m', "${VmMemoryGB}G",
+        '-m', "$($v.MemGB)G",
         '-smp', "$smp,sockets=1,cores=$smp,threads=1",
-        '-drive', "file=$DiskPath,format=qcow2,if=ide,index=0",     # SATA/AHCI on q35: no virtio drivers needed
-        '-drive', "file=$ServerIsoPath,if=ide,index=1,media=cdrom", # always attached: sources\sxs for .NET 3.5
-        '-drive', "file=$ConfigIsoPath,if=ide,index=2,media=cdrom",
+        '-drive', "file=$DiskPath,format=qcow2,if=ide,index=0"      # SATA/AHCI on q35: no virtio drivers needed
+    )
+    # DC01: the install ISO (always attached: sources\sxs for .NET 3.5) and its config ISO.
+    # Simulator VM: its config ISO (unattend.xml) during the simulator-vm stage only.
+    $i = 1
+    foreach ($c in $v.Cdroms) { $a += @('-drive', "file=$c,if=ide,index=$i,media=cdrom"); $i++ }
+    $a += @(
         '-netdev', "user,id=n0,hostfwd=tcp:127.0.0.1:$SshPort-:22,hostfwd=tcp:127.0.0.1:$RdpPort-:3389",
         '-device', 'e1000,netdev=n0',
         '-vga', 'std',
@@ -648,8 +702,9 @@ function Get-QemuArgs {
         '-no-shutdown',                                            # guest power-off PAUSES qemu: shutdown vs crash distinguishable
         '-rtc', 'base=localtime'                                   # Windows guest clock = host local time
     )
-    # Second NIC on the shared lab segment (hub started by Start-LabVm); configured by the labnet stage
-    $a += Get-LabNicQemuArgs -Slot $LabNet.DcSlot
+    # Second NIC on the shared lab segment (switch started by Start-LabVm); configured by the labnet /
+    # simulator-vm stages
+    $a += Get-LabNicQemuArgs -Slot $v.Slot
     if ($InstallBoot) { $a += @('-boot', 'once=d') }
     return $a
 }
@@ -681,9 +736,9 @@ function Stop-QemuProcess {
 
 function Start-LabVm {
     param([switch]$InstallBoot)
-    foreach ($f in @($DiskPath, $ServerIsoPath, $ConfigIsoPath)) {
+    foreach ($f in @($DiskPath) + @($script:Vms[$script:ActiveVm].Cdroms)) {
         if (-not (Test-Path -LiteralPath $f -PathType Leaf)) {
-            throw (New-SetupError -Attempted "Starting the VM" -Failed "Required file '$f' is missing." -Fix "Re-run with -FromStage set to the stage that creates it (download / configiso / install-os).")
+            throw (New-SetupError -Attempted "Starting the VM ($($script:Vms[$script:ActiveVm].Name))" -Failed "Required file '$f' is missing." -Fix "Re-run with -FromStage set to the stage that creates it (download / configiso / install-os / simulator-vm).")
         }
     }
     $left = @(Get-OurQemuProcesses)
@@ -695,14 +750,14 @@ function Start-LabVm {
 
     if (-not (Test-Path -LiteralPath $LogsDir -PathType Container)) { New-Item -ItemType Directory -Path $LogsDir | Out-Null }
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    foreach ($pair in @(@($QemuStderr, 'qemu-stderr'), @($QemuStdout, 'qemu-stdout'))) {
-        if (Test-Path -LiteralPath $pair[0] -PathType Leaf) {
-            Move-Item -LiteralPath $pair[0] -Destination (Join-Path $LogsDir "$($pair[1]).$stamp.log")
+    foreach ($f in @($QemuStderr, $QemuStdout)) {     # qemu-stderr.log / qemu-sim-stderr.log ...
+        if (Test-Path -LiteralPath $f -PathType Leaf) {
+            Move-Item -LiteralPath $f -Destination (Join-Path $LogsDir "$([IO.Path]::GetFileNameWithoutExtension($f)).$stamp.log")
         }
     }
 
-    try { Write-Log (Start-LabHub -QemuExe $QemuExe -LogDir $LogsDir) } catch {
-        throw (New-SetupError -Attempted 'Starting the lab hub (shared lab segment, VM_setup\LabNetwork.ps1)' -Failed $_.Exception.Message -Fix "Check $LogsDir\labhub-stderr.log; free the UDP port or stop the program using it, then re-run.")
+    try { Write-Log (Start-LabSwitch -LogDir $LogsDir) } catch {
+        throw (New-SetupError -Attempted 'Starting the lab switch (shared lab segment, VM_setup\LabSwitch.ps1)' -Failed $_.Exception.Message -Fix "Check $LogsDir\labswitch-stderr.log; free the UDP port or stop the program using it, then re-run.")
     }
     $qargs = Get-QemuArgs -InstallBoot:$InstallBoot
     $argLine = Join-CmdArgs $qargs
@@ -1181,10 +1236,10 @@ function Invoke-Preflight {
     # RAM
     $cs = Get-CimInstance -ClassName Win32_ComputerSystem
     $hostGB = [Math]::Round($cs.TotalPhysicalMemory / 1GB, 1)
-    $left = $hostGB - $VmMemoryGB
+    $left = $hostGB - $VmMemoryGB - $SimMemoryGB
     $ramOk = $left -ge 6
-    $ramDetail = "host $hostGB GB, VM $VmMemoryGB GB, left for host $([Math]::Round($left, 1)) GB"
-    if (-not $ramOk) { $ramDetail = New-SetupError -Attempted 'Checking host RAM' -Failed "$ramDetail (< 6 GB)." -Fix 'Lower -VmMemoryGB (min 4; BadderBlood + SQL + IIS want 12+) or add RAM.' }
+    $ramDetail = "host $hostGB GB, DC01 $VmMemoryGB GB + simulator VM $SimMemoryGB GB, left for host $([Math]::Round($left, 1)) GB"
+    if (-not $ramOk) { $ramDetail = New-SetupError -Attempted 'Checking host RAM' -Failed "$ramDetail (< 6 GB)." -Fix 'Lower -VmMemoryGB (min 4; BadderBlood + SQL + IIS want 12+) or -SimMemoryGB (min 2), or add RAM.' }
     Add-PreflightResult 'RAM' $ramOk $ramDetail -Warning:($ramOk -and $hostGB -lt 24)
     if ($ramOk -and $hostGB -lt 24) { Write-Log "Host has $hostGB GB RAM; 24 GB or more is recommended." 'WARN' }
 
@@ -1257,27 +1312,47 @@ function Invoke-Preflight {
         Add-PreflightResult 'QEMU' $false (New-SetupError -Attempted "Locating QEMU in $QemuDir" -Failed "Missing: $($qemuMissing -join ', ')$(if ($PreflightOnly) { ' (a real run would install it with winget)' } else { ' even after winget install' })" -Fix 'Install QEMU for Windows (https://qemu.weilnetz.de/w64/) to C:\Program Files\qemu and re-run.')
     }
 
-    # Ports
-    $distinct = @($SshPort, $RdpPort, $MonitorPort | Sort-Object -Unique).Count -eq 3
-    Add-PreflightResult 'Distinct ports' $distinct $(if ($distinct) { "SSH $SshPort, RDP $RdpPort, monitor $MonitorPort" } else { New-SetupError -Attempted 'Validating port parameters' -Failed "SSH $SshPort, RDP $RdpPort and monitor $MonitorPort are not all different." -Fix 'Pass three different ports.' })
-    $ourQemu = @()
-    if (-not $PreflightOnly -or (Test-Path -LiteralPath $DiskPath -PathType Leaf)) { $ourQemu = @(Get-OurQemuProcesses) }
-    foreach ($pair in @(@('SSH', $SshPort, '-SshPort'), @('RDP', $RdpPort, '-RdpPort'), @('Monitor', $MonitorPort, '-MonitorPort'))) {
-        $busy = @(Get-PortListener -Port $pair[1]).Count -gt 0
-        if ($busy -and $ourQemu.Count -gt 0) {
-            Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $true "in use by this lab's own QEMU (PID $($ourQemu[0].ProcessId)); it is stopped before relaunch" -Warning
-        } elseif ($busy) {
-            Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $false (New-SetupError -Attempted "Checking TCP port $($pair[1]) for $($pair[0])" -Failed "Port $($pair[1]) is in use ($(Get-PortOwnerText $pair[1]))." -Fix "Free the port or pass $($pair[2]) <other port>.")
-        } else {
-            Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $true 'free'
+    # Ports (DC01 and the simulator VM)
+    $allPorts = @($SshPort, $RdpPort, $MonitorPort, $SimSshPort, $SimRdpPort, $SimMonitorPort)
+    $distinct = @($allPorts | Sort-Object -Unique).Count -eq $allPorts.Count
+    Add-PreflightResult 'Distinct ports' $distinct $(if ($distinct) { "DC01: SSH $SshPort, RDP $RdpPort, monitor $MonitorPort; simulator VM: SSH $SimSshPort, RDP $SimRdpPort, monitor $SimMonitorPort" } else { New-SetupError -Attempted 'Validating port parameters' -Failed "The six ports ($($allPorts -join ', ')) are not all different." -Fix 'Pass different -SshPort/-RdpPort/-MonitorPort/-SimSshPort/-SimRdpPort/-SimMonitorPort values.' })
+    foreach ($vmKey in 'dc', 'sim') {
+        Use-Vm $vmKey
+        $ourQemu = @()
+        if (-not $PreflightOnly -or (Test-Path -LiteralPath $DiskPath -PathType Leaf)) { $ourQemu = @(Get-OurQemuProcesses) }
+        $who = 'DC01'; $p = ''
+        if ($vmKey -eq 'sim') { $who = 'simulator VM'; $p = 'Sim' }
+        foreach ($pair in @(@("$who SSH", $SshPort, "-${p}SshPort"), @("$who RDP", $RdpPort, "-${p}RdpPort"), @("$who monitor", $MonitorPort, "-${p}MonitorPort"))) {
+            $busy = @(Get-PortListener -Port $pair[1]).Count -gt 0
+            if ($busy -and $ourQemu.Count -gt 0) {
+                Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $true "in use by this lab's own QEMU (PID $($ourQemu[0].ProcessId)); it is stopped before relaunch" -Warning
+            } elseif ($busy) {
+                Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $false (New-SetupError -Attempted "Checking TCP port $($pair[1]) for $($pair[0])" -Failed "Port $($pair[1]) is in use ($(Get-PortOwnerText $pair[1]))." -Fix "Free the port or pass $($pair[2]) <other port>.")
+            } else {
+                Add-PreflightResult "Port $($pair[1]) ($($pair[0]))" $true 'free'
+            }
         }
+    }
+    Use-Vm dc
+
+    # Simulator VM template (stage simulator-vm)
+    if (Test-Path -LiteralPath $TemplatePath -PathType Leaf) {
+        Add-PreflightResult 'SBF Desktop template' $true ('{0} ({1:N2} GB)' -f $TemplatePath, ((Get-Item -LiteralPath $TemplatePath).Length / 1GB))
+    } else {
+        Add-PreflightResult 'SBF Desktop template' $true "not built yet: the simulator-vm stage builds it first ($TemplateBuilder, about 90 min)" -Warning
     }
 
     # Repo + setup files
     $missing = @()
     foreach ($d in $RepoFolders) { if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $d) -PathType Container)) { $missing += "$RepoRoot\$d" } }
-    foreach ($f in @('autounattend.xml', 'setup\FirstLogon.ps1', 'guest\Guest-PromoteDC.ps1', 'guest\Guest-Prereqs.ps1', 'guest\Guest-InstallHMailServer.ps1', 'guest\Guest-Probe.ps1', 'guest\Guest-LabNetwork.ps1', 'LabNetwork.ps1')) {
+    foreach ($f in @('autounattend.xml', 'setup\FirstLogon.ps1', 'guest\Guest-PromoteDC.ps1', 'guest\Guest-Prereqs.ps1', 'guest\Guest-InstallHMailServer.ps1', 'guest\Guest-Probe.ps1', 'guest\Guest-LabNetwork.ps1', 'LabNetwork.ps1',
+                     'guest\Guest-SimulatorDcPrep.ps1', 'guest\Guest-SimulatorVerify.ps1', 'guest\Guest-BlackTeamLabels.ps1', 'LabSwitch.ps1',
+                     'simulator-vm\Guest-SimulatorVm.ps1', 'simulator-vm\Start-SimulatorLoop.ps1',
+                     'desktop\Build-SbfDesktopTemplate.ps1', 'desktop\unattend-clone-template.xml')) {
         if (-not (Test-Path -LiteralPath (Join-Path $ScriptDir $f) -PathType Leaf)) { $missing += "$ScriptDir\$f" }
+    }
+    foreach ($f in @($SimGenerators | ForEach-Object { "$_.ps1" }) + @('Rules_of_Engagement.txt')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "Simulator\$f") -PathType Leaf)) { $missing += "$RepoRoot\Simulator\$f" }
     }
     Add-PreflightResult 'Repo and setup files' ($missing.Count -eq 0) $(if ($missing.Count -eq 0) { "repo root $RepoRoot ($($RepoFolders -join ', '))" } else { New-SetupError -Attempted 'Checking the repo layout' -Failed "Missing: $($missing -join '; ')" -Fix 'Use a complete checkout of the BadderBlood repo.' })
 
@@ -1360,7 +1435,7 @@ function Invoke-StageSshKey {
     foreach ($f in @($KeyPath, $PubKeyPath)) {
         if (Test-Path -LiteralPath $f) { Write-Log "Removing key file from an earlier incomplete attempt: $f" 'WARN'; Remove-Item -LiteralPath $f -Force }
     }
-    [void](Invoke-Native -FilePath $SshKeygenExe -Arguments @('-q', '-t', 'ed25519', '-N', '', '-C', "badderblood-lab@$env:COMPUTERNAME-$(Get-Date -Format yyyyMMdd)", '-f', $KeyPath) -Description 'Generate lab SSH key (ed25519, no passphrase)')
+    [void](Invoke-Native -FilePath $SshKeygenExe -Arguments @('-q', '-t', 'ed25519', '-N', '', '-C', 'BLACKTEAM-lab-management-key', '-f', $KeyPath) -Description 'Generate lab SSH key (ed25519, no passphrase)')
     foreach ($f in @($KeyPath, $PubKeyPath)) {
         if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw (New-SetupError -Attempted 'ssh-keygen' -Failed "$f was not created." -Fix 'Check the ssh-keygen output in the log.') }
     }
@@ -1488,6 +1563,161 @@ function Invoke-StageLabNet {
     Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-LabNetwork.ps1" -Arguments "-LabIp $ip -PrefixLength $($LabNet.PrefixLength) -LabMac $mac -DomainName $DomainName" -Description "Lab network: DC01 = $ip on the shared lab segment, the only address it publishes in DNS"
 }
 
+# ---- Simulator VM (stage simulator-vm) -------------------------------------------------------------
+# Random per lab and kept only in WorkDir on this PC: students never get credentials for the simulator.
+function Get-SimAdminPassword {
+    if (Test-Path -LiteralPath $SimPasswordPath -PathType Leaf) {
+        $pw = (Get-Content -LiteralPath $SimPasswordPath -TotalCount 1).Trim()
+        if (@(Test-AdminPasswordComplexity $pw).Count -eq 0) { return $pw }
+        throw (New-SetupError -Attempted "Reading $SimPasswordPath" -Failed 'The saved simulator VM password does not meet the Windows complexity rules.' -Fix "Delete $SimPasswordPath (a new one is generated) and re-run with -FromStage simulator-vm.")
+    }
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $pick = { param([string]$Set) $b = New-Object byte[] 4; $rng.GetBytes($b); $Set[[int]([BitConverter]::ToUInt32($b, 0) % [uint32]$Set.Length)] }
+    $sets = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#%+-=?@^_')
+    $all = -join $sets
+    $chars = @(foreach ($s in $sets) { & $pick $s }) + @(1..16 | ForEach-Object { & $pick $all })
+    $pw = -join ($chars | Sort-Object { & $pick '0123456789abcdef' })
+    [IO.File]::WriteAllText($SimPasswordPath, $pw + "`r`n", (New-Object System.Text.ASCIIEncoding))
+    Write-Log "Generated the simulator VM's Administrator password: $SimPasswordPath (instructor only)" 'OK'
+    return $pw
+}
+
+# The simulator VM is a clone of the SBF Desktop template; build the template first if it is missing.
+function Assert-DesktopTemplate {
+    if (Test-Path -LiteralPath $TemplatePath -PathType Leaf) {
+        Write-Log ('SBF Desktop template: {0} ({1:N2} GB)' -f $TemplatePath, ((Get-Item -LiteralPath $TemplatePath).Length / 1GB))
+        return
+    }
+    Write-Log "The SBF Desktop template ($TemplatePath) does not exist yet: building it now with $TemplateBuilder (about 90 minutes; its own log is $(Join-Path (Split-Path $TemplatePath) 'build.log'))" 'STEP'
+    $r = Invoke-Native -FilePath (Join-Path $PSHOME 'powershell.exe') -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $TemplateBuilder, '-WorkDir', $WorkDir) `
+        -Description 'Build the SBF Desktop template' -TimeoutSeconds (300 * 60) -Stream -StreamPrefix '[template] ' -NoThrow
+    if ($r.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $TemplatePath -PathType Leaf)) {
+        throw (New-SetupError -Attempted "Building the SBF Desktop template ($TemplateBuilder)" -Failed "Exit code $($r.ExitCode); $TemplatePath $(if (Test-Path -LiteralPath $TemplatePath) { 'exists' } else { 'was not created' }). Last output:`r`n$(Get-TextTail ($r.StdOut + "`r`n" + $r.StdErr) 30)" -Fix "See $(Join-Path (Split-Path $TemplatePath) 'build.log'); fix the cause and re-run (the builder resumes with -FromStep, see VM_setup\desktop\README.md).")
+    }
+}
+
+function Copy-FromGuest {
+    param([Parameter(Mandatory = $true)][string]$RemotePath, [Parameter(Mandatory = $true)][string]$LocalPath)
+    if ($RemotePath -match '[\s"'']') { throw "Internal error: remote path must not contain spaces or quotes: $RemotePath" }
+    $scpArgs = (Get-SshOptions) + @('-P', [string]$SshPort, "$GuestUser@127.0.0.1:$($RemotePath -replace '\\', '/')", $LocalPath)
+    [void](Invoke-Native -FilePath $ScpExe -Arguments $scpArgs -Description "scp $RemotePath from guest" -TimeoutSeconds 900)
+    if (-not (Test-Path -LiteralPath $LocalPath -PathType Leaf)) {
+        throw (New-SetupError -Attempted "scp guest $RemotePath -> $LocalPath" -Failed 'scp exited 0 but the file is not there.' -Fix "Check that $RemotePath exists in the guest.")
+    }
+    Write-Log "Copied guest $RemotePath -> $LocalPath ($((Get-Item -LiteralPath $LocalPath).Length) bytes)"
+}
+
+# C:\Simulator for the simulator VM: runtime scripts from the repo, generated data from DC01 (active VM).
+# The zip holds every lab user's password: it is deleted as soon as it is in the simulator VM.
+function New-SimulatorBundle {
+    $dir = Join-Path $TmpDir 'simulator-bundle'
+    $zip = Join-Path $TmpDir 'simulator-bundle.zip'
+    foreach ($p in $dir, $zip) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    foreach ($f in @($SimGenerators | ForEach-Object { "$_.ps1" }) + @('Rules_of_Engagement.txt')) {
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "Simulator\$f") -Destination $dir
+    }
+    Copy-Item -LiteralPath (Join-Path $ScriptDir 'simulator-vm\Start-SimulatorLoop.ps1') -Destination $dir
+    foreach ($f in 'credentials.json', 'all_user_passwords.csv') { Copy-FromGuest -RemotePath "C:\Simulator\$f" -LocalPath (Join-Path $dir $f) }
+    Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip
+    Remove-Item -LiteralPath $dir -Recurse -Force
+    return $zip
+}
+
+function New-SimConfigIso {
+    param([Parameter(Mandatory = $true)][string]$Password)
+    $stage = Join-Path $TmpDir 'sim-config'
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    if (Test-Path -LiteralPath $SimConfigIsoPath) { Remove-Item -LiteralPath $SimConfigIsoPath -Force }
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    $xml = [IO.File]::ReadAllText((Join-Path $ScriptDir 'desktop\unattend-clone-template.xml'))
+    $xml = $xml.Replace('@@COMPUTERNAME@@', $SimComputerName).Replace('@@ADMIN_PASSWORD@@', [Security.SecurityElement]::Escape($Password)).Replace('@@TIMEZONE@@', [Security.SecurityElement]::Escape([TimeZoneInfo]::Local.Id)).Replace('@@AUTOLOGON@@', '')
+    if ($xml -match '@@\w+@@') { throw (New-SetupError -Attempted 'Templating desktop\unattend-clone-template.xml' -Failed "Unreplaced placeholder $($Matches[0])." -Fix 'Restore the file from git.') }
+    # unattend.xml, NOT autounattend.xml: see the header of unattend-clone-template.xml
+    [IO.File]::WriteAllText((Join-Path $stage 'unattend.xml'), $xml, $script:Utf8NoBom)
+    [void](New-IsoFromFolder -SourceDir $stage -IsoPath $SimConfigIsoPath -VolumeName 'SBFSIM')
+    Remove-Item -LiteralPath $stage -Recurse -Force
+}
+
+# Last line of each generator's own log in the simulator VM (active VM), for the live log.
+$SimStatusCommand = "foreach (`$g in '" + (($SimGenerators | ForEach-Object { $_ -replace '^Invoke-', '' }) -join "','") + "') { `$f = Get-ChildItem C:\Simulator\Logs -Filter (`$g + '*.log') -ErrorAction SilentlyContinue | Sort-Object LastWriteTime | Select-Object -Last 1; if (`$f) { `$g + ': ' + (Get-Content -LiteralPath `$f.FullName -Tail 1) } else { `$g + ': (no log yet)' } }"
+$SimProbeRunning  = "`$t = @(Get-ScheduledTask -TaskPath '\BLACKTEAM\' -ErrorAction SilentlyContinue | Where-Object { `$_.State -eq 'Running' }); if (`$t.Count -eq $($SimGenerators.Count)) { 'generator tasks running: ' + `$t.Count; exit 0 }; exit 1"
+
+function Invoke-StageSimulatorVm {
+    # DC01 is up (Invoke-GuestStage reverted it to lab-network and booted it).
+    $dcIp = Get-LabIp $LabNet.DcSlot
+    $simIp = Get-LabIp $LabNet.SimSlot
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-SimulatorDcPrep.ps1" -Arguments "-DcLabIp $dcIp -LabSubnet $LabSubnet" -Description "Simulator VM, DC01 side: credentials.json hosts -> $dcIp, hMailServer relay range $LabSubnet, SMTP firewall rule, unlock delegation, home folder owners"
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-BlackTeamLabels.ps1" -Description 'BLACKTEAM labels on DC01 (management NIC, OpenSSH, lab key, simulation tasks)'
+    $zip = New-SimulatorBundle
+
+    Use-Vm sim
+    if (@(Get-OurQemuProcesses).Count -gt 0) { Stop-QemuProcess -Why 'simulator VM left over from an earlier attempt' }
+    if (Test-Path -LiteralPath $SimDiskPath) { Remove-Item -LiteralPath $SimDiskPath -Force }
+    [void](Invoke-Native -FilePath $QemuImgExe -Arguments @('convert', '-O', 'qcow2', $TemplatePath, $SimDiskPath) -Description "Simulator VM disk: standalone copy of the SBF Desktop template" -TimeoutSeconds 1800)
+    New-SimConfigIso -Password (Get-SimAdminPassword)
+    if (Test-Path -LiteralPath $KnownHostsPath) { Remove-Item -LiteralPath $KnownHostsPath -Force }
+    $script:Vms.sim.Cdroms = @($SimConfigIsoPath)
+    Start-LabVm
+    $probe = "`$n = hostname; if (`$n -eq '$SimComputerName') { `$n; exit 0 }; if (Select-String -Path C:\Windows\Panther\setupact.log -Pattern 'No unattend file was present' -SimpleMatch -Quiet) { 'the answer file on the config ISO was NOT applied; host name is ' + `$n; exit 77 }; exit 1"
+    [void](Wait-ForGuest -Probe $probe -TimeoutMinutes $BootTimeoutMinutes -Purpose "simulator VM first boot as $SimComputerName (specialize + OOBE of the template clone)")
+    Copy-ToGuest -LocalPath (Join-Path $ScriptDir 'simulator-vm\Guest-SimulatorVm.ps1') -RemoteName 'Guest-SimulatorVm.ps1'
+    Copy-ToGuest -LocalPath (Join-Path $ScriptDir 'guest\Guest-BlackTeamLabels.ps1') -RemoteName 'Guest-BlackTeamLabels.ps1'
+    Copy-ToGuest -LocalPath $zip -RemoteName 'simulator-bundle.zip'
+    Remove-Item -LiteralPath $zip -Force
+
+    # Baseline on DC01 right before the generators start, so the check counts only their effects
+    Use-Vm dc
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-SimulatorVerify.ps1" -Arguments '-Mode Baseline' -Description 'Simulator check: baseline counts on DC01'
+    Use-Vm sim
+    $mac = (Get-LabMac $LabNet.SimSlot) -replace ':', '-'
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-SimulatorVm.ps1" -Arguments "-LabIp $simIp -PrefixLength $($LabNet.PrefixLength) -LabMac $mac -DcIp $dcIp" -Description "Simulator VM: $simIp on the lab network, inbound from the lab blocked, generators installed and started"
+    Invoke-GuestScript -GuestPath "$GuestScriptDir\Guest-BlackTeamLabels.ps1" -Description 'BLACKTEAM labels on the simulator VM (management NIC, OpenSSH, lab key)'
+
+    # Verify by effect: every generator must leave its trace on DC01
+    Write-Log "Verifying the simulator by its effects on DC01: checking every 60 s for up to $SimVerifyMinutes min" 'STEP'
+    $deadline = (Get-Date).AddMinutes($SimVerifyMinutes)
+    while ($true) {
+        Start-Sleep -Seconds 60
+        Use-Vm sim
+        $s = Invoke-Guest -Command $SimStatusCommand -TimeoutSeconds 120 -Quiet -TimeoutIsResult
+        foreach ($l in @($s.StdOut -split "`r?`n" | Where-Object { $_.Trim() })) { Write-Log "  [sim] $($l.Trim().Substring(0, [Math]::Min(220, $l.Trim().Length)))" }
+        Use-Vm dc
+        $r = Invoke-Guest -Command "powershell.exe -NoProfile -ExecutionPolicy Bypass -File $GuestScriptDir\Guest-SimulatorVerify.ps1 -Mode Check -SimIp $simIp; exit `$LASTEXITCODE" -TimeoutSeconds 300 -Quiet -TimeoutIsResult
+        foreach ($l in @($r.StdOut -split "`r?`n" | Where-Object { $_.Trim() })) { Write-Log "  $($l.Trim())" }
+        if ($r.ExitCode -eq 0) { Write-Log 'Simulator verified: every generator left evidence on DC01' 'OK'; break }
+        if ($r.ExitCode -eq 2) { throw (New-SetupError -Attempted 'Checking the simulator effects on DC01 (Guest-SimulatorVerify.ps1)' -Failed (Get-TextTail ($r.StdOut + $r.StdErr) 10) -Fix 'Fix the check error shown, then re-run (-FromStage simulator-vm).') }
+        if ((Get-Date) -gt $deadline) {
+            Use-Vm sim
+            $logs = Invoke-Guest -Command 'Get-ChildItem C:\Simulator\Logs -Filter *.log | ForEach-Object { ''=== '' + $_.Name; Get-Content -LiteralPath $_.FullName -Tail 8 }' -TimeoutSeconds 120 -Quiet -TimeoutIsResult
+            throw (New-SetupError -Attempted "Verifying the simulator VM's generators by their effects on DC01" -Failed "After $SimVerifyMinutes min:`r`n$(Get-TextTail $r.StdOut 6)`r`nSimulator logs:`r`n$(Get-TextTail $logs.StdOut 60)" -Fix "Both VMs are left running: read C:\Simulator\Logs in the simulator VM (ssh -p $SimSshPort) for the failing generator, fix it, then re-run (-FromStage simulator-vm).")
+        }
+    }
+
+    Use-Vm sim
+    Stop-LabVm
+    $script:Vms.sim.Cdroms = @()
+    New-DiskSnapshot -Name $StageSnapshot['simulator-vm']
+    Use-Vm dc
+}
+
+# Boots the simulator VM (after DC01: its generators need the DC) and waits until every generator task
+# runs. Does nothing before the simulator-vm stage has built it.
+function Start-SimulatorVm {
+    if (-not (Read-State).Complete.ContainsKey('simulator-vm') -or -not (Test-Path -LiteralPath $SimDiskPath -PathType Leaf)) { return }
+    Use-Vm sim
+    try {
+        $running = @(Get-OurQemuProcesses)
+        if ($running.Count -gt 0) {
+            $script:QemuProc = Get-Process -Id ([int]$running[0].ProcessId)
+            Write-Log "The simulator VM is already running (QEMU PID $($running[0].ProcessId))." 'OK'
+            return
+        }
+        Start-LabVm
+        [void](Wait-ForGuest -Probe $SimProbeRunning -TimeoutMinutes $BootTimeoutMinutes -Purpose 'simulator VM boot (all generator tasks running)')
+    } finally { Use-Vm dc }
+}
+
 function Sync-RepoToGuest {
     $tmp = Join-Path $TmpDir 'repo-sync'
     $zip = Join-Path $TmpDir 'repo-sync.zip'
@@ -1543,6 +1773,10 @@ function Invoke-Stage {
         'mail'        { Invoke-GuestStage -Stage $Stage -Body { Invoke-StageMail } }
         'simulator'   { Invoke-GuestStage -Stage $Stage -Body { Invoke-StageSimulator } }
         'labnet'      { Invoke-GuestStage -Stage $Stage -Body { Invoke-StageLabNet } }
+        'simulator-vm' {
+            Assert-DesktopTemplate     # before DC01 boots: building the template takes ~90 min
+            Invoke-GuestStage -Stage $Stage -Body { Invoke-StageSimulatorVm }
+        }
     }
     Set-StageComplete -Stage $Stage
     Write-Log ("Stage '{0}' took {1:N1} min" -f $Stage, ((Get-Date) - $t0).TotalMinutes) 'OK'
@@ -1570,8 +1804,20 @@ function Write-Summary {
         "  Answer key (in the guest): $ak   (C:\content\AnswerKey_*)",
         "  Snapshots in $DiskPath :",
         "      $($Snapshots -join ', ')",
-        "  Lab network: $($LabNet.Prefix).0/$($LabNet.PrefixLength) (QEMU hub '$($LabNet.HubName)' on 127.0.0.1); DC01 = $(Get-LabIp $LabNet.DcSlot)",
-        "  Reset:  Setup-BadderBloodLab.ps1 -StopVm ; Setup-BadderBloodLab.ps1 -RevertToSnapshot lab-network ; Setup-BadderBloodLab.ps1 -StartVm",
+        "  Lab network: $($LabNet.Prefix).0/$($LabNet.PrefixLength) (switch '$($LabNet.SwitchName)' on 127.0.0.1, $LogsDir\labswitch.log); DC01 = $(Get-LabIp $LabNet.DcSlot)"
+    )
+    $resetTo = 'lab-network'
+    if ($st.Complete.ContainsKey('simulator-vm') -and (Test-Path -LiteralPath $SimDiskPath -PathType Leaf)) {
+        $resetTo = 'simulator-vm'
+        $lines += @(
+            "  Simulator VM: $SimComputerName = $(Get-LabIp $LabNet.SimSlot), workgroup, OUT OF SCOPE (all inbound from the lab network blocked)",
+            "      instructor SSH: `"$SshExe`" -i `"$KeyPath`" -p $SimSshPort -o UserKnownHostsFile=`"$($script:Vms.sim.KnownHosts)`" $GuestUser@127.0.0.1",
+            "      instructor RDP: mstsc /v:localhost:$SimRdpPort  user: $GuestUser  password: in $SimPasswordPath (never give it to students)",
+            "      generators: tasks \BLACKTEAM\*, logs C:\Simulator\Logs, credentials C:\Simulator\credentials.json"
+        )
+    }
+    $lines += @(
+        "  Reset:  Setup-BadderBloodLab.ps1 -StopVm ; Setup-BadderBloodLab.ps1 -RevertToSnapshot $resetTo ; Setup-BadderBloodLab.ps1 -StartVm",
         "  This run: $mins min, cold restarts this run: $($script:ColdRestarts), all runs: $total",
         "  Log: $LogFile   Screenshots: $ScreensDir",
         '=============================================================================='
@@ -1603,26 +1849,44 @@ function Main {
 
     if ($StopVm) {
         $script:CurrentStage = 'stop-vm'
-        $running = @(Get-OurQemuProcesses)
-        if ($running.Count -eq 0) { Write-Log 'The lab VM is not running.' 'OK'; return 0 }
-        $script:QemuProc = Get-Process -Id ([int]$running[0].ProcessId)
-        Stop-LabVm
+        foreach ($vm in 'sim', 'dc') {      # simulator first: its generators fail once DC01 is gone
+            Use-Vm $vm
+            $running = @(Get-OurQemuProcesses)
+            if ($running.Count -eq 0) { Write-Log "$($script:Vms[$vm].Name) is not running." 'OK'; continue }
+            $script:QemuProc = Get-Process -Id ([int]$running[0].ProcessId)
+            Stop-LabVm
+        }
+        Use-Vm dc
         return 0
     }
     if ($RevertToSnapshot) {
         $script:CurrentStage = 'revert'
+        $simDisk = Test-Path -LiteralPath $SimDiskPath -PathType Leaf
+        if ($simDisk) { Use-Vm sim; Assert-QemuStopped; Use-Vm dc }
         Restore-DiskSnapshot -Name $RevertToSnapshot
+        if ($simDisk) {
+            if ($RevertToSnapshot -eq $StageSnapshot['simulator-vm']) {
+                Use-Vm sim; Restore-DiskSnapshot -Name $RevertToSnapshot; Use-Vm dc
+            } else {
+                Write-Log "The simulator VM's disk ($SimDiskPath) was left as it is. DC01 is now at '$RevertToSnapshot', from before the simulator-vm stage: its settings for the simulator (credentials.json hosts, SMTP relay and firewall) are gone and the generators will fail. -FromStage simulator-vm rebuilds both." 'WARN'
+            }
+        }
         return 0
     }
     if ($StartVm) {
         $script:CurrentStage = 'start-vm'
         $running = @(Get-OurQemuProcesses)
-        if ($running.Count -gt 0) { Write-Log "The lab VM is already running (QEMU PID $($running[0].ProcessId)); nothing to do. Use -StopVm to shut it down." 'OK'; return 0 }
-        Start-LabVm
-        $st = Read-State
-        $probe = $ProbeHostname
-        if ($st.Complete.ContainsKey('promote-dc')) { $probe = $ProbeDomain }
-        [void](Wait-ForGuest -Probe $probe -TimeoutMinutes $BootTimeoutMinutes -Purpose 'boot (-StartVm)')
+        if ($running.Count -gt 0) {
+            $script:QemuProc = Get-Process -Id ([int]$running[0].ProcessId)
+            Write-Log "DC01 is already running (QEMU PID $($running[0].ProcessId)). Use -StopVm to shut the lab down." 'OK'
+        } else {
+            Start-LabVm
+            $st = Read-State
+            $probe = $ProbeHostname
+            if ($st.Complete.ContainsKey('promote-dc')) { $probe = $ProbeDomain }
+            [void](Wait-ForGuest -Probe $probe -TimeoutMinutes $BootTimeoutMinutes -Purpose 'boot (-StartVm)')
+        }
+        Start-SimulatorVm
         Write-Summary -Snapshots @('(run -StopVm before listing snapshots)')
         return 0
     }
@@ -1647,13 +1911,17 @@ function Main {
         Write-State $st
     }
 
-    $left = @(Get-OurQemuProcesses)
-    if ($left.Count -gt 0) {
-        $firstTodo = @($AllStages | Where-Object { -not (Read-State).Complete.ContainsKey($_) })
-        if ($firstTodo.Count -gt 0) {
-            Write-Log "The lab VM is running from an earlier run (PID $($left[0].ProcessId)); stopping it - the next stage reverts to its snapshot anyway." 'WARN'
-            Stop-QemuProcess -Why 'earlier run; pipeline continuing from a snapshot'
+    $firstTodo = @($AllStages | Where-Object { -not (Read-State).Complete.ContainsKey($_) })
+    if ($firstTodo.Count -gt 0) {
+        foreach ($vm in 'sim', 'dc') {
+            Use-Vm $vm
+            $left = @(Get-OurQemuProcesses)
+            if ($left.Count -gt 0) {
+                Write-Log "$($script:Vms[$vm].Name) is running from an earlier run (PID $($left[0].ProcessId)); stopping it - the next stage reverts to its snapshot anyway." 'WARN'
+                Stop-QemuProcess -Why 'earlier run; pipeline continuing from a snapshot'
+            }
         }
+        Use-Vm dc
     }
 
     foreach ($s in $AllStages) {
@@ -1675,6 +1943,7 @@ function Main {
         $snaps = @('(VM running - stop it to list snapshots)')
         Write-Log "All stages complete; the lab VM is already running (PID $($running[0].ProcessId))." 'OK'
     }
+    Start-SimulatorVm
     Write-Summary -Snapshots $snaps
     return 0
 }

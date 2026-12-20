@@ -364,6 +364,10 @@ function Add-HmsRelayRange {
         $range.Name        = $RangeName
         $range.LowerIP     = $LowerIP
         $range.UpperIP     = $UpperIP
+        # hMailServer applies the matching range with the HIGHEST priority. New ranges default to 0,
+        # below the built-in "Internet" range (10, 0.0.0.0-255.255.255.255, SMTP auth required), which
+        # would then win for every lab address and the relay below would never take effect.
+        $range.Priority    = 20
 
         # Enable relay/delivery on this range.
         # hMailServer 5.6.8 SecurityRanges use these property names (confirmed via probe).
@@ -434,6 +438,21 @@ try {
 }
 Add-HmsRelayRange -RangeName "LabSubnet" -LowerIP $lowerIP -UpperIP $upperIP
 Write-Log "VULN: Relay is open to $LabSubnet - no authentication required for internal relay." "VULN"
+
+# Windows Firewall has no rule for hMailServer's listeners; without one the simulator VM and lab
+# clients cannot reach SMTP at all.
+foreach ($smtpPort in 25, 587) {
+    $ruleName = "hMailServer-SMTP-$smtpPort"
+    try {
+        if (-not (Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -Name $ruleName -DisplayName "hMailServer SMTP (TCP $smtpPort-In)" -Direction Inbound -Protocol TCP -LocalPort $smtpPort -Action Allow -Profile Any -ErrorAction Stop | Out-Null
+        }
+        Write-Log "Firewall: inbound TCP $smtpPort allowed (rule $ruleName)." "SUCCESS"
+    } catch {
+        Write-Log "Failed to create firewall rule $ruleName for SMTP port ${smtpPort}: $($_.Exception.Message)" "ERROR"
+        exit 1
+    }
+}
 
 # ==============================================================================
 # 8. VERIFY SMTP PORT 25 IS LISTENING
