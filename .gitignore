@@ -13,6 +13,7 @@
 !/VM_setup/README.md
 !/VM_setup/Start-BadderBloodLab.cmd
 !/VM_setup/Setup-BadderBloodLab.ps1
+!/VM_setup/LabNetwork.ps1
 !/VM_setup/autounattend.xml
 !/VM_setup/setup/
 /VM_setup/setup/*
@@ -20,3 +21,5 @@
 !/VM_setup/guest/
 /VM_setup/guest/*
 !/VM_setup/guest/*.ps1
+!/VM_setup/desktop/
+!/VM_setup/desktop/*
